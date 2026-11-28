@@ -654,7 +654,7 @@ UI를 다시 만들며 서버 응답과 코드에서 관찰한 사항이다. `fr
 기록일: 2026-11-29 KST. 로컬 main을 원격 `95c0a03a`로 맞춘 뒤 정리했다.
 
 - **[PR #199](https://github.com/yakisoba0728/PgBase/pull/199)**(2026-11-24 병합, main `95c0a03a`): migration `000073`(schema 72 → 73). pending 업로드 partial index와 분리 count(450k행 EXPLAIN 약 18,000 → 11 buffer), `record_audit_events_resource_idx`·`record_audit_events_actor_idx`·`record_outbox_created_idx` 제거, 캐시된 변형 hit를 읽기 전용 query 하나로, 다운로드 coordination session 재사용, `pool_max_conns` 기본값 `2 x GOMAXPROCS + 8`(최대 64)와 doctor `database_pool_small`. main push Backend 통과.
-- **[PR #207](https://github.com/yakisoba0728/PgBase/pull/207)**(rebase 병합): #198, #200–#206의 commit을 그대로 쌓았다(§TODO 2026-11-29 항목). #205의 migration `000074` `scheduled_job_runs`로 schema 74. 원래 PR #198·#200–#206은 #207 병합 뒤 닫는다.
+- **[PR #207](https://github.com/yakisoba0728/PgBase/pull/207)**(rebase 병합): #198, #200–#206의 commit을 그대로 쌓았다(§TODO 2026-11-29 항목). #205의 migration `000074` `scheduled_job_runs`로 schema 74. 원래 PR #198·#200–#206은 닫혔다. 병합 뒤 main에 OTP 동시성 test의 메일 대기열 대기(`a91d8cd6`, test만 변경)를 더했고 main push Backend·Frontend·Security가 통과했다. 2026-11-29 Dependabot #222–#228은 다음 묶음 PR로 처리한다.
 - **Dependabot**: #209–#221을 #207에 실어 함께 검사했고 #208은 #198이 대신한다. 관리자 UI `dist`는 새 의존성으로 다시 build했다.
 - **CI**: #207 첫 실행의 `Go unit` 실패는 `TestGenerateSnapshotSourceIsDeterministicAndBuilds`가 `sum.golang.org` tile을 읽다 `INTERNAL_ERROR`를 받은 일시적 네트워크 오류였다. 병합 여부는 필수 검사 5개 결과로 판단한다.
 - **운영**: schema 72 그대로이고 소유자가 잠시 종료해 두었다(`https://pgbase.yaki.kr`이 Cloudflare 530/1033). 배포·릴리스는 하지 않았다. 72 → 74는 되돌릴 수 없는 stop–migrate–start라 배포 전 백업이 필요하다.

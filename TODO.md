@@ -1,6 +1,6 @@
 # pgBase 구현 현황 / TODO
 
-2026-11-29 최신 결과: 2026-11-23 운영 업그레이드(schema 72) 기록 뒤 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`, migration `000073`, schema 73)를 squash 병합했고, #198·#200–#206을 쌓은 통합 [PR #207](https://github.com/yakisoba0728/PgBase/pull/207)에 Dependabot #209–#221의 변경과 이 기록을 더해 rebase 병합한다. #205가 migration `000074`를 넣어 병합 뒤 source는 **schema 74**를 요구한다(stop–migrate–start). 운영은 소유자가 잠시 종료해 두었고 schema 72 그대로다. 배포·릴리스는 하지 않았다. 세부는 [현재 상태](docs/project-status.md) §22를 따른다.
+2026-11-29 최신 결과: 2026-11-23 운영 업그레이드(schema 72) 기록 뒤 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`, migration `000073`, schema 73)를 squash 병합했고, #198·#200–#206을 쌓은 통합 [PR #207](https://github.com/yakisoba0728/PgBase/pull/207)에 Dependabot #209–#221의 변경과 이 기록을 더해 2026-11-24 rebase 병합했다(main `cc2dd661`). 원래 PR #198·#200–#206·#208은 닫혔다. #205가 migration `000074`를 넣어 병합 뒤 source는 **schema 74**를 요구한다(stop–migrate–start). 운영은 소유자가 잠시 종료해 두었고 schema 72 그대로다. 배포·릴리스는 하지 않았다. 세부는 [현재 상태](docs/project-status.md) §22를 따른다.
 
 2026-11-23 최신 결과: 운영 `https://pgbase.yaki.kr`을 main `f34fb961`(schema 72)로 업그레이드했다. 서버 코드는 v0.5.0(`66d52205`)과 같고 그 뒤 commit은 문서와 SDK([PR #196](https://github.com/yakisoba0728/PgBase/pull/196))뿐이다. 배포 전 운영은 기록과 달리 2026-11-19에 main `64512f78`(schema 71)로 이미 배포돼 있었고 관리자 4·사용자 2·컬렉션 3·파일 3과 그날의 서버 백업이 있었다. 앱 정지 → DB·파일 백업(`/etc/dokploy/backups/pgbase/20261123T023721Z-schema72-f34fb961`, 서버 안에만 있음) → 격리 PostgreSQL 복원과 새 binary `migrate up`(72/72, 건수 일치) → Dokploy `compose.deploy` deployment `uLGyq2Dr0esFKInD2Vd1T` done → 사후 검증 순서로 진행했고 중단은 약 1분 10초다. 세부는 [현재 상태](docs/project-status.md) §21을 따른다.
 
@@ -20,7 +20,7 @@
 
 ## 2026-11-29 — schema 73(PR #199), 통합 PR #207(schema 74)과 Dependabot 통합
 
-main `89373f6f`(schema 72)에서 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)를 squash 병합했고(main `95c0a03a`, schema 73), #207을 rebase 병합한다(schema 74). 세부는 [현재 상태](docs/project-status.md) §22.
+main `89373f6f`(schema 72)에서 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)를 squash 병합했고(main `95c0a03a`, schema 73), #207을 rebase 병합했다(schema 74, main `cc2dd661`). 세부는 [현재 상태](docs/project-status.md) §22.
 
 - [x] [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`): pending 업로드 partial index 두 개와 ready/pending 분리 count, 쓰기 전용 index 세 개 제거, 캐시된 변형 hit를 읽기 전용 query 하나로, 다운로드 coordination session 재사용(pool당 최대 8), `pool_max_conns` 미지정 시 기본값 `2 x GOMAXPROCS + 8`(최대 64)와 doctor `database_pool_small` 경고. migration `000073`, schema 73. main push CI 통과.
 - [x] [PR #198](https://github.com/yakisoba0728/PgBase/pull/198): Go 1.27.4, golangci-lint v2.15.0, PostgreSQL client 단계는 server major별(16.16·17.12·18.7) 유지, `internal/recordops` 20분 hang의 유력 원인(`TestConcurrentAutogenerateUniqueCandidatesSerializeAndRetry`) 수정과 integration test 시간 제한.
