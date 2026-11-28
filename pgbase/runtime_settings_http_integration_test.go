@@ -104,7 +104,7 @@ func TestRuntimeBatchLimitsApplyToKernelAndMultipart(t *testing.T) {
 	assertPublicUsersStatus(t, publicUsersRequest(t, fixture, "POST", "/api/v1/collections/batch", map[string]any{"requests": requests[:3]}, "", admin, headers), 400)
 	patch(map[string]any{"maxBodyBytes": 1024})
 	oversized := multipartBatchRequest(t, fixture, admin, csrf, map[string]any{"requests": requests[:1]}, map[string][]byte{"oversized": make([]byte, 2048)})
-	assertPublicUsersStatus(t, oversized, 400)
+	assertPublicUsersStatus(t, oversized, http.StatusRequestEntityTooLarge)
 	var count int
 	if err := fixture.app.pool.QueryRow(t.Context(), `select count(*) from app.runtime_batch_limits`).Scan(&count); err != nil || count != 51 {
 		t.Fatalf("records=%d err=%v", count, err)
