@@ -4,12 +4,15 @@ export class AdminAPIError extends Error {
     code;
     details;
     retryAfter;
-    constructor(status, code, details = {}, retryAfter) {
+    requestId;
+    /** `requestId` is the server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    constructor(status, code, details = {}, retryAfter, requestId) {
         super(code);
         this.status = status;
         this.code = code;
         this.details = details;
         this.retryAfter = retryAfter;
+        this.requestId = requestId;
         this.name = "AdminAPIError";
     }
 }
@@ -266,7 +269,8 @@ export class PgBaseAdminClient {
                 this.#generation++;
             }
             const data = body;
-            throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined);
+            const requestId = typeof data?.error?.requestId === "string" && data.error.requestId ? data.error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+            throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined, requestId);
         }
         return body;
     }

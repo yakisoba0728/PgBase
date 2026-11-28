@@ -121,6 +121,8 @@ export class PgBaseError extends Error {
     readonly details: Record<string, string[]> = {},
     readonly etag?: string,
     readonly retryAfter?: string,
+    /** The server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    readonly requestId?: string,
   ) {
     super(code);
     this.name = "PgBaseError";
@@ -128,8 +130,8 @@ export class PgBaseError extends Error {
 }
 
 export class MFAChallengeError extends PgBaseError {
-  constructor(status: number, code: string, details: Record<string, string[]>, readonly challenge: MFAChallenge) {
-    super(status, code, details);
+  constructor(status: number, code: string, details: Record<string, string[]>, readonly challenge: MFAChallenge, metadata: Pick<PgBaseError, "etag" | "retryAfter" | "requestId"> = {}) {
+    super(status, code, details, metadata.etag, metadata.retryAfter, metadata.requestId);
     this.name = "MFAChallengeError";
   }
 }

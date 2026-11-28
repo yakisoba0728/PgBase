@@ -46,14 +46,7 @@ export class PgBaseClient {
   }
 
   login(email: string, password: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<UserSession> {
-    return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => {
-      if (error instanceof PgBaseError && error.code === "mfa_required") {
-        const [challengeToken] = error.details.challengeToken ?? [];
-        const [expiresAt] = error.details.expiresAt ?? [];
-        if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-      }
-      throw error;
-    });
+    return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => { throw mfaChallenge(error); });
   }
 
   session(options?: RecordGetOptions | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> {
@@ -133,7 +126,7 @@ export class PgBaseClient {
     const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
     const generation = this.auth.generation;
     try { const session = await this.request<UserSession>(authFieldsPath("/api/v1/auth/otp/complete", query), { method: "POST", body: JSON.stringify({ otpId, code }) }, requestSignal, query?.requestKey); return acceptAuthSession(this.auth, generation, session, !!(session.token && session.user)); }
-    catch (error) { if (error instanceof PgBaseError && error.code === "mfa_required") { const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? []; if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code,error.details,{challengeToken,expiresAt}); } throw error; }
+    catch (error) { throw mfaChallenge(error); }
   }
 
   confirmPasswordReset(token: string, newPassword: string, signal?: AbortSignal): Promise<void> {
@@ -330,9 +323,7 @@ export class PgBaseClient {
     }
     const response = await this.fetcher(new URL(path, this.baseURL), { headers, signal });
     if (!response.ok) {
-      const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
-      const error = body?.error as { code?: string; details?: Record<string, string[]> } | undefined;
-      throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+      throw await responseError(response);
     }
     if (!response.body) {
       throw new PgBaseError(0, "event_stream_unavailable");
@@ -375,9 +366,7 @@ export class PgBaseClient {
 
     const response = await this.fetcher(url, { ...init, headers, signal });
     if (!response.ok) {
-	  const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
-      const error = body?.error as { code?: string; details?: Record<string, string[]> } | undefined;
-      throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+      throw await responseError(response);
     }
 	return response;
   }
@@ -401,6 +390,23 @@ export class PgBaseClient {
       if (requestKey && this.requestControllers.get(requestKey) === controller) this.requestControllers.delete(requestKey);
     } };
   }
+}
+
+/** Maps a non-2xx response's error envelope, keeping the server request ID. */
+async function responseError(response: Response): Promise<PgBaseError> {
+  const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
+  const error = body?.error as { code?: string; details?: Record<string, string[]>; requestId?: unknown } | undefined;
+  const requestId = typeof error?.requestId === "string" && error.requestId ? error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+  return new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined, requestId);
+}
+
+/** Turns an `mfa_required` failure into a typed challenge, keeping its response metadata. */
+function mfaChallenge(error: unknown): unknown {
+  if (!(error instanceof PgBaseError) || error.code !== "mfa_required" || error instanceof MFAChallengeError) return error;
+  const [challengeToken] = error.details.challengeToken ?? [];
+  const [expiresAt] = error.details.expiresAt ?? [];
+  if (!challengeToken || !expiresAt) return error;
+  return new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }, error);
 }
 
 /** The server's maximum native page size; larger values are clamped to it. */
@@ -446,11 +452,7 @@ export class AuthRealm {
       const session = await this.client._request<UserSession>(`${this.path(action)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ email, password, ...(action === "register" && query?.profile !== undefined ? { fields: query.profile } : {}) }) }, requestSignal, query?.requestKey);
       return acceptAuthSession(this.client.auth, generation, session, !!session.token);
     } catch (error) {
-      if (error instanceof PgBaseError && error.code === "mfa_required") {
-        const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? [];
-        if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-      }
-      throw error;
+      throw mfaChallenge(error);
     }
   }
   register<T extends RecordData = RecordData>(email: string, password: string, options?: AuthCreationOptions<T> | AbortSignal, signal?: AbortSignal): Promise<UserSession> { return this.authenticate("register", email, password, options, signal); }
@@ -471,7 +473,7 @@ export class AuthRealm {
   async completeOTP(otpId: string, code: string, signal?: AbortSignal): Promise<UserSession> {
     const generation = this.client.auth.generation;
     try { const session = await this.client._request<UserSession>(this.path("otp/complete"), { method: "POST", body: JSON.stringify({ otpId, code }) }, signal); return acceptAuthSession(this.client.auth, generation, session, !!session.token); }
-    catch (error) { if (error instanceof PgBaseError && error.code === "mfa_required") { const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? []; if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }); } throw error; }
+    catch (error) { throw mfaChallenge(error); }
   }
   profile<T extends RecordData = RecordData>(options?: RecordGetOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
     const [query, requestSignal] = recordGetArguments(options, signal);

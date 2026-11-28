@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PgBaseAdminClient, PgBaseClient, PgBaseError } from "../dist/index.js";
+import { AdminAPIError, MFAChallengeError, PgBaseAdminClient, PgBaseClient, PgBaseError } from "../dist/index.js";
 
 test("low-level send preserves RequestInit cancellation with and without a request key", async () => {
   for (const requestKey of [undefined, null, "read"]) {
@@ -315,6 +315,33 @@ test("stale auth revocation responses preserve a newer saved session", async () 
         assert.deepEqual(client.auth.record, replace ? { id: "new" } : null);
       }
     }
+  }
+});
+
+test("HTTP errors keep the server request ID", async () => {
+  const responses = [
+    () => Response.json({ error: { code: "conflict", message: "Conflict", requestId: "envelope-id" } }, { status: 409, headers: { "X-Request-ID": "header-id" } }),
+    () => new Response("upstream failure", { status: 502, headers: { "X-Request-ID": "header-id" } }),
+    () => Response.json({ error: { code: "failed" } }, { status: 500 }),
+  ];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => responses.shift()() });
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.code === "conflict" && error.requestId === "envelope-id");
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.code === "request_failed" && error.requestId === "header-id");
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.requestId === undefined);
+
+  const streams = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "denied", requestId: "stream-id" } }, { status: 403 }) });
+  await assert.rejects(streams.records("notes").events().next(), (error) => error instanceof PgBaseError && error.requestId === "stream-id");
+
+  const admin = new PgBaseAdminClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "invalid_request", requestId: "admin-id" } }, { status: 400 }) });
+  await assert.rejects(admin.resume(), (error) => error instanceof AdminAPIError && error.requestId === "admin-id");
+});
+
+test("MFA challenges keep the response metadata", async () => {
+  const challenge = () => Response.json({ error: { code: "mfa_required", requestId: "mfa-id", details: { challengeToken: ["challenge"], expiresAt: ["later"] } } }, { status: 401, headers: { ETag: '"pgb1.mfa"', "Retry-After": "3" } });
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => challenge() });
+  for (const login of [() => client.login("a@example.test", "secret"), () => client.realm("members").login("a@example.test", "secret"), () => client.completeOTP("otp", "123456"), () => client.realm("members").completeOTP("otp", "123456")]) {
+    await assert.rejects(login(), (error) => error instanceof MFAChallengeError &&
+      error.challenge.challengeToken === "challenge" && error.requestId === "mfa-id" && error.etag === '"pgb1.mfa"' && error.retryAfter === "3");
   }
 });
 

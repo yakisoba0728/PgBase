@@ -34,15 +34,7 @@ export class PgBaseClient {
         return new AuthRealm(this, name);
     }
     login(email, password, options, signal) {
-        return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => {
-            if (error instanceof PgBaseError && error.code === "mfa_required") {
-                const [challengeToken] = error.details.challengeToken ?? [];
-                const [expiresAt] = error.details.expiresAt ?? [];
-                if (challengeToken && expiresAt)
-                    throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-            }
-            throw error;
-        });
+        return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => { throw mfaChallenge(error); });
     }
     session(options, signal) {
         const [query, requestSignal] = recordGetArguments(options, signal);
@@ -127,13 +119,7 @@ export class PgBaseClient {
             return acceptAuthSession(this.auth, generation, session, !!(session.token && session.user));
         }
         catch (error) {
-            if (error instanceof PgBaseError && error.code === "mfa_required") {
-                const [challengeToken] = error.details.challengeToken ?? [];
-                const [expiresAt] = error.details.expiresAt ?? [];
-                if (challengeToken && expiresAt)
-                    throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-            }
-            throw error;
+            throw mfaChallenge(error);
         }
     }
     confirmPasswordReset(token, newPassword, signal) {
@@ -310,9 +296,7 @@ export class PgBaseClient {
         }
         const response = await this.fetcher(new URL(path, this.baseURL), { headers, signal });
         if (!response.ok) {
-            const body = await responseJSON(response, () => undefined);
-            const error = body?.error;
-            throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+            throw await responseError(response);
         }
         if (!response.body) {
             throw new PgBaseError(0, "event_stream_unavailable");
@@ -346,9 +330,7 @@ export class PgBaseClient {
         }
         const response = await this.fetcher(url, { ...init, headers, signal });
         if (!response.ok) {
-            const body = await responseJSON(response, () => undefined);
-            const error = body?.error;
-            throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+            throw await responseError(response);
         }
         return response;
     }
@@ -379,6 +361,23 @@ export class PgBaseClient {
                     this.requestControllers.delete(requestKey);
             } };
     }
+}
+/** Maps a non-2xx response's error envelope, keeping the server request ID. */
+async function responseError(response) {
+    const body = await responseJSON(response, () => undefined);
+    const error = body?.error;
+    const requestId = typeof error?.requestId === "string" && error.requestId ? error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+    return new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined, requestId);
+}
+/** Turns an `mfa_required` failure into a typed challenge, keeping its response metadata. */
+function mfaChallenge(error) {
+    if (!(error instanceof PgBaseError) || error.code !== "mfa_required" || error instanceof MFAChallengeError)
+        return error;
+    const [challengeToken] = error.details.challengeToken ?? [];
+    const [expiresAt] = error.details.expiresAt ?? [];
+    if (!challengeToken || !expiresAt)
+        return error;
+    return new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }, error);
 }
 /** The server's maximum native page size; larger values are clamped to it. */
 const iteratePageSize = 200;
@@ -432,13 +431,7 @@ export class AuthRealm {
             return acceptAuthSession(this.client.auth, generation, session, !!session.token);
         }
         catch (error) {
-            if (error instanceof PgBaseError && error.code === "mfa_required") {
-                const [challengeToken] = error.details.challengeToken ?? [];
-                const [expiresAt] = error.details.expiresAt ?? [];
-                if (challengeToken && expiresAt)
-                    throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-            }
-            throw error;
+            throw mfaChallenge(error);
         }
     }
     register(email, password, options, signal) { return this.authenticate("register", email, password, options, signal); }
@@ -463,13 +456,7 @@ export class AuthRealm {
             return acceptAuthSession(this.client.auth, generation, session, !!session.token);
         }
         catch (error) {
-            if (error instanceof PgBaseError && error.code === "mfa_required") {
-                const [challengeToken] = error.details.challengeToken ?? [];
-                const [expiresAt] = error.details.expiresAt ?? [];
-                if (challengeToken && expiresAt)
-                    throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-            }
-            throw error;
+            throw mfaChallenge(error);
         }
     }
     profile(options, signal) {

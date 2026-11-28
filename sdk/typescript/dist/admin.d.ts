@@ -373,7 +373,9 @@ export declare class AdminAPIError extends Error {
     readonly code: string;
     readonly details: Record<string, string[]>;
     readonly retryAfter?: string | undefined;
-    constructor(status: number, code: string, details?: Record<string, string[]>, retryAfter?: string | undefined);
+    readonly requestId?: string | undefined;
+    /** `requestId` is the server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    constructor(status: number, code: string, details?: Record<string, string[]>, retryAfter?: string | undefined, requestId?: string | undefined);
 }
 /** The preview binds the exact request body and replay identity. Inspect the
  * copy returned by preview; editing it cannot change what apply submits. */

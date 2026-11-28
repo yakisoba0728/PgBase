@@ -66,7 +66,8 @@ export type BackupEntry = { id: string; createdAt: string; size: number; postgre
 export type BackupJob = { id: string; operation: "create" | "restore"; backupId: string; status: "running" | "completed" | "failed"; phase: string; error?: string; createdAt: string; updatedAt: string };
 
 export class AdminAPIError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly details: Record<string, string[]> = {}, readonly retryAfter?: string) { super(code); this.name = "AdminAPIError"; }
+  /** `requestId` is the server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+  constructor(readonly status: number, readonly code: string, readonly details: Record<string, string[]> = {}, readonly retryAfter?: string, readonly requestId?: string) { super(code); this.name = "AdminAPIError"; }
 }
 
 /** The preview binds the exact request body and replay identity. Inspect the
@@ -300,8 +301,9 @@ export class PgBaseAdminClient {
     assertCurrent();
     if (!response.ok) {
       if (response.status === 401) { this.#csrf = ""; this.#generation++; }
-      const data = body as { error?: { code?: string; details?: Record<string, string[]> } } | undefined;
-      throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined);
+      const data = body as { error?: { code?: string; details?: Record<string, string[]>; requestId?: unknown } } | undefined;
+      const requestId = typeof data?.error?.requestId === "string" && data.error.requestId ? data.error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+      throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined, requestId);
     }
     return body as T;
   }
