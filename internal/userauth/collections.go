@@ -464,9 +464,9 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 		if err := s.resolveAuthRelationIdentities(ctx, tx, attributes, fields); err != nil {
 			return err
 		}
-		changes, ok := prepareAuthPasswordFields(fields, attributes, false)
-		if !ok {
-			return ErrValidation
+		changes, err := prepareAuthPasswordFields(fields, attributes, false, s.customPasswordHasher(ctx))
+		if err != nil {
+			return err
 		}
 		merged := map[string]any{}
 		if decodeAuthProfile(existingRaw, &merged) != nil {

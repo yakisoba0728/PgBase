@@ -451,9 +451,12 @@ func (s *Service) CreateAuthRecord(ctx context.Context, collectionID uuid.UUID, 
 		if !validateTypedProfile(attributes, fields, false) {
 			return fieldError(ErrValidation, "fields", "invalid")
 		}
-		storedFields, ok := prepareAuthPasswordFields(fields, attributes, true)
-		if !ok || !validateTypedProfile(storedFields, fields, true) {
+		storedFields, err := prepareAuthPasswordFields(fields, attributes, true, s.customPasswordHasher(ctx))
+		if errors.Is(err, ErrValidation) || err == nil && !validateTypedProfile(storedFields, fields, true) {
 			return fieldError(ErrValidation, "fields", "invalid")
+		}
+		if err != nil {
+			return err
 		}
 		raw, err := json.Marshal(storedFields)
 		if err != nil {
@@ -574,9 +577,9 @@ func (s *Service) updateAuthRecord(ctx context.Context, collectionID, id uuid.UU
 		if err := s.resolveAuthRelationIdentities(ctx, tx, in.Fields, fields); err != nil {
 			return err
 		}
-		changes, ok := prepareAuthPasswordFields(fields, in.Fields, false)
-		if !ok {
-			return ErrValidation
+		changes, err := prepareAuthPasswordFields(fields, in.Fields, false, s.customPasswordHasher(ctx))
+		if err != nil {
+			return err
 		}
 		for k, v := range changes {
 			if v == nil {

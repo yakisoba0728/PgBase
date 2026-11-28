@@ -49,8 +49,11 @@ func (s *Service) prepareRegistrationProfile(ctx context.Context, tx pgx.Tx, use
 	if !validateTypedProfile(profile, fields, false) {
 		return nil, nil, ErrValidation
 	}
-	profile, ok := prepareAuthPasswordFields(fields, profile, true)
-	if !ok || !validateTypedProfile(profile, fields, true) {
+	profile, err = prepareAuthPasswordFields(fields, profile, true, s.customPasswordHasher(ctx))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !validateTypedProfile(profile, fields, true) {
 		return nil, nil, ErrValidation
 	}
 	if err := validateAuthRelationTargets(ctx, tx, user.ID, profile, fields); err != nil {
