@@ -124,6 +124,16 @@ jobs:
       - name: Vet unit build
         run: go vet ./...
 
+      # PRs run only a PostgreSQL smoke set, so compile every tagged test here
+      # (no database needed). Otherwise a PR can break an integration-only
+      # helper and turn main red after merge, as #162/#163 did. The first
+      # command is the exact main-push build; the second adds the tags that
+      # layer on top of it (multiprocess, load, sdkconformance, release, ...).
+      - name: Vet tagged test builds
+        run: |
+          go vet -tags=integration ./...
+          go vet -tags='integration multiprocess load sdkconformance releaseartifacts restore upgrade e2e compose cosignintegration' ./...
+
       - name: Test unit suite with skip policy
         shell: bash
         run: |
@@ -285,10 +295,6 @@ jobs:
           scripts/install-test-pg-tools.sh "$tools_directory"
           echo "$tools_directory" >> "$GITHUB_PATH"
           echo "TEST_PGBASE_POSTGRES_IMAGE=$POSTGRES_IMAGE" >> "$GITHUB_ENV"
-
-      - name: Vet integration build
-        if: env.PGBASE_FULL_INTEGRATION_RACE == 'true' && !matrix.postgres.shard
-        run: go vet -tags=integration ./...
 
       # The S3 fixture image is built from pinned MinIO source
       # (tests/filestore/Dockerfile), which takes about four minutes cold.
