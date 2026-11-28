@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -505,6 +506,30 @@ final class PgBaseClient {
     }),
     cancellation,
   );
+
+  /// Removes the signed-in user's link to an OAuth provider.
+  Future<void> oauthUnlink(
+    String provider, {
+    CancellationToken? cancellation,
+  }) async => request(
+    'DELETE',
+    '/api/v1/auth/oauth/providers/${Uri.encodeComponent(provider)}',
+    cancellation: cancellation,
+  );
+
+  /// The signed-in user's stored OAuth avatar bytes.
+  Future<Uint8List> avatar({CancellationToken? cancellation}) async {
+    final response = await AuthScope(auth).run(
+      () => transport.download(
+        '/api/v1/auth/avatar',
+        headers: headersFor(null),
+        cancellation: cancellation,
+      ),
+    );
+    if (response.status < 200 || response.status >= 300)
+      throw pgBaseError(response);
+    return response.bytes;
+  }
 
   /// [codeVerifier] is the value returned by start/link; it must match when sent.
   Future<UserSession> oauthComplete(

@@ -197,6 +197,49 @@ void main() {
     );
   });
 
+  test('OAuth unlink, avatar and job run history reach their routes', () async {
+    final requests = <http.Request>[];
+    Future<http.Response> handler(http.Request request) async {
+      requests.add(request);
+      if (request.url.path == '/api/v1/auth/avatar') {
+        return http.Response.bytes(
+          [137, 80, 78, 71],
+          200,
+          headers: const {'content-type': 'image/png'},
+        );
+      }
+      if (request.url.path.endsWith('/runs')) {
+        return http.Response(
+          '{"items":[],"retention":{"maximumRuns":100,"maximumAgeSeconds":60}}',
+          200,
+          headers: const {'content-type': 'application/json'},
+        );
+      }
+      return http.Response('', 204);
+    }
+
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient(handler),
+      auth: AuthStore(initialToken: 'user-token'),
+    );
+    await client.oauthUnlink('google/workspace');
+    expect(await client.avatar(), [137, 80, 78, 71]);
+    final admin = PgBaseAdminClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient(handler),
+    );
+    final page = await admin.jobRuns('job-1', cursor: 'next', limit: 5);
+    expect(page['retention'], isA<JsonObject>());
+    expect(requests.map((request) => '${request.method} ${request.url}'), [
+      'DELETE http://pgbase.test/api/v1/auth/oauth/providers/google%2Fworkspace',
+      'GET http://pgbase.test/api/v1/auth/avatar',
+      'GET http://pgbase.test/api/admin/jobs/job-1/runs?limit=5&cursor=next',
+    ]);
+    expect(requests[0].headers['authorization'], 'Bearer user-token');
+    expect(requests[1].headers['authorization'], 'Bearer user-token');
+  });
+
   test('single-record reads send expand with the projection', () async {
     final urls = <Uri>[];
     final client = PgBaseClient(

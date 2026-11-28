@@ -333,6 +333,24 @@ final class PgBaseAdminClient {
         cancellation: cancellation,
       );
 
+  /// One job's runs, newest first, as `{items, nextCursor?, retention}`. Pass
+  /// the previous page's `nextCursor` as [cursor]. The route is absent (404)
+  /// when the process runs no job worker.
+  Future<JsonObject> jobRuns(
+    String id, {
+    String? cursor,
+    int? limit,
+    CancellationToken? cancellation,
+  }) => _object(
+    'GET',
+    '/api/admin/jobs/${Uri.encodeComponent(id)}/runs',
+    query: {
+      if (limit != null) 'limit': '$limit',
+      if (cursor != null) 'cursor': cursor,
+    },
+    cancellation: cancellation,
+  );
+
   Future<JsonObject> fileStorageSettings({CancellationToken? cancellation}) =>
       _object('GET', '/api/admin/storage/files', cancellation: cancellation);
   Future<JsonObject> updateFileStorage(

@@ -163,6 +163,18 @@ export class PgBaseAdminClient {
     jobs(signal) { return this.request("/api/admin/jobs", {}, signal); }
     configureJob(id, schedule, enabled, signal, timezone) { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ schedule, enabled, ...(timezone === undefined ? {} : { timezone }) }) }, signal); }
     queueJob(id, signal) { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/run`, { method: "POST" }, signal); }
+    /**
+     * One job's runs, newest first; pass the previous page's `nextCursor` as
+     * `cursor`. The route is absent (404) when the process runs no job worker.
+     */
+    jobRuns(id, options = {}, signal) {
+        const query = new URLSearchParams();
+        if (options.limit !== undefined)
+            query.set("limit", String(options.limit));
+        if (options.cursor !== undefined)
+            query.set("cursor", options.cursor);
+        return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/runs${query.size ? `?${query}` : ""}`, {}, signal);
+    }
     fileStorageSettings(signal) { return this.request("/api/admin/storage/files", {}, signal); }
     updateFileStorage(input, signal) { return this.request("/api/admin/storage/files", { method: "PUT", body: JSON.stringify(input) }, signal); }
     async testFileStorage(signal) { await this.request("/api/admin/storage/files/test", { method: "POST" }, signal); }

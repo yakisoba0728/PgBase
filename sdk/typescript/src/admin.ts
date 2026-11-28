@@ -51,6 +51,11 @@ export type SchemaImportPlan = { baseVersion: number; checksum: string; policyCh
 export type SchemaImportResult = { operationId: string; status: "running" | "unknown" | "committed" | "failed"; version?: number; applied?: number };
 export type AdministratorSession = { administrator: { id: string; email: string; createdAt: string }; expiresAt: string };
 export type ImpersonatedUserSession = { token: string; user: { id: string; email: string; verified: boolean; createdAt: string }; expiresAt: string; impersonated: true; impersonatingAdministratorId: string };
+/** `abandoned` is a run still recorded as running whose lease expired or was replaced. */
+export type JobRunStatus = "running" | "succeeded" | "failed" | "superseded" | "abandoned";
+/** `attempt` is 1 for an occurrence's first try; `error` is at most 1,024 characters. */
+export type JobRun = { id: number; status: JobRunStatus; attempt: number; scheduledAt?: string; startedAt: string; finishedAt?: string; durationMs?: number; error?: string };
+export type JobRunPage = { items: JobRun[]; nextCursor?: string; retention: { maximumRuns: number; maximumAgeSeconds: number } };
 export type ScheduledJob = { id: string; name: string; schedule: string; enabled: boolean; registered: boolean; settingsManaged?: boolean; running: boolean; nextRunAt: string; lastStartedAt?: string; lastFinishedAt?: string; attempts: number; failed: boolean };
 export type RequestLogPage = { items: Array<{ id: number; at: string; method: string; route: string; status: number; durationMs: number }>; nextBefore?: number; oldestId: number };
 export type FileStorageSettings = { driver: "local" | "s3"; bucket: string; region: string; endpoint: string; accessKey: string; usePathStyle: boolean; secretConfigured: boolean; revision: number };
@@ -203,6 +208,16 @@ export class PgBaseAdminClient {
   jobs(signal?: AbortSignal): Promise<{ items: ScheduledJob[]; workerEnabled: boolean }> { return this.request("/api/admin/jobs", {}, signal); }
   configureJob(id: string, schedule: string, enabled: boolean, signal?: AbortSignal, timezone?: string): Promise<void> { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ schedule, enabled, ...(timezone === undefined ? {} : { timezone }) }) }, signal); }
   queueJob(id: string, signal?: AbortSignal): Promise<void> { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/run`, { method: "POST" }, signal); }
+  /**
+   * One job's runs, newest first; pass the previous page's `nextCursor` as
+   * `cursor`. The route is absent (404) when the process runs no job worker.
+   */
+  jobRuns(id: string, options: { cursor?: string; limit?: number } = {}, signal?: AbortSignal): Promise<JobRunPage> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
+    return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/runs${query.size ? `?${query}` : ""}`, {}, signal);
+  }
   fileStorageSettings(signal?: AbortSignal): Promise<FileStorageSettings> { return this.request("/api/admin/storage/files", {}, signal); }
   updateFileStorage(input: FileStorageUpdate, signal?: AbortSignal): Promise<FileStorageSettings> { return this.request("/api/admin/storage/files", { method: "PUT", body: JSON.stringify(input) }, signal); }
   async testFileStorage(signal?: AbortSignal): Promise<void> { await this.request("/api/admin/storage/files/test", { method: "POST" }, signal); }

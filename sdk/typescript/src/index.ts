@@ -532,6 +532,10 @@ export class AuthRealm {
     } finally { adapter.close?.(); }
   }
   oauthLink(currentPassword: string, provider: string, redirectUri: string, options?: OAuthStartOptions | AbortSignal, signal?: AbortSignal): Promise<OAuthStart> { const [start, requestSignal] = oauthStartArguments(options, signal); return this.client._request("/api/v1/auth/oauth/link", { method: "POST", body: JSON.stringify({ currentPassword, provider, redirectUri, ...start }) }, requestSignal); }
+  /** Removes the signed-in user's link to an OAuth provider. */
+  oauthUnlink(provider: string, signal?: AbortSignal): Promise<void> { return this.client._request(`/api/v1/auth/oauth/providers/${encodeURIComponent(provider)}`, { method: "DELETE" }, signal); }
+  /** The signed-in user's stored OAuth avatar; show it with `URL.createObjectURL`. */
+  avatar(signal?: AbortSignal): Promise<Blob> { return this.client._blob("/api/v1/auth/avatar", {}, signal); }
   async oauthComplete<T extends RecordData = RecordData>(provider: string, state: string, code: string, options?: OAuthCompleteOptions<T> | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> { const [query, requestSignal] = recordGetArguments(options, signal); const generation = this.client.auth.generation; const session = await this.client._request<UserSession>(authFieldsPath("/api/v1/auth/oauth/complete", query), { method: "POST", body: JSON.stringify({ provider, state, code, ...(query?.codeVerifier === undefined ? {} : { codeVerifier: query.codeVerifier }), ...(query?.profile === undefined ? {} : { fields: query.profile }) }) }, requestSignal, query?.requestKey); return acceptAuthSession(this.client.auth, generation, session, !!(session.token && session.user)); }
   oauthCompleteFromURL<T extends RecordData = RecordData>(provider: string, callbackURL: string | URL, options?: OAuthCompleteOptions<T> | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> {
     const url = typeof callbackURL === "string" ? new URL(callbackURL) : callbackURL;

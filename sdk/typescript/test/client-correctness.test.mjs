@@ -391,6 +391,35 @@ test("public record scope uses the anonymous routes without the bearer", async (
   assert.throws(() => client.records("posts", { scope: "service" }), { code: "invalid_record_scope" });
 });
 
+test("OAuth unlink, avatar and job run history reach their routes", async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ method: init.method ?? "GET", url: String(url), authorization: init.headers.get("Authorization") });
+    if (String(url).endsWith("/avatar")) return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } });
+    if (String(url).includes("/runs")) return Response.json({ items: [{ id: 7, status: "succeeded", attempt: 1, startedAt: "now" }], retention: { maximumRuns: 100, maximumAgeSeconds: 60 } });
+    return new Response(null, { status: 204 });
+  };
+  const client = new PgBaseClient("http://pgbase.test", { fetch });
+  client.auth.save("user-token", { id: "user" });
+  const realm = client.realm("users");
+  await realm.oauthUnlink("google/workspace");
+  const avatar = await realm.avatar();
+  assert.equal(avatar.type, "image/png");
+  assert.deepEqual([...new Uint8Array(await avatar.arrayBuffer())], [137, 80, 78, 71]);
+  const admin = new PgBaseAdminClient("http://pgbase.test", { fetch });
+  const page = await admin.jobRuns("job/1", { cursor: "next", limit: 5 });
+  assert.equal(page.items[0].status, "succeeded");
+  await admin.jobRuns("job-2");
+  assert.deepEqual(calls.map(({ method, url }) => `${method} ${url}`), [
+    "DELETE http://pgbase.test/api/v1/auth/oauth/providers/google%2Fworkspace",
+    "GET http://pgbase.test/api/v1/auth/avatar",
+    "GET http://pgbase.test/api/admin/jobs/job%2F1/runs?limit=5&cursor=next",
+    "GET http://pgbase.test/api/admin/jobs/job-2/runs",
+  ]);
+  assert.equal(calls[0].authorization, "Bearer user-token");
+  assert.equal(calls[1].authorization, "Bearer user-token");
+});
+
 test("file downloads send the bearer and return the bytes", async () => {
   const calls = [];
   let busy = false;

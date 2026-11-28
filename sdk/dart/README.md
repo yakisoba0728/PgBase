@@ -193,7 +193,10 @@ Redirect flows opt in with `oauthStart(..., requireCodeVerifier: true)` (also
 `oauthLink` and `oauthStartAndOpen`), keep `codeVerifier` across the redirect
 themselves, and pass it as `oauthComplete(..., codeVerifier: verifier)` or
 `oauthCompleteFromUri(..., codeVerifier: verifier)`. Servers before v0.5.0
-reject the opt-in with 400.
+reject the opt-in with 400. `oauthUnlink(provider)` removes a linked provider
+from the signed-in user, and `avatar()` returns that user's stored OAuth avatar
+bytes. The administrator client's `jobRuns(id, cursor:, limit:)` pages one job's
+run history newest first; the route is absent (404) when no job worker runs.
 
 Use the explicit auth realm to discover methods and refresh a session:
 

@@ -258,6 +258,27 @@ export type ImpersonatedUserSession = {
     impersonated: true;
     impersonatingAdministratorId: string;
 };
+/** `abandoned` is a run still recorded as running whose lease expired or was replaced. */
+export type JobRunStatus = "running" | "succeeded" | "failed" | "superseded" | "abandoned";
+/** `attempt` is 1 for an occurrence's first try; `error` is at most 1,024 characters. */
+export type JobRun = {
+    id: number;
+    status: JobRunStatus;
+    attempt: number;
+    scheduledAt?: string;
+    startedAt: string;
+    finishedAt?: string;
+    durationMs?: number;
+    error?: string;
+};
+export type JobRunPage = {
+    items: JobRun[];
+    nextCursor?: string;
+    retention: {
+        maximumRuns: number;
+        maximumAgeSeconds: number;
+    };
+};
 export type ScheduledJob = {
     id: string;
     name: string;
@@ -453,6 +474,14 @@ export declare class PgBaseAdminClient {
     }>;
     configureJob(id: string, schedule: string, enabled: boolean, signal?: AbortSignal, timezone?: string): Promise<void>;
     queueJob(id: string, signal?: AbortSignal): Promise<void>;
+    /**
+     * One job's runs, newest first; pass the previous page's `nextCursor` as
+     * `cursor`. The route is absent (404) when the process runs no job worker.
+     */
+    jobRuns(id: string, options?: {
+        cursor?: string;
+        limit?: number;
+    }, signal?: AbortSignal): Promise<JobRunPage>;
     fileStorageSettings(signal?: AbortSignal): Promise<FileStorageSettings>;
     updateFileStorage(input: FileStorageUpdate, signal?: AbortSignal): Promise<FileStorageSettings>;
     testFileStorage(signal?: AbortSignal): Promise<void>;
