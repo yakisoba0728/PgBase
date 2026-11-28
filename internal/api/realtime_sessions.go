@@ -137,19 +137,25 @@ func realtimeSessionRoutes(dependencies Dependencies) []route {
 	}
 }
 
+// optionalRealtimeAdmission resolves who a realtime request speaks for. An
+// explicit Authorization header wins over the administrator cookie: the
+// browser attaches that Path=/ cookie to every same-origin request, including
+// those of an application served from the public directory, and user routes
+// never take the administrator cookie as user identity. The cookie is used
+// only when no Authorization header is sent.
 func optionalRealtimeAdmission(d Dependencies, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookieName := adminCookieNameForRequest(r, d.PublicURL, d.trustedProxies())
-		if _, err := r.Cookie(cookieName); err == nil {
-			middleware := adminSameOriginReadMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
-			if r.Method == http.MethodPost {
-				middleware = adminSessionMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
-			}
-			middleware.ServeHTTP(w, r)
-			return
-		}
 		values := r.Header.Values("Authorization")
 		if len(values) == 0 {
+			cookieName := adminCookieNameForRequest(r, d.PublicURL, d.trustedProxies())
+			if _, err := r.Cookie(cookieName); err == nil {
+				middleware := adminSameOriginReadMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
+				if r.Method == http.MethodPost {
+					middleware = adminSessionMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
+				}
+				middleware.ServeHTTP(w, r)
+				return
+			}
 			anonymousSessionMiddleware(next).ServeHTTP(w, r)
 			return
 		}
