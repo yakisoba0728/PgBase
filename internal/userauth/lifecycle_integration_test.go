@@ -76,6 +76,47 @@ func TestManagedUserLifecycle(t *testing.T) {
 	}
 }
 
+// The admin UI asks before "Mark unverified" and offers Undo only for "Mark verified" on the strength of this contract.
+func TestSetUserVerifiedRevokesSessionsOnlyWhenClearing(t *testing.T) {
+	pool := newUserAuthPool(t)
+	service := NewService(pool, adminauth.NewArgon2idPasswords(), []byte("0123456789abcdef0123456789abcdef"), time.Hour)
+	ctx := context.Background()
+	password := "correct horse battery staple"
+	registered, err := service.Register(ctx, "verified-flag@example.com", password, "verified-register")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verified, err := service.SetUserVerified(ctx, registered.User.ID, true)
+	if err != nil || !verified.Verified {
+		t.Fatalf("SetUserVerified(true) = %#v, %v", verified, err)
+	}
+	if _, err := service.Authenticate(ctx, registered.RawToken); err != nil {
+		t.Fatalf("Authenticate after marking verified = %v", err)
+	}
+
+	unverified, err := service.SetUserVerified(ctx, registered.User.ID, false)
+	if err != nil || unverified.Verified {
+		t.Fatalf("SetUserVerified(false) = %#v, %v", unverified, err)
+	}
+	if _, err := service.Authenticate(ctx, registered.RawToken); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("Authenticate after marking unverified = %v", err)
+	}
+
+	if _, err := service.SetUserVerified(ctx, registered.User.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Authenticate(ctx, registered.RawToken); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("marking verified again revived token: %v", err)
+	}
+	if _, err := service.Login(ctx, registered.User.Email, password, "verified-fresh-login"); err != nil {
+		t.Fatalf("fresh login after marking verified again = %v", err)
+	}
+	if _, err := service.SetUserVerified(ctx, uuid.New(), false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetUserVerified missing user = %v", err)
+	}
+}
+
 func TestChangePasswordRequiresCurrentAndRevokesEverySession(t *testing.T) {
 	pool := newUserAuthPool(t)
 	service := NewService(pool, adminauth.NewArgon2idPasswords(), []byte("0123456789abcdef0123456789abcdef"), time.Hour)

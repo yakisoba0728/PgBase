@@ -8,6 +8,7 @@ Sign in to the administrator UI and open **Users**. The page shows public users'
 
 - **Deactivate** confirms the action, makes the account inactive and revokes all its stored sessions in one transaction. The user's existing records and ownership remain intact.
 - **Activate** permits fresh login. It never restores previously revoked sessions.
+- **Mark unverified** confirms the action, clears the account's verified flag and revokes all its stored sessions in one transaction. **Mark verified** runs at once and offers Undo; it never restores sessions revoked by an earlier **Mark unverified**.
 - **Revoke sessions** confirms the action and revokes every previously unrevoked stored session for that user. The reported count includes expired rows that were not already marked revoked. An active user can log in again immediately.
 
 Controls are disabled during a mutation so a second action cannot overlap it. Failed operations leave an error and permit retry. Navigation or administrator-session replacement prevents old request completions from changing the new page.
@@ -23,10 +24,13 @@ These routes use the administrator cookie. Reads enforce the existing same-origi
 | `GET /api/admin/users` | Optional `after=<UUID>`, `limit=1..100` (default 50), `authCollectionId=<UUID>`, `q=<email substring or exact user id>`, `total=true` | `200 {items:[user],nextAfter?:UUID,total?:number,totalCapped?:true}` |
 | `GET /api/admin/users/{id}` | No body | `200 user` |
 | `PATCH /api/admin/users/{id}` | JSON `{active:boolean}` | `200 user` |
+| `PUT /api/admin/users/{id}/verification` | JSON `{verified:boolean}` | `200 user` |
 | `POST /api/admin/users/{id}/revoke-sessions` | No body | `200 {revokedSessions:number}` |
 | `POST /api/admin/users/{id}/impersonate` | `{durationSeconds?:60..900}` | Temporary user session with explicit administrator origin |
 
 The `user` shape is `{id,authCollectionId,email,verified,active,createdAt,updatedAt}`.
+
+Setting `verified:false` revokes every stored session of the user in the same transaction, like deactivation. Setting `verified:true` changes only the flag and does not restore revoked sessions.
 
 Filters combine with the `after` keyset: `authCollectionId` uses `(auth_collection_id,id)`; `q` matches an exact UUID or a case-insensitive literal email substring. `%`, `_` and backslash are literal characters. Schema 66 adds a pg_trgm GIN index for email searches; fewer than three searchable characters can still require a scan. `total=true` adds the number of matching users; it counts at most 10,000 and then reports `total:10000,totalCapped:true`. An unknown filter value, an empty parameter or `q` longer than 320 bytes returns 400. It never includes password hashes, session tokens or rate-limit data. Empty lists return `items:[]`; the last page omits `nextAfter`. Unknown/duplicate query fields, invalid IDs and malformed bodies return 400. A missing target user returns 404. Database failures return a redacted 503. Responses use `Cache-Control: no-store`.
 

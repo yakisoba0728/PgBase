@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as collections from "../api/authCollections";
 import { ApiError } from "../api/http";
 import * as users from "../api/users";
+import * as notifications from "../components/Toast";
 import { setLanguage } from "../i18n";
 import { UsersView } from "./UsersView";
 
@@ -133,4 +134,35 @@ it("requires the user ID to confirm deletion when an OAuth user has no email", a
   fireEvent.change(dialog.getByRole("textbox", { name: `Type ${user.id} to confirm` }), { target: { value: user.id } });
   fireEvent.click(confirm);
   await waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("c", user.id));
+});
+
+it("asks before marking a user unverified, which signs them out, and offers no Undo", async () => {
+  vi.spyOn(users, "getUser").mockResolvedValue(user);
+  const set = vi.spyOn(users, "setUserVerified").mockResolvedValue({ ...user, verified: false });
+  const notify = vi.spyOn(notifications, "toast").mockImplementation(() => {});
+  renderUsers();
+  const pane = within(await screen.findByRole("region", { name: "User" }));
+  fireEvent.click(await pane.findByRole("button", { name: "Mark unverified" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("heading").textContent).toBe(`Mark ${user.email} unverified?`);
+  expect(dialog.getByText(/Existing sessions stop working/)).toBeInTheDocument();
+  expect(set).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByRole("button", { name: "Mark unverified" }));
+  await waitFor(() => expect(set).toHaveBeenCalledExactlyOnceWith(user.id, false));
+  await waitFor(() => expect(notify).toHaveBeenCalled());
+  expect(notify).toHaveBeenCalledWith("Marked unverified. Existing sessions were signed out.", "success", undefined);
+});
+
+it("marks an unverified user verified at once and offers Undo", async () => {
+  const unverified = { ...user, verified: false };
+  vi.mocked(users.listUsers).mockResolvedValue({ items: [unverified], total: 1 });
+  vi.spyOn(users, "getUser").mockResolvedValue(unverified);
+  const set = vi.spyOn(users, "setUserVerified").mockResolvedValue(user);
+  const notify = vi.spyOn(notifications, "toast").mockImplementation(() => {});
+  renderUsers();
+  const pane = within(await screen.findByRole("region", { name: "User" }));
+  fireEvent.click(await pane.findByRole("button", { name: "Mark verified" }));
+  await waitFor(() => expect(set).toHaveBeenCalledExactlyOnceWith(user.id, true));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("Saved.", "success", expect.objectContaining({ label: "Undo" })));
 });
