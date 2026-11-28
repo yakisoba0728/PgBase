@@ -221,6 +221,10 @@ func newWithCatalogPreflight(
 		return nil, err
 	}
 	realtimeService := realtime.NewService(pool, normalized.Logger, schemaService)
+	realtimeService.SetRecorder(metrics)
+	if err := realtimeService.SetOutboxRetention(normalized.Operations.RealtimeOutboxRetention); err != nil {
+		return nil, fmt.Errorf("configure realtime outbox retention: %w", err)
+	}
 	runtimeSettingsKey := normalized.RuntimeSettingsEncryptionKey
 	if len(runtimeSettingsKey) == 0 {
 		runtimeSettingsKey = normalized.TokenSecret

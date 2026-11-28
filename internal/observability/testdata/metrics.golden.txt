@@ -107,3 +107,6 @@ pgbase_http_requests_total{method="GET",route="/health/live",status="2xx"} 1
 # HELP pgbase_observability_dropped_events_total Total invalid telemetry events dropped before labels were created.
 # TYPE pgbase_observability_dropped_events_total counter
 pgbase_observability_dropped_events_total 1
+# HELP pgbase_realtime_outbox_pruned_total Total delivered record outbox rows removed by retention.
+# TYPE pgbase_realtime_outbox_pruned_total counter
+pgbase_realtime_outbox_pruned_total 0

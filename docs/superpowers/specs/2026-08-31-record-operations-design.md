@@ -80,6 +80,8 @@ Identity sequence는 rollback gap과 commit 순서 역전이 가능하므로 glo
 
 `record_outbox`는 event ID를 audit event에 연결하고 `record.mutation.v1` topic, resource/version/operation과 versioned JSON mutation envelope를 저장한다. create/update는 DB round-trip 뒤 정규화된 변경 값을, delete는 tombstone metadata를 담는다. 전체 record snapshot을 매 mutation마다 복제하지 않아 최대 필드/대형 record의 write amplification을 제한한다.
 
+> 2026-11 갱신: realtime delivery(000014) 이후 outbox row는 public record 전체(`envelope.publicRecord`)와 hidden 필드를 포함한 owner snapshot(`record_snapshot`)을 함께 저장하고, delete는 전체 preimage를 담는다. 따라서 위의 "snapshot을 복제하지 않는다"는 더 이상 사실이 아니다. 비용은 outbox retention(000075, 기본 7일, 최소 24시간 replay window)으로 제한한다. 배달된 event만 삭제하고 pending/dead와 audit event는 유지한다. [Realtime](../../realtime.md#outbox-retention) 참고.
+
 이번 slice는 writer까지만 제공한다. delivery state, consumer lease/fencing, retry/dead-letter, NOTIFY, SSE projection은 후속 설계다. outbox row가 보인다면 record/revision/audit도 commit됐다는 의미만 보장한다.
 
 ### create idempotency result

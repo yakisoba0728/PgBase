@@ -487,6 +487,11 @@ func runDoctor(ctx context.Context, args []string, env environment, streams IO) 
 	if requestLogErr != nil {
 		runtime.logger.WarnContext(ctx, "request log warnings could not be completed", "error", requestLogErr)
 	}
+	outboxWarnings, outboxErr := doctor.RealtimeOutboxWarnings(ctx, runtime.pool, runtime.options.Operations.RealtimeOutboxRetention)
+	report.Findings = append(report.Findings, outboxWarnings...)
+	if outboxErr != nil {
+		runtime.logger.WarnContext(ctx, "realtime outbox warnings could not be completed", "error", outboxErr)
+	}
 	// A run that stopped early is still printed, because the findings gathered
 	// before the failure are real. Appending the signal last marks the report as
 	// truncated without reordering those findings, so an operator never reads a

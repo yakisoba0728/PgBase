@@ -109,6 +109,11 @@
       "name": "pgbase_observability_dropped_events_total",
       "type": "COUNTER",
       "metricCount": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_pruned_total",
+      "type": "COUNTER",
+      "metricCount": 1
     }
   ],
   "samples": [

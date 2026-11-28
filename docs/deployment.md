@@ -134,6 +134,7 @@ The production binary reads configuration from environment variables. A rejected
 | `PGBASE_STATEMENT_TIMEOUT` | Go duration; default `5s`. Applies to ordinary request and diagnostic SQL. System migrations and approved collection DDL disable this statement limit locally so large schema work can finish; they retain a 5-second lock-acquisition timeout and remain cancelable through the command/request context. |
 | `PGBASE_SCHEMA_APPLY_TIMEOUT` | Go duration; default `10m`. Bounds the administrator schema-apply HTTP route without widening ordinary request deadlines. |
 | `PGBASE_SHUTDOWN_TIMEOUT` | Go duration; default `15s`. |
+| `PGBASE_REALTIME_OUTBOX_RETENTION` | Go duration; default `168h` (7 days), minimum `24h`. How long a delivered record mutation event stays in `pgbase_meta.record_outbox` before the realtime worker prunes it. Pending and dead deliveries are never pruned. See [Realtime](realtime.md#outbox-retention). |
 | `PGBASE_STOP_GRACE_PERIOD` | Compose stop grace Go duration; default `20s`. When set, it must be at least `PGBASE_SHUTDOWN_TIMEOUT + 5s`; pgBase refuses startup when the margin is smaller. |
 | `PGBASE_SQL_CONSOLE_COMPILER_URL`, `PGBASE_SQL_CONSOLE_READ_URL`, `PGBASE_SQL_CONSOLE_WRITER_URL` | Unset by default, which leaves the administrator SQL console off (its routes return 404). Set all three to enable the read-only console; setting only some is a startup error. See [Administrator SQL console](#administrator-sql-console). |
 

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yakisoba0728/PgBase/internal/api"
+	"github.com/yakisoba0728/PgBase/internal/realtime"
 )
 
 const (
@@ -134,6 +135,12 @@ func (o Options) Normalized() (Options, error) {
 	}
 	if o.PublicDir != "" && !filepath.IsAbs(o.PublicDir) {
 		return Options{}, fmt.Errorf("PublicDir: must be an absolute path")
+	}
+	if o.Operations.RealtimeOutboxRetention == 0 {
+		o.Operations.RealtimeOutboxRetention = realtime.DefaultOutboxRetention
+	}
+	if o.Operations.RealtimeOutboxRetention < realtime.ReplayRetention {
+		return Options{}, fmt.Errorf("Operations.RealtimeOutboxRetention: must be at least %s", realtime.ReplayRetention)
 	}
 	if o.AdminSessionTTL == 0 {
 		o.AdminSessionTTL = 12 * time.Hour

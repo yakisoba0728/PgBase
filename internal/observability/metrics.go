@@ -28,6 +28,7 @@ const (
 	EventKindOperation        EventKind = "operation"
 	EventKindTransactionRetry EventKind = "transaction_retry"
 	EventKindReadiness        EventKind = "readiness"
+	EventKindCount            EventKind = "count"
 )
 
 // Component is a bounded application subsystem label.
@@ -40,6 +41,7 @@ const (
 	ComponentAdminAuth      Component = "admin_auth"
 	ComponentRelation       Component = "relation"
 	ComponentRequestLog     Component = "request_log"
+	ComponentRealtime       Component = "realtime"
 )
 
 // Operation is a bounded application operation label.
@@ -61,6 +63,17 @@ const (
 	OperationRelationExpand  Operation = "relation_expand"
 	OperationRelationRead    Operation = "relation_read"
 	OperationRequestLogPrune Operation = "request_log_prune"
+	// OperationRealtimeOutboxPrune is one bounded delivered-outbox retention batch.
+	OperationRealtimeOutboxPrune Operation = "realtime_outbox_prune"
+)
+
+// Counter is a bounded application counter label.
+type Counter string
+
+const (
+	// CounterRealtimeOutboxPruned counts delivered record_outbox rows removed
+	// by retention.
+	CounterRealtimeOutboxPruned Counter = "realtime_outbox_pruned"
 )
 
 // Outcome is a bounded operation result label.
@@ -110,6 +123,8 @@ type Event struct {
 	exhausted          bool
 	readinessComponent ReadinessComponent
 	ready              bool
+	counter            Counter
+	count              int64
 }
 
 // OperationEvent constructs an operation event. The component is derived from
@@ -145,6 +160,8 @@ func componentForOperation(operation Operation) Component {
 		return ComponentRelation
 	case OperationRequestLogPrune:
 		return ComponentRequestLog
+	case OperationRealtimeOutboxPrune:
+		return ComponentRealtime
 	default:
 		return ""
 	}
@@ -156,6 +173,11 @@ func TransactionRetryEvent(cause RetryCause, exhausted bool) Event {
 
 func ReadinessEvent(component ReadinessComponent, ready bool) Event {
 	return Event{kind: EventKindReadiness, readinessComponent: component, ready: ready}
+}
+
+// RealtimeOutboxPrunedEvent adds rows to the delivered-outbox pruned counter.
+func RealtimeOutboxPrunedEvent(rows int64) Event {
+	return Event{kind: EventKindCount, counter: CounterRealtimeOutboxPruned, count: rows}
 }
 
 func (e Event) Kind() EventKind { return e.kind }
@@ -176,6 +198,10 @@ func (e Event) ReadinessComponent() ReadinessComponent { return e.readinessCompo
 
 func (e Event) Ready() bool { return e.ready }
 
+func (e Event) Counter() Counter { return e.counter }
+
+func (e Event) Count() int64 { return e.count }
+
 // Metrics owns an application-private Prometheus registry. No collector is
 // registered with Prometheus's process-global registry.
 type Metrics struct {
@@ -191,6 +217,7 @@ type Metrics struct {
 	readiness            *prometheus.GaugeVec
 	readinessTransitions *prometheus.CounterVec
 	droppedEvents        prometheus.Counter
+	outboxPruned         prometheus.Counter
 
 	readinessMu    sync.Mutex
 	readinessState map[ReadinessComponent]bool
@@ -265,6 +292,12 @@ func NewMetrics(poolStats func() database.PoolStats) *Metrics {
 			Name:      "dropped_events_total",
 			Help:      "Total invalid telemetry events dropped before labels were created.",
 		}),
+		outboxPruned: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "pgbase",
+			Subsystem: "realtime",
+			Name:      "outbox_pruned_total",
+			Help:      "Total delivered record outbox rows removed by retention.",
+		}),
 		readinessState: make(map[ReadinessComponent]bool, 4),
 		readinessSeen:  make(map[ReadinessComponent]bool, 4),
 	}
@@ -279,6 +312,7 @@ func NewMetrics(poolStats func() database.PoolStats) *Metrics {
 		metrics.readiness,
 		metrics.readinessTransitions,
 		metrics.droppedEvents,
+		metrics.outboxPruned,
 		newPoolCollector(poolStats),
 	)
 	for _, component := range allReadinessComponents {
@@ -323,6 +357,12 @@ func (m *Metrics) Record(_ context.Context, event Event) {
 			return
 		}
 		m.recordReadiness(event.readinessComponent, event.ready)
+	case EventKindCount:
+		if event.count < 0 || event.counter != CounterRealtimeOutboxPruned {
+			m.droppedEvents.Inc()
+			return
+		}
+		m.outboxPruned.Add(float64(event.count))
 	default:
 		m.droppedEvents.Inc()
 	}

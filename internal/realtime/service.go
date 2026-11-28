@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/accessrule"
 	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/identity"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/recordidentity"
@@ -26,16 +28,40 @@ import (
 var ErrCursorExpired = errors.New("realtime cursor expired")
 var ErrCursorInvalid = errors.New("realtime cursor invalid")
 var ErrRelationFilterRequiresCurrentRecord = errors.New("realtime relation filter requires current record")
+var ErrInvalidRetention = errors.New("realtime outbox retention is shorter than the replay window")
 
 const batchSize = 100
 
 const publicIdentityLookup = `SELECT record_id FROM pgbase_meta.record_outbox WHERE collection_id=$1 AND envelope->'publicRecord'->>'id'=$2 ORDER BY created_at DESC LIMIT 1`
 
 type Service struct {
-	pool    *database.Pool
-	logger  *slog.Logger
-	schemas *schema.Service
-	ids     *recordidentity.Service
+	pool            *database.Pool
+	logger          *slog.Logger
+	schemas         *schema.Service
+	ids             *recordidentity.Service
+	recorder        observability.Recorder
+	outboxRetention time.Duration
+}
+
+// SetRecorder sets where delivery maintenance reports bounded telemetry.
+// Call it before Run.
+func (s *Service) SetRecorder(recorder observability.Recorder) { s.recorder = recorder }
+
+func (s *Service) recordOutboxPrune(ctx context.Context, rows int64, err error, duration time.Duration) {
+	if s.recorder == nil {
+		return
+	}
+	outcome := observability.OutcomeSuccess
+	if err != nil {
+		outcome = observability.OutcomeFailure
+		if errors.Is(err, context.Canceled) {
+			outcome = observability.OutcomeCanceled
+		}
+	}
+	s.recorder.Record(ctx, observability.OperationEvent(observability.OperationRealtimeOutboxPrune, outcome, duration))
+	if rows > 0 {
+		s.recorder.Record(ctx, observability.RealtimeOutboxPrunedEvent(rows))
+	}
 }
 
 func NewService(pool *database.Pool, logger *slog.Logger, schemas ...*schema.Service) *Service {

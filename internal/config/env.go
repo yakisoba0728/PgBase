@@ -184,6 +184,9 @@ func loadEnv(lookup func(string) (string, bool), name string, requireRuntimeSett
 	if err := parseDuration(lookup, "PGBASE_SCHEMA_APPLY_TIMEOUT", &opts.SchemaApplyTimeout); err != nil {
 		return pgbase.Options{}, err
 	}
+	if err := parseDuration(lookup, "PGBASE_REALTIME_OUTBOX_RETENTION", &opts.Operations.RealtimeOutboxRetention); err != nil {
+		return pgbase.Options{}, err
+	}
 	var stopGracePeriod time.Duration
 	stopGraceConfigured := false
 	if raw, ok := value(lookup, "PGBASE_STOP_GRACE_PERIOD"); ok && raw != "" {

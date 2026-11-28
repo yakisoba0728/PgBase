@@ -8,9 +8,9 @@ The SSE `id` is a monotonically increasing PostgreSQL `int64` delivery sequence,
 
 The PostgreSQL outbox queues delivery in the same transaction as each record mutation. Workers claim bounded batches of 100 with expiring leases and fenced publication; delivery sequence allocation is serialized through commit. A worker polls every 250 ms; after a full batch it claims the next one immediately (up to 20 batches in a row before waiting for the next poll), so a bulk write drains without waiting one poll per batch. This does not use a UUID high-water mark, so a late-committing transaction is still delivered. Versions of one record are delivered in order. Failed publication backs off and reaches a dead letter after ten attempts. A dead predecessor blocks subsequent versions of that record until an operator retries it; unrelated records continue.
 
-Administrators can inspect `GET /api/admin/realtime/status`, list dead events newest first through `GET /api/admin/realtime/dead?before={nextBefore}` (50 per page; `{items:[{eventId,collectionName,recordId,operation,recordVersion,attempts,createdAt,deadAt}],nextBefore?}`; the opaque cursor stays valid when listed events are retried; the event envelope and record snapshot are not returned), and retry a dead event through `POST /api/admin/realtime/{eventId}/retry`. Partial indexes keep dead-event listing and pending-queue ordering separate from delivered history. The exact delivered count scans historical delivery rows. Use `GET /api/admin/realtime/status?queueOnly=true` for frequent status checks. It omits the delivered count and reports the original enqueue time of the oldest pending event even after retry backoff. Retrying an already delivered event does not republish it.
+Administrators can inspect `GET /api/admin/realtime/status`, list dead events newest first through `GET /api/admin/realtime/dead?before={nextBefore}` (50 per page; `{items:[{eventId,collectionName,recordId,operation,recordVersion,attempts,createdAt,deadAt}],nextBefore?}`; the opaque cursor stays valid when listed events are retried; the event envelope and record snapshot are not returned), and retry a dead event through `POST /api/admin/realtime/{eventId}/retry`. Partial indexes keep dead-event listing and pending-queue ordering separate from delivered history. The exact delivered count scans the retained delivery rows, so it counts only events still inside the outbox retention. Use `GET /api/admin/realtime/status?queueOnly=true` for frequent status checks. It omits the delivered count and reports the original enqueue time of the oldest pending event even after retry backoff. Retrying an already delivered event does not republish it.
 
-Active user status, session validity, collection admission and current list/view rules are checked during delivery. Because an event carries the record as it was when the event happened, a non-administrator receives it only when the current list and view rules pass for that event snapshot and also for the current row; a version that failed the rules when it was written (for example a draft that was later published, or a row before it was reassigned to the subscriber) is never replayed. Single relation values are taken from the event; multiple relations are read as they are now. If a field was removed and added back with another type, an older snapshot value the new type cannot accept reads as empty (null) for these checks, so a rule that uses that field does not pass for those events, and the rest of the replay continues. Delete events retain the owner and row snapshot needed to evaluate permission after the base row is gone, and are then checked against that snapshot alone. Subscription `filter` expressions are evaluated against the current row, or the snapshot after deletion. Collection streams are limited to four connections per user and 128 per process. The multiplexed `GET /api/realtime` endpoint keeps its own 128-stream process limit and four streams per user, allows 16 per service token, and admits anonymous streams only up to 96 in total and 16 per client address (an IPv4 address or IPv6 /64, resolved through trusted proxies), so 32 slots always remain for authenticated users, administrators and service tokens. Anonymous clients behind one NAT or proxy address share that 16-stream allowance. Behind a reverse proxy, configure its address in `PGBASE_TRUSTED_PROXIES` (or the proxy runtime setting) and have it send `X-Forwarded-For`: otherwise every anonymous client arrives from the proxy's address and all of them share one 16-stream bucket. The server logs a single warning per process (`forwarding_headers_untrusted_peer`, or `forwarding_header_unread` for a trusted proxy that sends only `Forwarded` or `X-Real-IP`) when it sees this; see [TLS and reverse proxies](deployment.md#tls-and-reverse-proxies). A refused stream receives HTTP 429 with code `realtime_limit`. Streams have a 30-minute lifetime and 10-second write deadlines. Clients reconnect after normal lifetime expiry; in both SDKs a stream that stayed connected for at least 30 seconds does not count against the reconnect budget when it closes, so quiet subscriptions survive any number of lifetime closes. Retention defaults to 24 hours; delivered outbox markers remain durable to prevent redelivery. Realtime retention is not audit retention.
+Active user status, session validity, collection admission and current list/view rules are checked during delivery. Because an event carries the record as it was when the event happened, a non-administrator receives it only when the current list and view rules pass for that event snapshot and also for the current row; a version that failed the rules when it was written (for example a draft that was later published, or a row before it was reassigned to the subscriber) is never replayed. Single relation values are taken from the event; multiple relations are read as they are now. If a field was removed and added back with another type, an older snapshot value the new type cannot accept reads as empty (null) for these checks, so a rule that uses that field does not pass for those events, and the rest of the replay continues. Delete events retain the owner and row snapshot needed to evaluate permission after the base row is gone, and are then checked against that snapshot alone. Subscription `filter` expressions are evaluated against the current row, or the snapshot after deletion. Collection streams are limited to four connections per user and 128 per process. The multiplexed `GET /api/realtime` endpoint keeps its own 128-stream process limit and four streams per user, allows 16 per service token, and admits anonymous streams only up to 96 in total and 16 per client address (an IPv4 address or IPv6 /64, resolved through trusted proxies), so 32 slots always remain for authenticated users, administrators and service tokens. Anonymous clients behind one NAT or proxy address share that 16-stream allowance. Behind a reverse proxy, configure its address in `PGBASE_TRUSTED_PROXIES` (or the proxy runtime setting) and have it send `X-Forwarded-For`: otherwise every anonymous client arrives from the proxy's address and all of them share one 16-stream bucket. The server logs a single warning per process (`forwarding_headers_untrusted_peer`, or `forwarding_header_unread` for a trusted proxy that sends only `Forwarded` or `X-Real-IP`) when it sees this; see [TLS and reverse proxies](deployment.md#tls-and-reverse-proxies). A refused stream receives HTTP 429 with code `realtime_limit`. Streams have a 30-minute lifetime and 10-second write deadlines. Clients reconnect after normal lifetime expiry; in both SDKs a stream that stayed connected for at least 30 seconds does not count against the reconnect budget when it closes, so quiet subscriptions survive any number of lifetime closes. Replay retention is 24 hours. Delivered outbox rows and their markers are kept for the outbox retention (7 days by default, see [Outbox retention](#outbox-retention)) and then removed; a removed event is outside every replay window, so it cannot be redelivered. Realtime retention is not audit retention.
 
 ## Queue and retention operations
 
@@ -34,10 +34,42 @@ retain events longer than 24 hours.
 
 Monitor pending/dead counts, the age of the oldest pending event, database
 resource use, and the size of audit/outbox/delivery relations. Replay cleanup
-does not delete durable audit events, outbox payloads, or delivered identity
-markers. Those tables still require storage capacity planning. Do not truncate
-delivery markers to reclaim space: that removes durable delivery history and
-is outside the supported recovery contract.
+does not delete durable audit events. Do not truncate delivery markers or the
+outbox to reclaim space: that bypasses the checks below and is outside the
+supported recovery contract.
+
+### Outbox retention
+
+Each `pgbase_meta.record_outbox` row holds the mutation envelope with the
+record's public fields and an owner snapshot of the record, hidden fields
+included; a delete event carries the last values of the deleted record. The
+realtime worker therefore removes delivered events once they are no longer
+needed:
+
+- Only delivered events are candidates. Pending and dead deliveries are kept
+  until they are delivered or retried, however old they are.
+- An event that is still replayable (still in the 24-hour replay window) is
+  kept, because replay and the resolution of a deleted text ID read its row.
+- Delivered events older than the outbox retention are deleted with their
+  delivery markers. The retention is `Operations.RealtimeOutboxRetention`, or
+  `PGBASE_REALTIME_OUTBOX_RETENTION` for the server binary. It defaults to 7
+  days and must be at least 24 hours.
+- `record_audit_events` rows are kept. They hold who changed which fields and
+  when, but no field values, and they back the record history view.
+
+Pruning runs in the same maintenance pass as replay retention: at most 1,000
+rows per transaction under the delivery lock, with a two-second deadline, and
+again on the next delivery poll while a full batch was removed. The first
+passes after upgrading to system migration 75 remove the history that earlier
+versions kept forever. `pgbase_realtime_outbox_pruned_total` counts removed
+rows, and the `realtime_outbox_prune` operation reports failed passes. The
+server logs `record outbox retention deferred` when a pass fails, and
+`pgbase doctor` warns (`realtime_outbox_retention_behind`) when delivered
+events are more than a day past their retention.
+
+Values of a deleted record therefore stay in the outbox until its delete event
+leaves retention. To shorten that window for an erasure request, lower the
+retention temporarily (down to 24 hours) and restart.
 
 ## Multiplex record subscriptions
 

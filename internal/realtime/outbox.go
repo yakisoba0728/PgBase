@@ -18,6 +18,13 @@ const (
 	// maximumImmediatePasses bounds how many full batches run back to back
 	// before the worker waits for its next poll.
 	maximumImmediatePasses = 20
+	// ReplayRetention is how long delivered events stay replayable by cursor.
+	ReplayRetention = 24 * time.Hour
+	// DefaultOutboxRetention is how long a delivered record_outbox row is kept
+	// when no retention is configured. It is never shorter than the replay
+	// window, because replay and deleted-ID resolution read these rows.
+	DefaultOutboxRetention = 7 * 24 * time.Hour
+	outboxPruneTimeout     = 2 * time.Second
 )
 
 // Both discovery and predecessor ordering are bounded by the pending delivery
@@ -87,14 +94,21 @@ func (s *Service) runPass(ctx context.Context, prunePending bool) (morePrune, ba
 	if !prunePending || ctx.Err() != nil {
 		return false, backlog
 	}
-	deleted, err := s.pruneBatch(ctx, 24*time.Hour)
+	deleted, err := s.pruneBatch(ctx, ReplayRetention)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.logger.WarnContext(ctx, "realtime retention deferred")
 		}
 		return false, backlog
 	}
-	return deleted == retentionBatchSize, backlog
+	pruned, err := s.pruneOutboxBatch(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.WarnContext(ctx, "record outbox retention deferred")
+		}
+		return false, backlog
+	}
+	return deleted == retentionBatchSize || pruned == retentionBatchSize, backlog
 }
 
 func (s *Service) Deliver(ctx context.Context) error {
@@ -249,5 +263,67 @@ func (s *Service) pruneBatch(ctx context.Context, retention time.Duration) (int6
   SET floor_sequence=GREATEST(floor_sequence,COALESCE((SELECT max(sequence) FROM deleted),0))
   WHERE singleton RETURNING (SELECT count(*) FROM deleted)`, retention.Seconds(), retentionBatchSize).Scan(&count)
 	})
+	return count, err
+}
+
+// SetOutboxRetention sets how long a delivered record_outbox row is kept after
+// delivery. It must be at least the replay window: replay joins retained
+// events to their outbox rows, and a deleted text ID is resolved from them.
+// Call it before Run.
+func (s *Service) SetOutboxRetention(retention time.Duration) error {
+	if retention == 0 {
+		retention = DefaultOutboxRetention
+	}
+	if retention < ReplayRetention {
+		return ErrInvalidRetention
+	}
+	s.outboxRetention = retention
+	return nil
+}
+
+// OutboxRetention reports the configured delivered-outbox retention.
+func (s *Service) OutboxRetention() time.Duration {
+	if s.outboxRetention <= 0 {
+		return DefaultOutboxRetention
+	}
+	return s.outboxRetention
+}
+
+// PruneOutbox removes one bounded batch of delivered outbox rows older than
+// the outbox retention and reports how many it removed.
+func (s *Service) PruneOutbox(ctx context.Context) (int64, error) {
+	return s.pruneOutboxBatch(ctx)
+}
+
+// pruneOutboxBatch deletes the oldest delivered outbox rows that have left the
+// replay window. It takes the delivery lock, so no publication can insert a
+// realtime event for a row while it is deleted. Pending and dead deliveries
+// have no delivered_at and are never candidates; rows still referenced by a
+// retained realtime event are skipped until realtime retention removes that
+// event. Delivery markers are removed with their rows by cascade. Audit events
+// are append-only and are kept.
+func (s *Service) pruneOutboxBatch(ctx context.Context) (int64, error) {
+	retention := s.OutboxRetention()
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, outboxPruneTimeout)
+	defer cancel()
+	var count int64
+	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `WITH candidates AS MATERIALIZED (
+   SELECT d.event_id FROM pgbase_meta.outbox_delivery d
+   WHERE d.delivered_at IS NOT NULL AND d.delivered_at<statement_timestamp()-make_interval(secs=>$1)
+   AND NOT EXISTS (SELECT 1 FROM pgbase_meta.realtime_events e WHERE e.event_id=d.event_id)
+   ORDER BY d.delivered_at,d.event_id LIMIT $2
+  ) DELETE FROM pgbase_meta.record_outbox o USING candidates c WHERE o.event_id=c.event_id`, retention.Seconds(), retentionBatchSize)
+		if err != nil {
+			return err
+		}
+		count = tag.RowsAffected()
+		return nil
+	})
+	s.recordOutboxPrune(ctx, count, err, time.Since(started))
 	return count, err
 }
