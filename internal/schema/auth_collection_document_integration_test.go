@@ -157,6 +157,104 @@ func TestSchemaDocumentRejectsDuplicateStoredCustomIdentityAtPreview(t *testing.
 	assertAuthValidationPath(t, err, "authCollections.users.policy.identityFields")
 }
 
+// seedDefaultRealmProfiles inserts accounts of the default realm with the
+// given emails and profile attributes (raw JSON).
+func seedDefaultRealmProfiles(t *testing.T, pool *database.Pool, profiles map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	for email, attributes := range profiles {
+		id := uuid.New()
+		if _, err := pool.Exec(ctx, `insert into pgbase_meta.users(id,email,password_hash,active,password_enabled,verified,auth_collection_id,email_visibility,created_at,updated_at) values($1,$2,'test',true,true,false,'00000000-0000-0000-0000-000000000001',false,current_timestamp,current_timestamp)`, id, email); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `insert into pgbase_meta.user_auth_profiles(user_id,attributes,updated_at) values($1,$2::jsonb,current_timestamp)`, id, attributes); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Password login checks the password against the first account an identifier
+// matches in any identity field, so a schema document may not select identity
+// fields under which existing accounts share a value across fields or a
+// custom value equals another account's email.
+func TestSchemaDocumentRejectsCrossFieldIdentityCollisions(t *testing.T) {
+	tests := []struct {
+		name       string
+		profiles   map[string]string
+		identities []string
+	}{
+		{
+			name:       "value shared across custom fields",
+			profiles:   map[string]string{"first@example.test": `{"handle":"same"}`, "second@example.test": `{"nickname":"same"}`},
+			identities: []string{"handle", "nickname"},
+		},
+		{
+			name:       "custom value equal to another account's email",
+			profiles:   map[string]string{"victim@example.test": `{"handle":"victim"}`, "attacker@example.test": `{"handle":"victim@example.test"}`},
+			identities: []string{"handle", "email"},
+		},
+		{
+			name:       "custom value equal to another account's email as login normalizes it",
+			profiles:   map[string]string{"victim@example.test": `{}`, "attacker@example.test": `{"nickname":" Victim@Example.test"}`},
+			identities: []string{"email", "nickname"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pool, service, actor := newSchemaServiceTest(t)
+			service.SetAuthExecutablePolicyValidator(authExecutableValidator{})
+			ctx := context.Background()
+			document, err := service.ExportSchema(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			document.AuthCollections[0].Fields = []FieldInput{{Name: "handle", Type: TypeText}, {Name: "nickname", Type: TypeText}}
+			document.AuthCollections[0].Policy.IdentityFields = test.identities
+			plan, err := service.PreviewSchemaImport(ctx, document)
+			if err != nil {
+				t.Fatalf("preview before the collision: %v", err)
+			}
+			seedDefaultRealmProfiles(t, pool, test.profiles)
+			_, err = service.PreviewSchemaImport(ctx, document)
+			assertAuthValidationPath(t, err, "authCollections.users.policy.identityFields")
+			_, err = service.ApplySchemaImport(ctx, SchemaImportIntent{Document: document, BaseVersion: plan.BaseVersion, Checksum: plan.Checksum, Actor: actor, OperationID: uuid.New(), IdempotencyKey: "auth-identity-collision-" + uuid.NewString()[:8]})
+			assertAuthValidationPath(t, err, "authCollections.users.policy.identityFields")
+			var stored []string
+			if err := pool.QueryRow(ctx, `select identity_fields from pgbase_meta.auth_collection_policies where auth_collection_id='00000000-0000-0000-0000-000000000001'`).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 1 || stored[0] != "email" {
+				t.Fatalf("refused import stored identity fields %v", stored)
+			}
+		})
+	}
+}
+
+// Account writes keep the stored identity fields unambiguous, so, as for an
+// auth policy update, a document that keeps them does not rescan values that
+// predate cross-field uniqueness.
+func TestSchemaDocumentKeepingIdentityFieldsDoesNotRescanStoredValues(t *testing.T) {
+	pool, service, _ := newSchemaServiceTest(t)
+	service.SetAuthExecutablePolicyValidator(authExecutableValidator{})
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `update pgbase_meta.auth_collection_policies set identity_fields='["handle","email"]' where auth_collection_id='00000000-0000-0000-0000-000000000001'`); err != nil {
+		t.Fatal(err)
+	}
+	seedDefaultRealmProfiles(t, pool, map[string]string{"victim@example.test": `{}`, "legacy@example.test": `{"handle":"victim@example.test"}`})
+	document, err := service.ExportSchema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document.AuthCollections[0].Fields = []FieldInput{{Name: "handle", Type: TypeText}}
+	document.AuthCollections[0].Policy.IdentityFields = []string{"handle", "email"}
+	if _, err := service.PreviewSchemaImport(ctx, document); err != nil {
+		t.Fatalf("unchanged identity fields: %v", err)
+	}
+	document.AuthCollections[0].Policy.IdentityFields = []string{"email", "handle"}
+	_, err = service.PreviewSchemaImport(ctx, document)
+	assertAuthValidationPath(t, err, "authCollections.users.policy.identityFields")
+}
+
 func TestSchemaDocumentAuthExecutableValidationIsPathSpecificAndCannotBeBypassedAtApply(t *testing.T) {
 	_, service, actor := newSchemaServiceTest(t)
 	ctx := context.Background()
