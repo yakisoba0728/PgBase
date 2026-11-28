@@ -126,7 +126,7 @@ Batch POST `/api/v1/user/collections/batch` accepts `{operations:[...]}` with ta
 
 Administrator record DELETE accepts `?matchFilter=...`. Administrator Batch `operations` accepts the `matchFilter` field on delete entries. PgBase reevaluates this native list filter on the locked root before deletion and returns 412 `precondition_failed` if the row no longer matches. In an atomic batch, that failure rolls back the other entries.
 
-On a standard server, `batch.maxRequests` defaults to 50 and accepts 1–100. `batch.maxBodyBytes` caps the whole request, including multipart framing, and defaults to 148 MiB plus 4 KiB. An administrator can lower the body cap or turn Batch off in runtime settings. A disabled Batch route returns 503 `batch_disabled`.
+On a standard server, `batch.maxRequests` defaults to 50 and accepts 1–100. `batch.maxBodyBytes` caps the whole multipart request, including its framing, and defaults to 148 MiB plus 4 KiB. A JSON batch carries no files and is capped at 48 MiB plus 4 KiB, or at `batch.maxBodyBytes` when that is lower. An administrator can lower the body cap or turn Batch off in runtime settings. A disabled Batch route returns 503 `batch_disabled`.
 
 The same endpoint also accepts the generic `{requests:[{method,url,body,headers}]}` envelope. Nested URLs are limited to record POST, PATCH, PUT upsert, and DELETE paths under `/api/v1/collections/{name}/records`; `/api/admin/...` is also accepted for administrator batches. Nested authorization and cookie headers are rejected because every request uses the authenticated parent principal. Generic results contain the nested `status`, `headers.ETag`, and `body`.
 

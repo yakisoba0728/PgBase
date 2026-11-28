@@ -69,6 +69,24 @@ type batchOperationInput struct {
 	SidecarFields      []string                   `json:"-"`
 }
 
+// batchRequestLimit is the whole-request cap for one batch. The configured
+// maxBodyBytes, which reaches 148 MiB so a multipart batch can carry a 100 MiB
+// file, applies to multipart bodies. A JSON batch has no file parts and is
+// read and decoded whole in memory, so it keeps the 48 MiB record-document cap
+// the multipart requests part also has, or the configured value when lower.
+func batchRequestLimit(media string, configuredMaximum int64, configured bool) int64 {
+	if media == "multipart/form-data" {
+		if configured {
+			return configuredMaximum
+		}
+		return maximumMultipartBatchRequestBytes
+	}
+	if configured && configuredMaximum < maximumBatchRequestBytes {
+		return configuredMaximum
+	}
+	return maximumBatchRequestBytes
+}
+
 // batch is shared by administrator and public-user routes. The router applies
 // each route's normal principal middleware before entering this handler.
 func (e recordEndpoints) batch(w http.ResponseWriter, r *http.Request) {
@@ -99,13 +117,7 @@ func (e recordEndpoints) batch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	limit := int64(maximumBatchRequestBytes)
-	if media == "multipart/form-data" {
-		limit = maximumMultipartBatchRequestBytes
-	}
-	if e.settings != nil {
-		limit = settings.MaxBodyBytes
-	}
+	limit := batchRequestLimit(media, settings.MaxBodyBytes, e.settings != nil)
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if r.ContentLength > limit {
 		writeInvalidRecordRequest(w, r)
