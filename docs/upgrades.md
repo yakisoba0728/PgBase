@@ -4,6 +4,16 @@ pgBase is an early v0.x project. v0.x binaries, HTTP contracts, environment vari
 
 ## Upgrade procedure
 
+**Current requirement:** The current source requires schema 74. After step 6,
+`pgbase migrate status` must print `current=74 latest=74 dirty=false`, and after
+step 8 `pgbase doctor --json` must report `"ok":true`. A binary rollback after
+migration needs an artifact compatible with schema 74; earlier binaries refuse
+to start on it. One `pgbase migrate up` applies every pending migration in
+order (for example 73 and then 74 from schema 72) inside the same
+stop–migrate–start window. The per-migration sections below describe what each
+schema change does; their status lines show the state right after that
+migration, not the current requirement.
+
 1. Confirm the target binary/image digest and the exact configuration changes it requires.
 2. Create and verify one consistent backup of `pgbase_meta`, `app`, and `pgbase_relation`; see [Backup and restore](backup-restore.md).
 3. Restore that backup in staging and run the target release's diagnostics and application checks.
@@ -34,7 +44,7 @@ pgBase is an early v0.x project. v0.x binaries, HTTP contracts, environment vari
 
 ## File upload count and write-only indexes (system migration 73)
 
-The current source requires schema 73. This migration changes only indexes:
+Migration 73 changes only indexes:
 
 - It adds two partial indexes on `pgbase_meta.record_files` for pending uploads,
   keyed by record field (`record_files_pending_record_idx` and
@@ -51,12 +61,11 @@ The current source requires schema 73. This migration changes only indexes:
 Use the existing stop–migrate–start window. The pending indexes cover only
 in-flight uploads, so they build in milliseconds; the build holds
 `record_files` against writes, and each drop briefly takes its table's
-exclusive lock. Require `pgbase migrate status` to print
-`current=73 latest=73 dirty=false` and `pgbase doctor --json` to report
-`"ok":true`. Coming from schema 69 to 71, the same `pgbase migrate up` first
-applies the migrations described below. A binary rollback after migration needs
-an artifact compatible with schema 73; earlier binaries do not depend on the
-dropped indexes.
+exclusive lock. Require the status line and doctor result under
+[Current requirement](#upgrade-procedure). Coming from schema 69 to 71, the same
+`pgbase migrate up` first applies the migrations described below. Binaries
+built before migration 73 did not depend on the dropped indexes, but the
+rollback target must still be compatible with the current schema.
 
 ## Database pool size default
 
@@ -120,7 +129,9 @@ Existing jobs start with no history; runs are recorded from the first claim made
 by the new binary. History is bounded by `Operations.JobRunRetention` (30 days)
 and `Operations.JobRunMaximumRows` (1,000 per job); see
 [Local scheduled jobs](local-jobs.md#run-history). Follow the standard
-stop–migrate–start procedure above.
+stop–migrate–start procedure above and require the status line under
+[Current requirement](#upgrade-procedure) (`current=74 latest=74 dirty=false`);
+coming from schema 72, the same `pgbase migrate up` applies 73 first.
 
 ## Image decoding memory
 
