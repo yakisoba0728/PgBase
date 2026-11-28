@@ -84,6 +84,36 @@ export function getRecord(
   );
 }
 
+/** One committed change of a record, from the append-only audit trail. */
+export interface RecordHistoryEntry {
+  eventId: string;
+  operation: "create" | "update" | "delete";
+  previousVersion?: number;
+  version: number;
+  /** Names of the fields an update changed; never their values. */
+  changedFields: string[];
+  /** `name` is the administrator or user email or the service token name while that actor exists. */
+  actor: { kind: "administrator" | "user" | "service" | "anonymous"; id: string; name?: string };
+  requestId: string;
+  committedAt: string;
+}
+
+export interface RecordHistoryPage {
+  items: RecordHistoryEntry[];
+  /** Present when older changes follow; pass back as `before`. */
+  nextBefore?: number;
+}
+
+/** Administrator-only, newest first, up to 100 per page (25 by default). A deleted record keeps its history. */
+export function listRecordHistory(
+  collection: string,
+  id: string,
+  params: { before?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<RecordHistoryPage> {
+  return request("GET", `${recordsPath(collection)}/${seg(id)}/history`, { query: params, signal });
+}
+
 /** `input` maps field names to JSON values. `idempotencyKey`: 16..128 chars of
  * [A-Za-z0-9._~-]; reuse it to retry the same create safely. */
 export function createRecord(

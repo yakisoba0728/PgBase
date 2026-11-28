@@ -197,6 +197,7 @@ func declareRoutes(dependencies Dependencies, metricsEnabled bool) []route {
 	if dependencies.UserAuth != nil {
 		routes = append(routes, route{method: "POST", pattern: "/api/v1/user/collections/batch", access: accessUserSession, response: atomicJSON(maximumBatchResponseBytes), deadline: deadlineTransfer, maximumRequestBytes: maximumMultipartBatchRequestBytes, streamedUpload: true, handler: http.HandlerFunc(records.batch)})
 	}
+	routes = append(routes, recordHistoryRoutes(dependencies)...)
 	routes = append(routes, authCollectionRoutes(dependencies)...)
 	routes = append(routes, adminProfileRoutes(dependencies)...)
 	routes = append(routes, adminAccountRoutes(dependencies)...)

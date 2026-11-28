@@ -478,3 +478,23 @@ progress.pane-progress {
     left: auto;
   }
 }
+
+/* A record's change history, below the form in the record pane. */
+.record-history-list {
+  display: grid;
+  gap: var(--sp-12);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.record-history-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-4) var(--sp-8);
+  align-items: baseline;
+}
+
+.record-history-head time {
+  margin-left: auto;
+}
