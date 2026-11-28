@@ -135,6 +135,8 @@ Only record request input, mail message fields, request headers, batch operation
 
 JavaScript jobs use the durable PgBase scheduler. Interval and five-field cron schedules, IANA time zones, persisted administrator edits, leases, retry state, and worker fencing stay in the existing job tables. The handler receives `jobId`, `name`, exact `fenceGeneration`, `runKey`, `scheduledAt`, and `occurrenceKey`. `occurrenceKey` identifies one logical scheduled occurrence, stays stable across its retries, and changes for the next schedule; use it for one idempotent effect per occurrence. `runKey` identifies one fenced claim attempt and changes on retry.
 
+A job is not limited by the five-second default execution timeout that routes and hooks use. It may run until the configured maximum timeout (30 seconds by default), and never past the scheduler's 30-second job deadline. An optional `timeoutMs` on the job descriptor shortens that limit; startup rejects a value that is not positive or exceeds the maximum timeout. A job also waits up to five seconds for a free invocation slot, instead of the 250 ms route admission wait, before failing with `js_busy`.
+
 Changing a job's schedule or timezone replaces its pending occurrence and resets its retry state. Saving an unchanged schedule or requesting an immediate retry preserves the pending occurrence key.
 
 JavaScript and Go user migrations are merged and sorted by migration ID. Duplicate IDs fail. Up and supported Down run in the existing transaction, advisory lock, source/history ledger, schema validation, and cache-refresh path. `applySnapshot` preserves the N1 deterministic snapshot/diff rules for rename, relation, views, indexes, and field options. An irreversible migration must declare a reason instead of a fake Down. Cancellation and failure roll back DDL and ledger changes. `history-sync` keeps its existing safe source/physical-schema checks and never deletes history merely because local source is absent.
@@ -152,7 +154,7 @@ Development reload never runs migrations automatically.
 
 ## Limits, cancellation, and errors
 
-The defaults are eight concurrent root invocations, 32 queued calls, 250 ms admission wait, five-second execution timeout, 30-second configurable timeout ceiling, 256 host calls per execution chain, 1 MiB input, 4 MiB output, JSON depth 64, and JavaScript call stack 256. A nested host-to-hook invocation shares its root slot, deadline, and cumulative host-call budget, with maximum depth eight.
+The defaults are eight concurrent root invocations, 32 queued calls, 250 ms admission wait, five-second execution timeout for routes and hooks, 30-second configurable timeout ceiling (which also bounds jobs), 256 host calls per execution chain, 1 MiB input, 4 MiB output, JSON depth 64, and JavaScript call stack 256. A nested host-to-hook invocation shares its root slot, deadline, and cumulative host-call budget, with maximum depth eight.
 
 PgBase interrupts running JavaScript when the caller, timeout, reload, or application shutdown cancels it. Context reaches PostgreSQL, SMTP, and file operations. `App.Close` rejects new calls, cancels queued and active invocations, closes open file readers, and waits for drain. Goja cannot interrupt an arbitrary blocking native Go function, so the native surface contains only context-aware PgBase operations.
 

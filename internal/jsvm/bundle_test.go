@@ -168,3 +168,32 @@ func writeFile(t *testing.T, directory, name, contents string) {
 		t.Fatal(err)
 	}
 }
+
+func TestLoadBundleBoundsJobTimeout(t *testing.T) {
+	for _, test := range []struct {
+		timeout string
+		valid   bool
+	}{
+		{`"timeoutMs":10000,`, true},
+		{`"timeoutMs":300000,`, true},
+		{`"timeoutMs":-1,`, false},
+		{`"timeoutMs":300001,`, false},
+	} {
+		directory := t.TempDir()
+		writeFile(t, directory, "pgbase.scripts.json", `{
+  "format":"pgbase.scripts/v1",
+  "jobs":[{"name":"report","schedule":"@every 1h",`+test.timeout+`"handler":{"module":"jobs.js","export":"run"}}]
+}`)
+		writeFile(t, directory, "jobs.js", `exports.run = () => ({});`)
+		bundle, err := jsvm.LoadBundle(directory)
+		if test.valid != (err == nil) {
+			t.Fatalf("%s load error = %v", test.timeout, err)
+		}
+		if err == nil && bundle.Manifest().Jobs[0].TimeoutMs == 0 {
+			t.Fatalf("%s was not decoded", test.timeout)
+		}
+		if err != nil && !strings.Contains(err.Error(), "timeoutMs") {
+			t.Fatalf("%s error = %v", test.timeout, err)
+		}
+	}
+}

@@ -11,6 +11,10 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/jsvm"
 )
 
+// javaScriptJobAdmissionTimeout lets a scheduled job wait for a busy runtime
+// longer than an HTTP route would before failing with js_busy.
+const javaScriptJobAdmissionTimeout = 5 * time.Second
+
 type javaScriptJobRun struct {
 	JobID           string `json:"jobId"`
 	Name            string `json:"name"`
@@ -34,6 +38,16 @@ func installJavaScriptJobs(options *Options, runtime *javaScriptRuntime) error {
 	jobs := append([]ScheduledJob(nil), options.Jobs...)
 	for _, descriptor := range descriptors {
 		descriptor := descriptor
+		// A job is bounded by its scheduler deadline, not the short default
+		// meant for HTTP routes and hooks: it runs until the runtime maximum
+		// unless the manifest asks for less.
+		timeout := runtime.options.MaximumTimeout
+		if descriptor.TimeoutMs != 0 {
+			timeout = time.Duration(descriptor.TimeoutMs) * time.Millisecond
+			if timeout > runtime.options.MaximumTimeout {
+				return fmt.Errorf("JavaScript job %q timeoutMs exceeds the maximum timeout %s", descriptor.Name, runtime.options.MaximumTimeout)
+			}
+		}
 		subject := runtime.options.JobServiceSubjects[descriptor.Name]
 		if subject == [16]byte{} {
 			return fmt.Errorf("JavaScript job %q requires JobServiceSubjects entry", descriptor.Name)
@@ -46,6 +60,7 @@ func installJavaScriptJobs(options *Options, runtime *javaScriptRuntime) error {
 					return err
 				}
 				_, err = runtime.engine.Invoke(ctx, jsvm.Invocation{Handler: descriptor.Handler, Capabilities: descriptor.Capabilities,
+					Timeout: timeout, AdmissionTimeout: javaScriptJobAdmissionTimeout,
 					Input: input, Host: namespacedHost(runtime.bridge.forSubject(identity.Subject{Kind: identity.Service, ID: subject}, fmt.Sprintf("job-%s-%d", run.JobID, run.FenceGeneration)), descriptor.Handler.Module)})
 				return err
 			},

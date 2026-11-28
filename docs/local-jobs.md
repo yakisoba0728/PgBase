@@ -58,7 +58,9 @@ immediately, so a backlog of due jobs runs back to back. A slow handler still
 delays the other ordinary jobs on that process (by at most its deadline);
 another process can claim them meanwhile.
 
-Ordinary handlers have a 30-second deadline and a one-minute lease. The
+Ordinary handlers have a 30-second deadline and a one-minute lease (a
+JavaScript job is also bounded by the JavaScript maximum timeout or its
+`timeoutMs`; see [JavaScript](javascript.md)). The
 fixed relationship keeps cooperative handlers from being reclaimed while they
 are still running. The managed backup runs separately, with a 30-minute
 deadline and a one-minute lease renewed every 15 seconds. Neither lease

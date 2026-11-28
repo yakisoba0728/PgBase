@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
@@ -65,7 +66,15 @@ type Job struct {
 	Timezone     string     `json:"timezone,omitempty"`
 	Handler      HandlerRef `json:"handler"`
 	Capabilities []string   `json:"capabilities,omitempty"`
+	// TimeoutMs optionally shortens the job's execution timeout. Without it
+	// a job may run until the runtime's maximum timeout or its scheduler
+	// deadline, whichever comes first.
+	TimeoutMs int64 `json:"timeoutMs,omitempty"`
 }
+
+// MaximumJobTimeout is the largest TimeoutMs any runtime accepts. A runtime
+// also rejects a value above its own maximum timeout.
+const MaximumJobTimeout = 5 * time.Minute
 
 type Migration struct {
 	RuntimeFormat      string          `json:"runtimeFormat,omitempty"`
@@ -324,6 +333,9 @@ func (b *Bundle) validateReferences() error {
 		}
 	}
 	for _, job := range b.manifest.Jobs {
+		if job.TimeoutMs < 0 || time.Duration(job.TimeoutMs)*time.Millisecond > MaximumJobTimeout {
+			return fmt.Errorf("JavaScript job %q timeoutMs must be between 1 and %d", job.Name, MaximumJobTimeout.Milliseconds())
+		}
 		refs = append(refs, job.Handler)
 	}
 	for _, migration := range b.manifest.Migrations {
