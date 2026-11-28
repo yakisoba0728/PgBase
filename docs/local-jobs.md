@@ -56,7 +56,11 @@ Ordinary handlers have a 30-second deadline and a one-minute lease. The
 fixed relationship keeps cooperative handlers from being reclaimed while they
 are still running. The managed backup runs separately, with a 30-minute
 deadline and a one-minute lease renewed every 15 seconds. Neither lease
-makes non-cooperative handlers exactly-once.
+makes non-cooperative handlers exactly-once. When a graceful stop cancels a
+running handler, the worker still records that run as failed, releases the
+lease and applies the normal retry backoff. Error text that PostgreSQL cannot
+store (NUL bytes or invalid UTF-8) is recorded with NUL removed and invalid
+bytes replaced by U+FFFD.
 
 ## Editing and requesting work
 

@@ -179,7 +179,7 @@ func (s *Service) run(ctx context.Context, names func() []string) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if err := s.runOnce(ctx, names()); err != nil && ctx.Err() == nil {
+		if _, err := s.runOnce(ctx, names()); err != nil && ctx.Err() == nil {
 			s.logger.WarnContext(ctx, "scheduled job pass deferred")
 		}
 		select {
@@ -191,41 +191,45 @@ func (s *Service) run(ctx context.Context, names func() []string) error {
 }
 
 func (s *Service) RunOnce(ctx context.Context) error {
-	return s.runOnce(ctx, s.registry.names())
+	_, err := s.runOnce(ctx, s.registry.names())
+	return err
 }
 
-func (s *Service) runOnce(ctx context.Context, names []string) error {
+// runOnce reports how many jobs it claimed. Every claim is completed even if
+// another one's completion fails, so one bad claim cannot strand the others'
+// leases.
+func (s *Service) runOnce(ctx context.Context, names []string) (int, error) {
 	claims, err := s.claimNamed(ctx, names)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	var errs []error
 	for _, claim := range claims {
 		handler, ok := s.registry.handler(claim.Name)
-		if !ok {
-			if err := s.complete(ctx, claim, fmt.Errorf("no handler registered for %q", claim.Name)); err != nil {
-				return err
-			}
-			continue
-		}
-		if claim.Name == ManagedBackupName {
-			runErr := s.runManagedBackup(ctx, claim, handler)
-			// A graceful stop can release the claim for retry before the lease expires.
-			completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			completeErr := s.complete(completeCtx, claim, runErr)
+		var runErr error
+		switch {
+		case !ok:
+			runErr = fmt.Errorf("no handler registered for %q", claim.Name)
+		case claim.Name == ManagedBackupName:
+			runErr = s.runManagedBackup(ctx, claim, handler)
+		default:
+			runCtx, cancel := context.WithTimeout(ctx, s.timeout)
+			runErr = invoke(runCtx, handler, claim.Job)
 			cancel()
-			if completeErr != nil {
-				return completeErr
-			}
-			continue
 		}
-		runCtx, cancel := context.WithTimeout(ctx, s.timeout)
-		err := invoke(runCtx, handler, claim.Job)
-		cancel()
-		if completeErr := s.complete(ctx, claim, err); completeErr != nil {
-			return completeErr
-		}
+		errs = append(errs, s.completeDetached(ctx, claim, runErr))
 	}
-	return nil
+	return len(claims), errors.Join(errs...)
+}
+
+// completeDetached records the outcome even when ctx was cancelled by a
+// graceful stop, which is usually what ended the handler: the lease is then
+// released and the retry backoff applied instead of the job staying leased
+// until expiry and being claimed again without backoff.
+func (s *Service) completeDetached(ctx context.Context, claim claimedJob, runErr error) error {
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.complete(completeCtx, claim, runErr)
 }
 
 func (s *Service) runManagedBackup(ctx context.Context, claim claimedJob, handler Handler) error {
@@ -357,13 +361,20 @@ func (s *Service) complete(ctx context.Context, claim claimedJob, runErr error) 
  WHERE id=$1 AND lease_token=$2 AND fence_generation=$4 AND lease_until>clock_timestamp() RETURNING id
 ) UPDATE pgbase_meta.scheduled_job_runs SET finished_at=clock_timestamp(),error=left($3,1024),
  status=CASE WHEN EXISTS (SELECT 1 FROM job) THEN 'failed' ELSE 'superseded' END
- WHERE id=$5 AND job_id=$1 AND status='running'`, claim.ID, claim.token, runErr.Error(), claim.FenceGeneration, claim.runID)
+ WHERE id=$5 AND job_id=$1 AND status='running'`, claim.ID, claim.token, jobErrorText(runErr), claim.FenceGeneration, claim.runID)
 	}
 	if err != nil {
 		return err
 	}
 	s.pruneRuns(ctx, claim.ID)
 	return nil
+}
+
+// jobErrorText makes handler error text storable: PostgreSQL text rejects NUL
+// and invalid UTF-8, and a rejected completion would leave the lease held and
+// the failure unrecorded on every retry.
+func jobErrorText(err error) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(err.Error(), "\x00", ""), "\uFFFD")
 }
 
 func invoke(ctx context.Context, handler Handler, job Job) (err error) {
