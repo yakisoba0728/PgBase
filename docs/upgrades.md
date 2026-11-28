@@ -4,12 +4,12 @@ pgBase is an early v0.x project. v0.x binaries, HTTP contracts, environment vari
 
 ## Upgrade procedure
 
-**Current requirement:** The current source requires schema 74. After step 6,
-`pgbase migrate status` must print `current=74 latest=74 dirty=false`, and after
+**Current requirement:** The current source requires schema 75. After step 6,
+`pgbase migrate status` must print `current=75 latest=75 dirty=false`, and after
 step 8 `pgbase doctor --json` must report `"ok":true`. A binary rollback after
-migration needs an artifact compatible with schema 74; earlier binaries refuse
+migration needs an artifact compatible with schema 75; earlier binaries refuse
 to start on it. One `pgbase migrate up` applies every pending migration in
-order (for example 73 and then 74 from schema 72) inside the same
+order (for example 73, 74 and then 75 from schema 72) inside the same
 stop–migrate–start window. The per-migration sections below describe what each
 schema change does; their status lines show the state right after that
 migration, not the current requirement.
@@ -130,8 +130,8 @@ by the new binary. History is bounded by `Operations.JobRunRetention` (30 days)
 and `Operations.JobRunMaximumRows` (1,000 per job); see
 [Local scheduled jobs](local-jobs.md#run-history). Follow the standard
 stop–migrate–start procedure above and require the status line under
-[Current requirement](#upgrade-procedure) (`current=74 latest=74 dirty=false`);
-coming from schema 72, the same `pgbase migrate up` applies 73 first.
+[Current requirement](#upgrade-procedure); coming from schema 72, the same
+`pgbase migrate up` applies 73 first and every later migration after it.
 
 ## Outbox retention and service token usage (system migration 75)
 
