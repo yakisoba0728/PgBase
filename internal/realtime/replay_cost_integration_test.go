@@ -187,7 +187,8 @@ func TestEventQueryJoinsCurrentRecordOnlyWhenReferenced(t *testing.T) {
 	if _, err := s.pool.Exec(ctx, `INSERT INTO pgbase_meta.users(id,email,password_hash,created_at,updated_at) VALUES($1,'other-join@example.com','fixture',now(),now())`, other); err != nil {
 		t.Fatal(err)
 	}
-	// live: current row decides; nil: the row is gone and the snapshot decides.
+	// live: a record rule must pass for both the event snapshot and the
+	// current row; nil: the row is gone and the snapshot alone decides.
 	live := func(title string) *string { return &title }
 	for _, item := range []struct {
 		owner    uuid.UUID
@@ -200,6 +201,7 @@ func TestEventQueryJoinsCurrentRecordOnlyWhenReferenced(t *testing.T) {
 		{user, "hidden", nil},
 		{other, "shown", nil},
 		{other, "hidden", live("shown")},
+		{other, "shown", live("shown")},
 	} {
 		seedTitledEvent(t, s, item.owner, collection, item.snapshot, item.current)
 	}
@@ -240,12 +242,15 @@ func TestEventQueryJoinsCurrentRecordOnlyWhenReferenced(t *testing.T) {
 		joins     bool
 		matches   int
 	}{
-		{"administrator", nil, admin, "", false, 6},
+		{"administrator", nil, admin, "", false, 7},
 		{"default owner policy", nil, member, "", false, 4},
 		{"explicit owner rules", &ownerRules, member, "", false, 4},
-		{"public rules", &allowRules, member, "", false, 6},
-		{"record field rule", &titleRules, member, "", true, 4},
-		{"administrator record filter", nil, admin, "title = 'shown'", true, 4},
+		{"public rules", &allowRules, member, "", false, 7},
+		// A historical snapshot that failed the rule is never replayed just
+		// because the current row passes it now.
+		{"record field rule", &titleRules, member, "", true, 3},
+		{"record field rule with record filter", &titleRules, member, "title = 'shown'", true, 3},
+		{"administrator record filter", nil, admin, "title = 'shown'", true, 5},
 		{"owner policy with record filter", nil, member, "title = 'hidden'", true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -372,12 +372,26 @@ func (r *replaySnapshot) eventQuery(ctx context.Context, request ReadRequest, co
 		predicate, args = "event.owner_user_id=$3", []any{request.Principal.ID}
 	} else if revision != 0 {
 		rule := accessrule.Rule{Op: "all", Args: []accessrule.Rule{rules.List, rules.View}}
-		predicate, args, err = accessrule.CompilePolicy(rule, accessrule.PolicyContext{
+		policy := accessrule.PolicyContext{
 			Catalog: catalog, Collection: collection, Alias: aclRecordAlias, Principal: request.Principal,
 			Request: request.RuleContext, ArgOffset: 2, EventAlias: "event",
-		})
+		}
+		predicate, args, err = accessrule.CompilePolicy(rule, policy)
 		if err != nil {
 			return "", nil, err
+		}
+		// The payload is the event-time snapshot, so a record rule must hold
+		// for that snapshot as well as for the current row. Otherwise a
+		// version that failed the rule when it was written (a draft, or a row
+		// owned by someone else) would be replayed once the row passes today.
+		if referencesACLRecord(predicate) {
+			policy.Alias, policy.ArgOffset = aclSnapshotAlias, 2+len(args)
+			snapshotPredicate, snapshotArgs, err := accessrule.CompilePolicy(rule, policy)
+			if err != nil {
+				return "", nil, err
+			}
+			predicate = "(" + snapshotPredicate + ") AND (" + predicate + ")"
+			args = append(args, snapshotArgs...)
 		}
 	}
 	if request.Filter != "" {
@@ -396,10 +410,15 @@ func (r *replaySnapshot) eventQuery(ctx context.Context, request ReadRequest, co
 	}
 	statement := `SELECT event.sequence,event.event_id,event.collection_name,event.record_id,event.operation,event.record_version,outbox.record_snapshot,outbox.envelope->'publicRecord',outbox.envelope->'relations'
  FROM pgbase_meta.realtime_events event JOIN pgbase_meta.record_outbox outbox ON outbox.event_id=event.event_id`
+	table := pgx.Identifier{"app", collection.TableName}.Sanitize()
+	snapshot := eventSnapshotJSON(collection)
 	if r.alwaysJoinRecord || referencesACLRecord(predicate) {
-		table := pgx.Identifier{"app", collection.TableName}.Sanitize()
 		statement += `
- CROSS JOIN LATERAL jsonb_populate_record(NULL::` + table + `,COALESCE((SELECT to_jsonb(current_record) FROM ` + table + ` current_record WHERE current_record.id=event.record_id),outbox.record_snapshot)) ` + aclRecordAlias
+ CROSS JOIN LATERAL jsonb_populate_record(NULL::` + table + `,COALESCE((SELECT to_jsonb(current_record) FROM ` + table + ` current_record WHERE current_record.id=event.record_id),` + snapshot + `)) ` + aclRecordAlias
+	}
+	if r.alwaysJoinRecord || referencesACLSnapshot(predicate) {
+		statement += `
+ CROSS JOIN LATERAL jsonb_populate_record(NULL::` + table + `,` + snapshot + `) ` + aclSnapshotAlias
 	}
 	statement += `
  WHERE event.collection_id=$1 AND event.sequence>$2`
@@ -419,6 +438,45 @@ func (r *replaySnapshot) eventQuery(ctx context.Context, request ReadRequest, co
 // aclRecordAlias names the current row, or the event snapshot after deletion,
 // as seen by compiled rules and filters.
 const aclRecordAlias = "acl_record"
+
+// aclSnapshotAlias names the event-time snapshot the payload is built from.
+// Record rules must pass for it as well as for acl_record.
+const aclSnapshotAlias = "acl_snapshot"
+
+// eventSnapshotJSON is the event-time row as jsonb. The outbox snapshot omits
+// relation columns, so each single relation's stored internal target ID is
+// restored from the envelope's relation metadata; a legacy envelope without it
+// leaves the column NULL, so rules that depend on it fail closed. Multiple
+// relations live in edge tables keyed by the record ID and are therefore read
+// as they are now.
+func eventSnapshotJSON(collection schema.Collection) string {
+	pairs := make([]string, 0)
+	for _, field := range collection.Fields {
+		if field.Type != schema.TypeRelation || field.Relation == nil || field.Relation.Cardinality != schema.RelationSingle {
+			continue
+		}
+		pairs = append(pairs, sqlStringLiteral(field.ColumnName)+`,outbox.envelope->'relations'->`+sqlStringLiteral(field.ID.String())+`->'ids'->0`)
+	}
+	if len(pairs) == 0 {
+		return "outbox.record_snapshot"
+	}
+	// jsonb_build_object takes at most 100 arguments.
+	objects := make([]string, 0, len(pairs)/50+1)
+	for start := 0; start < len(pairs); start += 50 {
+		end := min(start+50, len(pairs))
+		objects = append(objects, "jsonb_build_object("+strings.Join(pairs[start:end], ",")+")")
+	}
+	return `(CASE WHEN jsonb_typeof(outbox.record_snapshot)='object' THEN outbox.record_snapshot||` + strings.Join(objects, "||") + ` ELSE outbox.record_snapshot END)`
+}
+
+func sqlStringLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// referencesACLSnapshot is referencesACLRecord for the snapshot alias.
+func referencesACLSnapshot(sql string) bool {
+	return strings.Contains(sql, aclSnapshotAlias)
+}
 
 // referencesACLRecord reports whether compiled SQL may read the acl_record
 // row. It is deliberately a plain substring test: any occurrence, quoted,
