@@ -4,6 +4,7 @@ package recordops
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/accessrule"
 	"github.com/yakisoba0728/PgBase/internal/identity"
+	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/schema"
 )
@@ -154,5 +156,125 @@ func TestPublicRelationPathsNeverRevealHiddenTargets(t *testing.T) {
 	for _, id := range []string{visible, uuid.NewString()} {
 		_, err := create(f.first, "rel_sources", fmt.Sprintf(`{"name":"probe","target":%q}`, id))
 		assertQueryValidation(t, err, "target", "relation_target_invalid")
+	}
+}
+
+// Text record IDs are chosen by clients (slugs, emails, usernames), so a write
+// must not tell a text target hidden by its view rule from one no record holds.
+// Both answer relation_target_invalid on the first relation field, in field
+// order, whose target is missing or hidden, exactly as UUID targets do.
+func TestPublicRelationWritesTreatHiddenAndMissingTextTargetsAlike(t *testing.T) {
+	f := newUserAccessFixture(t)
+	ctx := recordOperationsTestContext(t)
+	apply := func(input schema.CreateCollectionInput) {
+		t.Helper()
+		plan, err := f.schemas.Preview(ctx, schema.NewCreateChange(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.schemas.Apply(ctx, schema.LegacyApply(schema.NewCreateChange(input), plan, f.admin.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	maximum := 4
+	apply(schema.CreateCollectionInput{
+		Name:     "slug_targets",
+		RecordID: &schema.RecordIDPolicy{Kind: schema.RecordIDText, MinLength: 1, MaxLength: 64, Pattern: `^[a-z0-9-]+$`},
+		Fields:   []schema.FieldInput{{Name: "name", Type: schema.TypeText}},
+	})
+	apply(schema.CreateCollectionInput{Name: "uuid_targets", Fields: []schema.FieldInput{{Name: "name", Type: schema.TypeText}}})
+	apply(schema.CreateCollectionInput{Name: "slug_sources", Fields: []schema.FieldInput{
+		{Name: "name", Type: schema.TypeText},
+		{Name: "early", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "uuid_targets", Cardinality: schema.RelationSingle}},
+		{Name: "target", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "slug_targets", Cardinality: schema.RelationSingle}},
+		{Name: "tags", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "slug_targets", Cardinality: schema.RelationMultiple, MaxSelect: &maximum}},
+		{Name: "late", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "uuid_targets", Cardinality: schema.RelationSingle}},
+	}})
+	for _, name := range []string{"slug_targets", "uuid_targets", "slug_sources"} {
+		f.enable(t, name)
+	}
+	allow := accessrule.Rule{Op: "allow"}
+	visibleOnly := accessrule.Rule{Op: "eq", Field: "name", Value: json.RawMessage(`"visible"`)}
+	rules := recordaccess.NewRuleService(f.pool, f.schemas)
+	for _, name := range []string{"slug_targets", "uuid_targets"} {
+		if _, err := rules.Set(ctx, name, accessrule.Rules{List: visibleOnly, View: visibleOnly, Create: allow, Update: allow, Delete: allow}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rules.Set(ctx, "slug_sources", accessrule.Rules{List: allow, View: allow, Create: allow, Update: allow, Delete: allow}); err != nil {
+		t.Fatal(err)
+	}
+	input := func(body string) map[string]json.RawMessage {
+		t.Helper()
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	create := func(principal Principal, collection, body string) (string, error) {
+		result, err := f.records.Create(ctx, CreateRequest{Principal: principal, RequestID: "slug-relation-" + uuid.NewString(), Collection: collection, Input: input(body)})
+		if err != nil {
+			return "", err
+		}
+		return result.Record.Data["id"].(string), nil
+	}
+	must := func(id string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	must(create(f.admin, "slug_targets", `{"id":"visible-one","name":"visible"}`))
+	must(create(f.admin, "slug_targets", `{"id":"alice-secret","name":"secret"}`))
+	hiddenUUID := must(create(f.admin, "uuid_targets", `{"name":"secret"}`))
+	source := uuid.MustParse(must(create(f.admin, "slug_sources", `{"name":"source","target":"visible-one","tags":["visible-one"]}`)))
+	const hidden, missing = "alice-secret", "nobody-here"
+
+	// Administrators keep the not-found answer for a text ID no record holds.
+	if _, err := create(f.admin, "slug_sources", fmt.Sprintf(`{"name":"probe","target":%q}`, missing)); !errors.Is(err, query.ErrRecordNotFound) {
+		t.Fatalf("administrator create with missing text target = %v", err)
+	}
+
+	for _, principal := range []Principal{{Kind: identity.Anonymous}, f.first} {
+		update := func(body string) error {
+			_, err := f.records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "slug-relation-update-" + uuid.NewString(), Collection: "slug_sources", ID: source, Input: input(body)})
+			return err
+		}
+		for _, id := range []string{hidden, missing} {
+			_, err := create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","target":%q}`, id))
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","tags":["visible-one",%q]}`, id))
+			assertQueryValidation(t, err, "tags", "relation_target_invalid")
+			assertQueryValidation(t, update(fmt.Sprintf(`{"target":%q}`, id)), "target", "relation_target_invalid")
+			assertQueryValidation(t, update(fmt.Sprintf(`{"tags+":[%q]}`, id)), "tags", "relation_target_invalid")
+			assertQueryValidation(t, update(fmt.Sprintf(`{"+tags":[%q]}`, id)), "tags", "relation_target_invalid")
+			// A repeated ID is a duplicate whether or not a record holds it.
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","tags":[%q,%q]}`, id, id))
+			assertQueryValidation(t, err, "tags", "duplicate_relation_value")
+
+			// The earliest field whose target is missing or hidden is named,
+			// whichever kind of record ID that field's target collection uses.
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","early":%q,"target":%q}`, hiddenUUID, id))
+			assertQueryValidation(t, err, "early", "relation_target_invalid")
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","early":%q,"target":%q}`, uuid.NewString(), id))
+			assertQueryValidation(t, err, "early", "relation_target_invalid")
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","target":%q,"late":%q}`, id, hiddenUUID))
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
+			_, err = create(principal, "slug_sources", fmt.Sprintf(`{"name":"probe","target":%q,"late":%q}`, id, uuid.NewString()))
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
+			assertQueryValidation(t, update(fmt.Sprintf(`{"early":%q,"tags+":[%q]}`, hiddenUUID, id)), "early", "relation_target_invalid")
+			assertQueryValidation(t, update(fmt.Sprintf(`{"tags+":[%q],"late":%q}`, id, hiddenUUID)), "tags", "relation_target_invalid")
+
+			// Validation without a write does not look targets up, so it
+			// accepts a missing text ID just as it accepts a hidden one.
+			if err := f.records.Validate(ctx, ValidateRequest{Principal: principal, RequestID: "slug-relation-validate-" + uuid.NewString(), Collection: "slug_sources", Input: input(fmt.Sprintf(`{"name":"probe","target":%q}`, id))}); err != nil {
+				t.Fatalf("%v validate create with text target %q = %v", principal.Kind, id, err)
+			}
+			if err := f.records.Validate(ctx, ValidateRequest{Principal: principal, RequestID: "slug-relation-validate-" + uuid.NewString(), Collection: "slug_sources", ID: source, Input: input(fmt.Sprintf(`{"tags":[%q]}`, id))}); err != nil {
+				t.Fatalf("%v validate update with text target %q = %v", principal.Kind, id, err)
+			}
+		}
 	}
 }

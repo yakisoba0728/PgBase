@@ -45,7 +45,7 @@ func (s *Service) Validate(ctx context.Context, request ValidateRequest) error {
 			if resolveErr != nil {
 				return resolveErr
 			}
-			resolved, resolveErr = s.resolveRelationIdentities(ctx, tx, catalog, collection, resolved)
+			resolved, resolveErr = s.resolveRelationIdentities(ctx, tx, catalog, collection, request.Principal, resolved)
 			if resolveErr != nil {
 				return resolveErr
 			}
@@ -56,7 +56,7 @@ func (s *Service) Validate(ctx context.Context, request ValidateRequest) error {
 		if err != nil {
 			return err
 		}
-		resolved, err := s.resolveRelationIdentities(ctx, tx, catalog, collection, input)
+		resolved, err := s.resolveRelationIdentities(ctx, tx, catalog, collection, request.Principal, input)
 		if err != nil {
 			return err
 		}

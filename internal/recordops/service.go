@@ -209,7 +209,7 @@ func (s *Service) Create(ctx context.Context, request CreateRequest) (result Mut
 		if err != nil {
 			return err
 		}
-		mutationInput, err = s.resolveRelationIdentities(ctx, tx, catalog, collection, mutationInput)
+		mutationInput, err = s.resolveRelationIdentities(ctx, tx, catalog, collection, request.Principal, mutationInput)
 		if err != nil {
 			return err
 		}
@@ -446,7 +446,7 @@ func (s *Service) Update(ctx context.Context, request UpdateRequest) (result Mut
 		if err != nil {
 			return err
 		}
-		mutationInput, err = s.resolveRelationIdentities(ctx, tx, catalog, collection, mutationInput)
+		mutationInput, err = s.resolveRelationIdentities(ctx, tx, catalog, collection, request.Principal, mutationInput)
 		if err != nil {
 			return err
 		}
