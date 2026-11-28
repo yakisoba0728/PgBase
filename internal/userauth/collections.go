@@ -494,7 +494,7 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 		if err != nil {
 			return err
 		}
-		if err := validateAuthIdentityUnique(ctx, tx, collectionID, userID, merged, policy.IdentityFields); err != nil {
+		if err := validateAuthIdentityUnique(ctx, tx, collectionID, userID, merged, "", policy.IdentityFields); err != nil {
 			return err
 		}
 		raw, marshalErr := json.Marshal(merged)

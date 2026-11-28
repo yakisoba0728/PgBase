@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -483,7 +484,7 @@ func (s *Service) CreateAuthRecord(ctx context.Context, collectionID uuid.UUID, 
 		if err := validateAuthRelationTargets(ctx, tx, id, storedFields, fields); err != nil {
 			return err
 		}
-		if err := validateAuthIdentityUnique(ctx, tx, collectionID, id, storedFields, policy.IdentityFields); err != nil {
+		if err := validateAuthIdentityUnique(ctx, tx, collectionID, id, storedFields, normalized, policy.IdentityFields); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `insert into pgbase_meta.users(id,auth_collection_id,email,password_hash,email_visibility,active,verified,created_at,updated_at) values($1,$2,$3,$4,$5,$6,$7,$8,$8)`, id, collectionID, normalized, hash, in.EmailVisibility, in.Active, in.Verified, now)
@@ -592,13 +593,19 @@ func (s *Service) updateAuthRecord(ctx context.Context, collectionID, id uuid.UU
 		if !validateTypedProfile(merged, fields, true) {
 			return ErrValidation
 		}
+		var identityAttributes map[string]any
 		if in.Fields != nil {
 			if err := validateAuthRelationTargets(ctx, tx, id, merged, fields); err != nil {
 				return err
 			}
-			if err := validateAuthIdentityUnique(ctx, tx, collectionID, id, merged, policy.IdentityFields); err != nil {
-				return err
-			}
+			identityAttributes = merged
+		}
+		identityEmail := ""
+		if email != nil && *email != current.Email {
+			identityEmail = *email
+		}
+		if err := validateAuthIdentityUnique(ctx, tx, collectionID, id, identityAttributes, identityEmail, policy.IdentityFields); err != nil {
+			return err
 		}
 		tag, e := tx.Exec(ctx, `update pgbase_meta.users set email=coalesce($3,email),email_visibility=coalesce($4,email_visibility),password_hash=coalesce($5,password_hash),password_enabled=case when $5::text is null then password_enabled else true end,verified=coalesce($6,verified),active=coalesce($7,active),updated_at=current_timestamp where auth_collection_id=$1 and id=$2`, collectionID, id, email, in.EmailVisibility, hash, in.Verified, in.Active)
 		if e != nil {
@@ -629,20 +636,84 @@ func (s *Service) updateAuthRecord(ctx context.Context, collectionID, id uuid.UU
 	return s.GetAuthRecord(ctx, collectionID, id)
 }
 
-func validateAuthIdentityUnique(ctx context.Context, tx pgx.Tx, collectionID, userID uuid.UUID, attributes map[string]any, identityFields []string) error {
+// validateAuthIdentityUnique keeps every password-login identifier pointing at
+// one account. Login tries the policy's identity fields in order and checks
+// the password against the first match only, so a value is unique across all
+// of the collection's identity fields, not only within its own field: a
+// custom identity value may not equal another user's value in any custom
+// identity field and, when "email" is an identity field, may not equal
+// another user's email (compared as login normalizes it), and email may not
+// equal another user's custom identity value. attributes is nil when the
+// write leaves the profile unchanged and email is "" when it leaves the email
+// unchanged; neither is then checked.
+//
+// A transaction-scoped advisory lock per (collection, lower-cased value),
+// taken in sorted order, serializes writers of one value across fields and
+// email. No database constraint spans JSON profile fields and the users
+// table, so every identity-field or email write must come through here.
+func validateAuthIdentityUnique(ctx context.Context, tx pgx.Tx, collectionID, userID uuid.UUID, attributes map[string]any, email string, identityFields []string) error {
+	custom := make([]string, 0, len(identityFields))
+	emailIdentity := false
 	for _, field := range identityFields {
 		if field == "email" {
-			continue
+			emailIdentity = true
+		} else {
+			custom = append(custom, field)
 		}
-		value, ok := attributes[field].(string)
-		if !ok || value == "" {
-			continue
+	}
+	if len(custom) == 0 {
+		return nil
+	}
+	var values []string
+	seen := map[string]bool{}
+	if attributes != nil {
+		for _, field := range custom {
+			value, ok := attributes[field].(string)
+			if ok && value != "" && !seen[value] {
+				seen[value] = true
+				values = append(values, value)
+			}
 		}
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, collectionID.String()+":"+field+":"+value); err != nil {
+	}
+	if !emailIdentity {
+		email = ""
+	}
+	if len(values) == 0 && email == "" {
+		return nil
+	}
+	keys := make([]string, 0, len(values)+1)
+	for _, value := range values {
+		keys = append(keys, strings.ToLower(value))
+	}
+	if email != "" {
+		keys = append(keys, strings.ToLower(email))
+	}
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	for _, key := range keys {
+		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, collectionID.String()+":identity:"+key); err != nil {
 			return err
 		}
+	}
+	for _, value := range values {
 		var duplicate bool
-		if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id where u.auth_collection_id=$1 and u.id<>$2 and p.attributes->>$3=$4)`, collectionID, userID, field, value).Scan(&duplicate); err != nil {
+		if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id where u.auth_collection_id=$1 and u.id<>$2 and exists(select 1 from unnest($3::text[]) f(name) where p.attributes->>f.name=$4))`, collectionID, userID, custom, value).Scan(&duplicate); err != nil {
+			return err
+		}
+		if !duplicate && emailIdentity {
+			if normalized, err := normalizeEmail(value); err == nil {
+				if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.users where auth_collection_id=$1 and id<>$2 and email=$3)`, collectionID, userID, normalized).Scan(&duplicate); err != nil {
+					return err
+				}
+			}
+		}
+		if duplicate {
+			return ErrConflict
+		}
+	}
+	if email != "" {
+		var duplicate bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id where u.auth_collection_id=$1 and u.id<>$2 and exists(select 1 from unnest($3::text[]) f(name) where lower(btrim(p.attributes->>f.name))=$4))`, collectionID, userID, custom, strings.ToLower(email)).Scan(&duplicate); err != nil {
 			return err
 		}
 		if duplicate {

@@ -334,6 +334,15 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, rawToken string) error
 		if action.payloadEmail == nil {
 			return ErrInvalidCredentials
 		}
+		// The account row is already locked, so the policy is read without a
+		// lock, keeping the policy-before-account lock order of policy updates.
+		policy, err := authPolicyTx(ctx, tx, action.collectionID)
+		if err != nil {
+			return err
+		}
+		if err := validateAuthIdentityUnique(ctx, tx, action.collectionID, action.userID, nil, *action.payloadEmail, policy.IdentityFields); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `update pgbase_meta.users set email=$2,verified=true,updated_at=CURRENT_TIMESTAMP where id=$1`, action.userID, *action.payloadEmail)
 		if database.Classify(err) == database.KindConflict {
 			return ErrConflict
