@@ -138,6 +138,8 @@ pgcompose exec -T postgres pg_dump -U pgbase -d pgbase \
 pgcompose run --rm --no-deps -T --entrypoint /bin/tar files-init -C /files -czf - . > files.tar.gz
 ```
 
+`migrate` 서비스에는 `PGBASE_FILES_*` 설정과 `files` volume이 없으므로, 그 컨테이너에서 `pgbase backup create`를 실행하면 업로드 파일이 빠진 백업을 만들지 않고 거부된다. 이 프로필에서는 위 절차를 사용한다.
+
 각 명령의 성공과 백업 파일을 확인한다. 두 명령을 수행하는 동안 앱을 계속 정지해 둔다.
 대상 커밋 SHA·Compose·환경 비밀값도 함께 보관한다. 백업만 수행했다면 `pgcompose start pgbase`로 재개한다.
 

@@ -9,6 +9,8 @@ pgbase backup create --directory /srv/backups/pgbase-2026-09-09
 pgbase backup verify --directory /srv/backups/pgbase-2026-09-09
 ```
 
+Run `backup create` with the same `PGBASE_FILES_DRIVER=local`, `PGBASE_FILES_LOCAL_DIRECTORY` and files volume as the server. When the database records local file storage (a server ran with `PGBASE_FILES_DRIVER=local`), or, on a database without that setting, already references stored files, `backup create` refuses to run without a local file directory instead of writing a database-only archive. A deployment that never configured file storage still backs up the database alone.
+
 The destination must not exist. PgBase writes into a private temporary sibling and renames it only after the database dump, copied files, manifest, and SHA-256 inventory are complete. `manifest.json` records the PostgreSQL major version, creation time, database artifact, and every local file. Verification rejects unknown manifest fields, unsafe paths, symlinks, missing files, added files, and hash or size changes.
 
 Restore requires the same major version for the PostgreSQL server, `pg_restore`, and the backup. The target database must be fresh and empty, with no other client sessions. A recovery set containing files requires a configured local file target. When local file storage is configured, `PGBASE_FILES_LOCAL_DIRECTORY` must point to a path that does not exist.
