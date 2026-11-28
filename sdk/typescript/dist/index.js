@@ -725,7 +725,7 @@ export class Records {
                     if (controller.signal.aborted || generation !== this.client.auth.generation) {
                         return;
                     }
-                    if (error instanceof PgBaseError && ([400, 401, 403, 410].includes(error.status) || error.code === "cursor_expired"))
+                    if (error instanceof PgBaseError && ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired"))
                         throw error;
                     if (reconnects >= maximumReconnects) {
                         throw error;

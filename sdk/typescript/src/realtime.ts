@@ -326,7 +326,7 @@ function subscriptionRequestError({ topics, options, generation }: QueuedSubscri
 
 function terminalRealtimeError(error: unknown): boolean {
   return error instanceof PgBaseError &&
-    ([400, 401, 403, 410].includes(error.status) || error.code === "cursor_expired");
+    ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired");
 }
 
 function validRealtimeTopic(topic: string): boolean {

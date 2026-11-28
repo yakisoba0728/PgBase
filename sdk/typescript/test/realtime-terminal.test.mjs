@@ -43,6 +43,47 @@ await withRealtimeFailure(500, "temporarily_unavailable", async (client, connect
   assert.equal(connections(), 1, "the reconnect budget bounds initial readiness");
 });
 
+{
+  let streams = 0;
+  let replacements = 0;
+  const tooLargeServer = createServer((request, response) => {
+    if (request.url === "/api/realtime" && request.method === "GET") {
+      streams += 1;
+      response.setHeader("content-type", "text/event-stream");
+      response.write(`event: PB_CONNECT\ndata: {"clientId":"client-${streams}"}\n\n`);
+      return;
+    }
+    if (request.url === "/api/realtime" && request.method === "POST") {
+      replacements += 1;
+      request.resume();
+      response.statusCode = 413;
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ error: { code: "request_too_large" } }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end();
+  });
+  tooLargeServer.listen(0, "127.0.0.1");
+  await once(tooLargeServer, "listening");
+  try {
+    const client = new PgBaseClient(`http://127.0.0.1:${tooLargeServer.address().port}`);
+    const statuses = [];
+    client.realtime.onStatus((status) => statuses.push(status));
+    await assert.rejects(
+      client.realtime.subscribe("notes/*", () => {}, { maxReconnects: 3, reconnectDelayMs: 1 }),
+      (error) => error instanceof PgBaseError && error.status === 413 && error.code === "request_too_large",
+    );
+    assert.equal(streams, 1, "an oversized subscription replacement does not reconnect");
+    assert.equal(replacements, 1, "an oversized subscription replacement is not resent");
+    assert.equal(statuses.at(-1).state, "stopped");
+    assert.equal(statuses.at(-1).reason, "terminal");
+  } finally {
+    tooLargeServer.closeAllConnections();
+    await new Promise((resolve, reject) => tooLargeServer.close((error) => error ? reject(error) : resolve()));
+  }
+}
+
 const eofServer = createServer((request, response) => {
   if (request.url === "/api/realtime" && request.method === "GET") {
     response.setHeader("content-type", "text/event-stream");

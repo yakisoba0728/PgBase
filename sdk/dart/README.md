@@ -131,8 +131,10 @@ terminal failure, exhausted retry budget, unsubscribe and explicit reset (the
 initial stopped snapshot has no reason). Notices include the attempt and exact
 string cursor. Recoverable errors report the next attempt; repeated empty
 sessions consume the retry budget even after handshakes. Delivery to a subscribed
-topic resets the budget. Terminal `PB_ERROR`/HTTP errors retain their code,
-including `cursor_expired` and `invalid_cursor`. Initial readiness still rejects.
+topic resets the budget. Terminal `PB_ERROR`/HTTP errors (status 400, 401, 403,
+410 or 413) retain their code, including `cursor_expired`, `invalid_cursor` and
+`request_too_large` (a subscription replacement body over 128 KiB), and stop
+retries. Initial readiness still rejects.
 
 Event callback throws and failed Futures report `RealtimeErrorSource.listener`
 with the original subscription/application topic, leaving other listeners and

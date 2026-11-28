@@ -805,6 +805,7 @@ bool _terminalSseError(PgBaseError error) =>
     error.status == 401 ||
     error.status == 403 ||
     error.status == 410 ||
+    error.status == 413 ||
     error.code == 'cursor_expired';
 
 String _cursor(String value) {

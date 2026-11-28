@@ -358,7 +358,7 @@ function subscriptionRequestError({ topics, options, generation }, current) {
 }
 function terminalRealtimeError(error) {
     return error instanceof PgBaseError &&
-        ([400, 401, 403, 410].includes(error.status) || error.code === "cursor_expired");
+        ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired");
 }
 function validRealtimeTopic(topic) {
     if (!topic)

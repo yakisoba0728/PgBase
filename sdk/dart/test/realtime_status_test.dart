@@ -245,6 +245,46 @@ void main() {
   });
 
   test(
+    'an oversized subscription replacement stops as terminal without reconnecting',
+    () async {
+      final transport = LiveRealtime()..rejectReplacementAsTooLarge = true;
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test'),
+        httpClient: transport,
+      );
+      final realtime = RealtimeService(
+        client,
+        maxReconnects: 3,
+        reconnectDelay: Duration.zero,
+      );
+      final statuses = <RealtimeStatus>[];
+      realtime.onStatus(statuses.add);
+      await expectLater(
+        realtime.subscribe('notes/*', (_) {}),
+        throwsA(
+          isA<PgBaseError>()
+              .having((error) => error.status, 'status', 413)
+              .having((error) => error.code, 'code', 'request_too_large'),
+        ),
+      );
+      for (
+        var i = 0;
+        i < 10 && realtime.status.state != RealtimeState.stopped;
+        i++
+      ) {
+        await tick();
+      }
+      expect(transport.requests, 1);
+      expect(transport.replacements, 1);
+      expect(
+        statuses.where((status) => status.state == RealtimeState.reconnecting),
+        isEmpty,
+      );
+      expect(statuses.last.reason, RealtimeStopReason.terminal);
+    },
+  );
+
+  test(
     'recoverable failures report attempts and exhaustion after readiness',
     () async {
       final transport = LiveRealtime()..failReconnect = true;
@@ -287,12 +327,23 @@ void main() {
 final class LiveRealtime extends http.BaseClient {
   final connections = <LiveConnection>[];
   int requests = 0;
+  int replacements = 0;
   bool failReconnect = false;
   bool endAfterConnect = false;
+  bool rejectReplacementAsTooLarge = false;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (request.method == 'POST')
+    if (request.method == 'POST') {
+      replacements++;
+      if (rejectReplacementAsTooLarge)
+        return http.StreamedResponse(
+          Stream.value(
+            utf8.encode('{"error":{"code":"request_too_large"}}'),
+          ),
+          413,
+        );
       return http.StreamedResponse(const Stream.empty(), 204);
+    }
     if (++requests > 1 && failReconnect)
       return http.StreamedResponse(
         Stream.value(
