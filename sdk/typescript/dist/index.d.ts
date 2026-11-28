@@ -7,7 +7,7 @@ import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions } fro
 import type { UserSession, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
 export * from "./admin.js";
 export { browserAuthStorage } from "./state-storage.js";
-export type { AuthState, AuthStateStorage } from "./state-storage.js";
+export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-storage.js";
 type ResponseWithMetadata<T> = {
     body: T;
     etag?: string;

@@ -1,6 +1,6 @@
 import type { RecordData } from "./types.js";
-import { authState } from "./state-storage.js";
-import type { AuthStateStorage } from "./state-storage.js";
+import { authState, subscribeStorageKey } from "./state-storage.js";
+import type { AuthStateStorage, StorageEventSource } from "./state-storage.js";
 import { serializeAuthCookie, validateAuthCookieName } from "./auth-cookie.js";
 import type { AuthCookieOptions } from "./auth-cookie.js";
 export type { AuthCookieOptions } from "./auth-cookie.js";
@@ -9,6 +9,8 @@ export interface TokenStorage {
   get(): string | null;
   set(token: string): void;
   clear(): void;
+  /** Optional: reports changes another browsing context makes; returns the unsubscribe function. */
+  subscribe?(listener: () => void): () => void;
 }
 
 export class AuthStore {
@@ -16,11 +18,19 @@ export class AuthStore {
   #record: RecordData | null = null;
   #generation = 0;
   #listeners = new Set<(generation: number) => void>();
+  #unsubscribe?: () => void;
 
   constructor(private readonly storage?: TokenStorage | AuthStateStorage) {
     const state = storage && "read" in storage ? authState(storage.read()) : null;
     this.#token = storage && "get" in storage ? storage.get() : state?.token ?? null;
     this.#record = state?.record ?? null;
+    this.#unsubscribe = storage?.subscribe?.(() => this.adoptStored());
+  }
+
+  /** Stops following changes other tabs make to the shared storage. */
+  dispose(): void {
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
   }
 
   get token(): string | null {
@@ -44,11 +54,16 @@ export class AuthStore {
   }
 
   clear(): void {
+    const held = this.#token;
     this.#token = null;
     this.#record = null;
     this.#generation += 1;
-    try { this.storage?.clear(); }
-    finally { this.notify(); }
+    try {
+      // Shared storage may already hold a newer session another tab saved
+      // (refresh tokens are single-use); clearing must not wipe it.
+      const stored = this.storage?.subscribe ? this.storedToken() : undefined;
+      if (stored === undefined || stored === null || stored === held) this.storage?.clear();
+    } finally { this.notify(); }
   }
 
   /** Encodes cached state, not proof of authentication. Set secure for HTTPS. */
@@ -71,6 +86,35 @@ export class AuthStore {
     } catch { this.clear(); }
   }
 
+  /** Adopts state another browsing context wrote, as a new auth generation. */
+  private adoptStored(): void {
+    let token: string | null;
+    let record: RecordData | null;
+    try {
+      if (this.storage && "read" in this.storage) {
+        const state = authState(this.storage.read());
+        token = state?.token ?? null;
+        record = state?.record ?? null;
+      } else {
+        token = this.storage?.get() ?? null;
+        record = token === this.#token ? this.#record : null;
+      }
+    } catch { return; }
+    if (token === this.#token && JSON.stringify(record) === JSON.stringify(this.#record)) return;
+    this.#token = token;
+    this.#record = record;
+    this.#generation += 1;
+    this.notify();
+  }
+
+  /** The stored token, or undefined when storage cannot be read. */
+  private storedToken(): string | null | undefined {
+    try {
+      if (this.storage && "read" in this.storage) return authState(this.storage.read())?.token ?? null;
+      return this.storage?.get() ?? null;
+    } catch { return undefined; }
+  }
+
   _onChange(listener: (generation: number) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -88,10 +132,11 @@ export class AuthStore {
  * keeps token persistence opt-in and makes the storage lifecycle visible at
  * client construction.
  */
-export function browserTokenStorage(storage: Storage, key = "pgbase.user.token"): TokenStorage {
+export function browserTokenStorage(storage: Storage, key = "pgbase.user.token", events?: StorageEventSource): TokenStorage {
   return {
     get: () => storage.getItem(key),
     set: (token) => storage.setItem(key, token),
     clear: () => storage.removeItem(key),
+    subscribe: (listener) => subscribeStorageKey(storage, key, events, listener),
   };
 }

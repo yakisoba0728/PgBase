@@ -1,4 +1,4 @@
-import { authState } from "./state-storage.js";
+import { authState, subscribeStorageKey } from "./state-storage.js";
 import { serializeAuthCookie, validateAuthCookieName } from "./auth-cookie.js";
 export class AuthStore {
     storage;
@@ -6,11 +6,18 @@ export class AuthStore {
     #record = null;
     #generation = 0;
     #listeners = new Set();
+    #unsubscribe;
     constructor(storage) {
         this.storage = storage;
         const state = storage && "read" in storage ? authState(storage.read()) : null;
         this.#token = storage && "get" in storage ? storage.get() : state?.token ?? null;
         this.#record = state?.record ?? null;
+        this.#unsubscribe = storage?.subscribe?.(() => this.adoptStored());
+    }
+    /** Stops following changes other tabs make to the shared storage. */
+    dispose() {
+        this.#unsubscribe?.();
+        this.#unsubscribe = undefined;
     }
     get token() {
         return this.#token;
@@ -35,11 +42,16 @@ export class AuthStore {
         }
     }
     clear() {
+        const held = this.#token;
         this.#token = null;
         this.#record = null;
         this.#generation += 1;
         try {
-            this.storage?.clear();
+            // Shared storage may already hold a newer session another tab saved
+            // (refresh tokens are single-use); clearing must not wipe it.
+            const stored = this.storage?.subscribe ? this.storedToken() : undefined;
+            if (stored === undefined || stored === null || stored === held)
+                this.storage?.clear();
         }
         finally {
             this.notify();
@@ -68,6 +80,42 @@ export class AuthStore {
             this.clear();
         }
     }
+    /** Adopts state another browsing context wrote, as a new auth generation. */
+    adoptStored() {
+        let token;
+        let record;
+        try {
+            if (this.storage && "read" in this.storage) {
+                const state = authState(this.storage.read());
+                token = state?.token ?? null;
+                record = state?.record ?? null;
+            }
+            else {
+                token = this.storage?.get() ?? null;
+                record = token === this.#token ? this.#record : null;
+            }
+        }
+        catch {
+            return;
+        }
+        if (token === this.#token && JSON.stringify(record) === JSON.stringify(this.#record))
+            return;
+        this.#token = token;
+        this.#record = record;
+        this.#generation += 1;
+        this.notify();
+    }
+    /** The stored token, or undefined when storage cannot be read. */
+    storedToken() {
+        try {
+            if (this.storage && "read" in this.storage)
+                return authState(this.storage.read())?.token ?? null;
+            return this.storage?.get() ?? null;
+        }
+        catch {
+            return undefined;
+        }
+    }
     _onChange(listener) {
         this.#listeners.add(listener);
         return () => this.#listeners.delete(listener);
@@ -83,10 +131,11 @@ export class AuthStore {
  * keeps token persistence opt-in and makes the storage lifecycle visible at
  * client construction.
  */
-export function browserTokenStorage(storage, key = "pgbase.user.token") {
+export function browserTokenStorage(storage, key = "pgbase.user.token", events) {
     return {
         get: () => storage.getItem(key),
         set: (token) => storage.setItem(key, token),
         clear: () => storage.removeItem(key),
+        subscribe: (listener) => subscribeStorageKey(storage, key, events, listener),
     };
 }

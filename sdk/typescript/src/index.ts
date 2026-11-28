@@ -11,7 +11,7 @@ import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent,
 export * from "./admin.js";
 import { responseJSON } from "./response.js";
 export { browserAuthStorage } from "./state-storage.js";
-export type { AuthState, AuthStateStorage } from "./state-storage.js";
+export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-storage.js";
 
 type ResponseWithMetadata<T> = { body: T; etag?: string; enrichmentFailed?: true };
 

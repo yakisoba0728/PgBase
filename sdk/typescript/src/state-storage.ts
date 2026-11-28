@@ -7,10 +7,23 @@ export interface AuthStateStorage {
   read(): AuthState | null;
   write(state: AuthState): void;
   clear(): void;
+  /**
+   * Optional: calls `listener` when another browsing context (tab, window)
+   * changes the stored state, so an `AuthStore` can adopt it. Returns the
+   * unsubscribe function.
+   */
+  subscribe?(listener: () => void): () => void;
 }
 
-/** Select browser storage deliberately; the default AuthStore remains memory-only. */
-export function browserAuthStorage(storage: Storage, key = "pgbase.user.auth"): AuthStateStorage {
+/** Where `storage` events arrive; `globalThis` (the window) by default. */
+export type StorageEventSource = Pick<EventTarget, "addEventListener" | "removeEventListener">;
+
+/**
+ * Select browser storage deliberately; the default AuthStore remains
+ * memory-only. Stores built on it follow changes other tabs make through
+ * the browser's `storage` event; outside a browser that is a no-op.
+ */
+export function browserAuthStorage(storage: Storage, key = "pgbase.user.auth", events?: StorageEventSource): AuthStateStorage {
   return {
     read: () => {
       const raw = storage.getItem(key);
@@ -20,7 +33,22 @@ export function browserAuthStorage(storage: Storage, key = "pgbase.user.auth"): 
     },
     write: (state) => storage.setItem(key, JSON.stringify(state)),
     clear: () => storage.removeItem(key),
+    subscribe: (listener) => subscribeStorageKey(storage, key, events, listener),
   };
+}
+
+/** Follows `storage` events for one key of one storage area. */
+export function subscribeStorageKey(storage: Storage, key: string, events: StorageEventSource | undefined, listener: () => void): () => void {
+  const source = events ?? (globalThis as unknown as Partial<StorageEventSource>);
+  if (typeof source.addEventListener !== "function" || typeof source.removeEventListener !== "function") return () => {};
+  const handle = (event: Event) => {
+    const change = event as Partial<StorageEvent>;
+    // A null key means the whole storage area was cleared.
+    if (change.storageArea !== storage || (change.key !== key && change.key !== null)) return;
+    listener();
+  };
+  source.addEventListener("storage", handle);
+  return () => source.removeEventListener!("storage", handle);
 }
 
 /** Snapshot stored JSON data so callers cannot mutate the restored store through storage. */
