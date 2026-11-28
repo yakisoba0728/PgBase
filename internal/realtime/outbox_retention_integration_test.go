@@ -126,7 +126,7 @@ func TestOutboxRetentionRunsInTheDeliveryWorkerPass(t *testing.T) {
  UPDATE pgbase_meta.outbox_delivery SET delivered_at=clock_timestamp()-interval '8 days'`); err != nil {
 		t.Fatal(err)
 	}
-	if pending := s.runPass(ctx, true); pending {
+	if pending, _ := s.runPass(ctx, true); pending {
 		t.Fatal("a partial batch reported more retention work")
 	}
 	var exists bool
