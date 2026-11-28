@@ -350,7 +350,7 @@ func (s *Service) upload(ctx context.Context, principal identity.Subject, input 
 	}
 	if len(thumbnail) != 0 {
 		file.ThumbnailKey = "thumbnails/" + uuid.NewString()
-		if err := s.objects.Put(ctx, file.ThumbnailKey, bytes.NewReader(thumbnail)); err != nil {
+		if err := putObject(ctx, s.objects, file.ThumbnailKey, bytes.NewReader(thumbnail), int64(len(thumbnail))); err != nil {
 			s.failUpload(context.WithoutCancel(ctx), file)
 			return File{}, err
 		}
@@ -739,6 +739,7 @@ type countingReader struct {
 	maximum int64
 	count   int64
 	err     error
+	eof     bool
 }
 
 func (r *countingReader) Read(buffer []byte) (int, error) {
@@ -752,6 +753,9 @@ func (r *countingReader) Read(buffer []byte) (int, error) {
 	}
 	n, err := r.reader.Read(buffer)
 	r.count += int64(n)
+	if errors.Is(err, io.EOF) {
+		r.eof = true
+	}
 	if r.count > r.maximum {
 		r.err = ErrTooLarge
 		return n, r.err

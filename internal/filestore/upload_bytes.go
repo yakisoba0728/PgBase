@@ -13,9 +13,15 @@ import (
 func (s *Service) writeVerifiedUpload(ctx context.Context, file File, body io.Reader) error {
 	counted := &countingReader{reader: body, maximum: s.options.MaximumBytes}
 	hash := sha256.New()
-	if err := s.objects.Put(ctx, file.ObjectKey, io.TeeReader(counted, hash)); err != nil {
+	if err := putObject(ctx, s.objects, file.ObjectKey, io.TeeReader(counted, hash), file.Size); err != nil {
 		if errors.Is(counted.err, ErrTooLarge) {
 			return ErrTooLarge
+		}
+		// A sized transport rejects a body whose length differs from the
+		// declared size. That is the client's invalid upload, not a storage
+		// failure, exactly as the post-write size check reports it.
+		if counted.eof && counted.count != file.Size {
+			return ErrInvalid
 		}
 		return err
 	}

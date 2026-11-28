@@ -54,3 +54,13 @@ type ObjectCopier interface {
 type SizedObjectStore interface {
 	PutSized(context.Context, string, io.Reader, int64) error
 }
+
+// putObject writes body with its declared size when the store can use it.
+// S3 rejects a streamed body without Content-Length, so callers that know the
+// size must not depend on the body being seekable for the SDK to find it.
+func putObject(ctx context.Context, store ObjectStore, key string, body io.Reader, size int64) error {
+	if sized, ok := store.(SizedObjectStore); ok && size >= 0 {
+		return sized.PutSized(ctx, key, body, size)
+	}
+	return store.Put(ctx, key, body)
+}

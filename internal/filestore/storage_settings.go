@@ -287,6 +287,20 @@ func (c *StorageController) Put(ctx context.Context, key string, body io.Reader)
 	defer release()
 	return c.Put(leased, key, body)
 }
+
+// PutSized forwards the declared size to the leased store so S3 uploads of
+// non-seekable bodies carry Content-Length instead of a chunked body.
+func (c *StorageController) PutSized(ctx context.Context, key string, body io.Reader, size int64) error {
+	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
+		return putObject(ctx, lease.store, key, body, size)
+	}
+	leased, release, err := c.BeginStorageOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.PutSized(leased, key, body, size)
+}
 func (c *StorageController) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
 		return lease.store.Open(ctx, key)
@@ -544,7 +558,10 @@ func probeStore(ctx context.Context, store ObjectStore) error {
 			_ = store.Delete(cleanup, key)
 		}
 	}()
-	if err := store.Put(ctx, key, bytes.NewReader(marker)); err != nil {
+	// Upload through a non-seekable reader with the declared size, the same
+	// transport path file uploads take, so the test cannot pass on a bucket
+	// that only accepts bodies the SDK could measure by seeking.
+	if err := putObject(ctx, store, key, io.MultiReader(bytes.NewReader(marker)), int64(len(marker))); err != nil {
 		return err
 	}
 	put = true
