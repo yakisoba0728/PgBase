@@ -4,7 +4,7 @@ FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e13857
 COPY deployments/build-postgres-client-libraries.sh /build-postgres-client-libraries.sh
 RUN sh /build-postgres-client-libraries.sh
 
-FROM postgres:16.16-bookworm@sha256:ce3efec6bc404f6b15ebf5d9bed6b45a9d4655aea238d7dacc3467ccb05a1175 AS postgres16
+FROM postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 AS postgres16
 COPY --from=postgres-libraries /patched/lib/ /opt/pgbase/postgresql/lib/
 COPY --from=postgres-libraries /patched/usr/ /runtime/usr/
 COPY --from=postgres-libraries /patched/var/ /runtime/var/
@@ -12,7 +12,7 @@ ENV LD_LIBRARY_PATH="/opt/pgbase/postgresql/lib"
 COPY deployments/postgres-client-runtime.sh /postgres-client-runtime.sh
 RUN sh /postgres-client-runtime.sh 16
 
-FROM postgres:17.12-bookworm@sha256:837bed18782820fe967067cb5328b02b0d9992c1be9a37ee0c9c492cfc03af3b AS postgres17
+FROM postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7 AS postgres17
 COPY --from=postgres-libraries /patched/lib/ /opt/pgbase/postgresql/lib/
 COPY --from=postgres-libraries /patched/usr/ /runtime/usr/
 COPY --from=postgres-libraries /patched/var/ /runtime/var/
@@ -20,7 +20,7 @@ ENV LD_LIBRARY_PATH="/opt/pgbase/postgresql/lib"
 COPY deployments/postgres-client-runtime.sh /postgres-client-runtime.sh
 RUN sh /postgres-client-runtime.sh 17
 
-FROM postgres:18.7-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1 AS postgres18
+FROM postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35 AS postgres18
 COPY --from=postgres-libraries /patched/lib/ /opt/pgbase/postgresql/lib/
 COPY --from=postgres-libraries /patched/usr/ /runtime/usr/
 COPY --from=postgres-libraries /patched/var/ /runtime/var/
