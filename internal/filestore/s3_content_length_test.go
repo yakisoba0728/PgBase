@@ -19,6 +19,9 @@ type strictS3Server struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	refused int
+	// denyMissing answers a GET of a missing key the way AWS does for
+	// credentials without s3:ListBucket.
+	denyMissing bool
 }
 
 func (s *strictS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +44,11 @@ func (s *strictS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
 		body, ok := s.objects[r.URL.Path]
+		if !ok && s.denyMissing {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+			return
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
@@ -144,6 +152,21 @@ func TestStorageProbeAgainstStrictS3(t *testing.T) {
 	store, server := newStrictS3Store(t)
 	if err := probeStore(t.Context(), store); err != nil {
 		t.Fatalf("probe: %v (refused=%d)", err, server.refused)
+	}
+	if len(server.objects) != 0 {
+		t.Fatalf("probe left %d objects", len(server.objects))
+	}
+}
+
+func TestStorageProbeRejectsBucketThatDeniesMissingObjects(t *testing.T) {
+	store, server := newStrictS3Store(t)
+	server.denyMissing = true
+	err := probeStore(t.Context(), store)
+	if !errors.Is(err, ErrStorageMissingObjectDenied) {
+		t.Fatalf("probe error = %v, want ErrStorageMissingObjectDenied", err)
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("probe error must not read as a missing migration: %v", err)
 	}
 	if len(server.objects) != 0 {
 		t.Fatalf("probe left %d objects", len(server.objects))

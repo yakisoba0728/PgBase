@@ -4,12 +4,39 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/aws/smithy-go"
 )
+
+type deniedMissingStore struct{ migrationMemoryStore }
+
+func (s *deniedMissingStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	reader, err := s.migrationMemoryStore.Open(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("get S3 object: %w", &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"})
+	}
+	return reader, err
+}
+
+func TestCopyVerifiedClassifiesDestinationThatDeniesMissingObjects(t *testing.T) {
+	source := &migrationMemoryStore{values: map[string][]byte{"objects/key": []byte("source")}}
+	destination := &deniedMissingStore{migrationMemoryStore{values: map[string][]byte{}}}
+	created := false
+	_, _, _, err := copyVerifiedWithIntent(context.Background(), source, destination, "objects/key", "", func() error { created = true; return nil })
+	if !errors.Is(err, ErrStorageMissingObjectDenied) {
+		t.Fatalf("copy error=%v, want ErrStorageMissingObjectDenied", err)
+	}
+	if created || len(destination.values) != 0 {
+		t.Fatalf("copy wrote over an unknown destination state: created=%v values=%d", created, len(destination.values))
+	}
+}
 
 type migrationMemoryStore struct {
 	mu     sync.Mutex

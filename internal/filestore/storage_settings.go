@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -23,6 +24,12 @@ import (
 )
 
 var ErrStorageConflict = errors.New("storage settings conflict")
+
+// ErrStorageMissingObjectDenied reports a bucket that answers a read of a
+// missing key with AccessDenied instead of NoSuchKey. AWS does this when the
+// credentials lack s3:ListBucket. Storage migration and download not-found
+// handling cannot tell a missing object from a denied one on such a bucket.
+var ErrStorageMissingObjectDenied = errors.New("storage bucket denies reads of missing objects; grant s3:ListBucket so they return 404")
 
 const storageTransitionLock int64 = 0x7067626173650034
 const storageCleanupLock int64 = 0x706762617365003a
@@ -584,7 +591,25 @@ func probeStore(ctx context.Context, store ObjectStore) error {
 		return err
 	}
 	put = false
-	return nil
+	return probeMissingObject(ctx, store)
+}
+
+// probeMissingObject reads a key that was never written. PgBase relies on a
+// missing object being reported as ErrNotFound: storage migration checks the
+// destination before every first copy, and downloads map it to 404.
+func probeMissingObject(ctx context.Context, store ObjectStore) error {
+	r, err := store.Open(ctx, "objects/"+uuid.NewString())
+	if err == nil {
+		_ = r.Close()
+		return errors.New("storage test read an object that was never written")
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if s3AccessDenied(err) {
+		return fmt.Errorf("%w: %v", ErrStorageMissingObjectDenied, err)
+	}
+	return err
 }
 
 func (c *StorageController) encrypt(value []byte) ([]byte, error) {

@@ -76,6 +76,8 @@ func writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
 		response = APIError{Status: 409, Code: "storage_conflict", Message: "Storage settings changed or existing files prevent this destination change"}
 	case errors.Is(err, filestore.ErrNotFound):
 		response = APIError{Status: 404, Code: "not_found", Message: "Storage migration was not found"}
+	case errors.Is(err, filestore.ErrStorageMissingObjectDenied):
+		response.Message = "Storage bucket must return 404 for missing objects; grant s3:ListBucket on the bucket"
 	}
 	response.Details = validationDetails(err)
 	writeAPIError(w, r, response)
