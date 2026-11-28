@@ -347,7 +347,7 @@ func routineRequest(method, route string) bool {
 		return false
 	}
 	switch route {
-	case "/api/admin/schema/export", "/api/admin/files/{fileId}", "/api/admin/backups/{id}":
+	case "/api/admin/schema/export", "/api/admin/schema/types", "/api/admin/files/{fileId}", "/api/admin/backups/{id}":
 		return false
 	}
 	return route == "/admin/" || strings.HasPrefix(route, "/api/admin/")

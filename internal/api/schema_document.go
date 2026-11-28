@@ -10,6 +10,7 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/schema"
+	"github.com/yakisoba0728/PgBase/internal/schematypes"
 )
 
 type schemaDocumentService interface {
@@ -28,6 +29,7 @@ func schemaDocumentRoutes(dependencies Dependencies) []route {
 	handler := schemaDocumentEndpoints{service: service, hooks: dependencies.LifecycleHooks}
 	return []route{
 		{method: "GET", pattern: "/api/admin/schema/export", access: accessAdminSameOriginRead, response: atomicJSON(maximumCatalogResponseBytes), deadline: deadlineDefault, handler: http.HandlerFunc(handler.export)},
+		{method: "GET", pattern: "/api/admin/schema/types", access: accessAdminSameOriginRead, response: atomicJSON(maximumCatalogResponseBytes), deadline: deadlineDefault, handler: http.HandlerFunc(handler.types)},
 		{method: "POST", pattern: "/api/admin/schema/import/preview", access: accessAdminSession, response: atomicJSON(maximumCatalogResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCatalogResponseBytes, schemaDocument: true, handler: http.HandlerFunc(handler.preview)},
 		{method: "POST", pattern: "/api/admin/schema/import/apply", access: accessAdminSession, response: atomicJSON(maximumCatalogResponseBytes), deadline: deadlineSchemaApply, maximumRequestBytes: maximumCatalogResponseBytes, schemaDocument: true, handler: http.HandlerFunc(handler.apply)},
 		{method: "GET", pattern: "/api/admin/schema/import/operations/{id}", access: accessAdminSameOriginRead, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, handler: http.HandlerFunc(handler.status)},
@@ -62,6 +64,35 @@ func (e schemaDocumentEndpoints) export(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="pgbase-schema.json"`)
 	writeJSON(w, http.StatusOK, document)
+}
+
+// types renders client declarations from the same document export returns,
+// as a download. lang selects ts (the default) or dart.
+func (e schemaDocumentEndpoints) types(w http.ResponseWriter, r *http.Request) {
+	languageName := r.URL.Query().Get("lang")
+	if languageName == "" {
+		languageName = string(schematypes.TypeScript)
+	}
+	language, err := schematypes.ParseLanguage(languageName)
+	if err != nil {
+		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Unsupported type language", Details: map[string][]string{"lang": {"unsupported"}}})
+		return
+	}
+	document, err := e.service.ExportSchema(r.Context())
+	if err != nil {
+		writeSchemaError(w, r, err)
+		return
+	}
+	contents, err := schematypes.Generate(document, language)
+	if err != nil {
+		writeSchemaError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", language.ContentType())
+	w.Header().Set("Content-Disposition", `attachment; filename="`+language.FileName()+`"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(contents)
 }
 
 func (e schemaDocumentEndpoints) preview(w http.ResponseWriter, r *http.Request) {

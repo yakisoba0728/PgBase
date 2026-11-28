@@ -1646,6 +1646,20 @@
         "x-pgbase-maximum-request-bytes": 16781312
       }
     },
+    "/api/admin/schema/types": {
+      "get": {
+        "responses": {
+          "default": {
+            "description": "Operation response; JSON errors contain an error code. See feature documentation and typed SDK for payload contracts."
+          }
+        },
+        "security": [
+          {
+            "adminCookie": []
+          }
+        ]
+      }
+    },
     "/api/admin/service-tokens": {
       "get": {
         "responses": {

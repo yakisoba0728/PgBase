@@ -54,6 +54,7 @@ func TestAccessLogSkipsOnlySuccessfulRoutineRequests(t *testing.T) {
 		{http.MethodPost, "/api/admin/auth/login", false},
 		{http.MethodPatch, "/api/admin/settings", false},
 		{http.MethodGet, "/api/admin/schema/export", false},
+		{http.MethodGet, "/api/admin/schema/types", false},
 		{http.MethodGet, "/api/admin/files/{fileId}", false},
 		{http.MethodGet, "/api/v1/collections/{collection}/records", false},
 		{http.MethodGet, "unmatched", false},
