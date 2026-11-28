@@ -396,6 +396,8 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const corsPreflightMaxAge = "7200"
+
 func corsMiddleware(origins []string, next http.Handler) http.Handler {
 	configured := make(map[string]struct{}, len(origins))
 	invalid := false
@@ -436,6 +438,10 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			setCORSHeaders(w, origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-PgBase-CSRF, Idempotency-Key, If-Match, Last-Event-ID, X-PgBase-File-Size, X-PgBase-File-SHA256, PgBase-Operation-ID")
+			// Without Max-Age a browser caches the preflight for five seconds,
+			// so nearly every Bearer or JSON call would pay an extra round
+			// trip. 7200 seconds is the most Chromium honors.
+			w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAge)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -253,6 +253,35 @@ func TestCORSRejectsWildcardConfiguration(t *testing.T) {
 	}
 }
 
+// An allowed preflight is cacheable so a browser does not repeat it before
+// nearly every Bearer or JSON call; refused preflights and ordinary responses
+// carry no Max-Age.
+func TestCORSAllowedPreflightIsCacheable(t *testing.T) {
+	handler := mustRouter(t, Dependencies{CORSAllowedOrigins: []string{"https://admin.example"}})
+	for _, test := range []struct {
+		name, origin, method, headers string
+		status                        int
+		maxAge                        string
+	}{
+		{name: "allowed preflight", origin: "https://admin.example", method: http.MethodOptions, headers: "authorization, content-type", status: http.StatusNoContent, maxAge: "7200"},
+		{name: "unlisted origin", origin: "https://other.example", method: http.MethodOptions, headers: "authorization", status: http.StatusForbidden},
+		{name: "disallowed header", origin: "https://admin.example", method: http.MethodOptions, headers: "x-unknown", status: http.StatusForbidden},
+		{name: "ordinary request", origin: "https://admin.example", method: http.MethodGet, status: http.StatusOK},
+	} {
+		request := httptest.NewRequest(test.method, "/health/live", nil)
+		request.Header.Set("Origin", test.origin)
+		if test.method == http.MethodOptions {
+			request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+			request.Header.Set("Access-Control-Request-Headers", test.headers)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != test.status || response.Header().Get("Access-Control-Max-Age") != test.maxAge {
+			t.Fatalf("%s: status=%d max-age=%q, want %d %q", test.name, response.Code, response.Header().Get("Access-Control-Max-Age"), test.status, test.maxAge)
+		}
+	}
+}
+
 func TestCORSRejectsUnlistedOrigin(t *testing.T) {
 	handler := mustRouter(t, Dependencies{CORSAllowedOrigins: []string{"https://admin.example"}})
 	request := httptest.NewRequest(http.MethodOptions, "/health/live", nil)
