@@ -1,5 +1,7 @@
 # 다음 작업과 완료 기준
 
+2026-11-29 (2차) 기준: 코드베이스 전체 감사(11개 영역, 에이전트 감사 뒤 발견마다 독립 반박 검증)에서 75건 중 73건이 확인됐다. #229(Dependabot #222–#228 묶음, main `6b5dc5e9`)를 rebase 병합한 뒤, 확인된 수정·소유자 결정 항목(#26 compat 필터 all-match, #52 Dokploy build provenance)·신규 기능(#55 schema 타입 생성, #56 관리자 레코드 JSON 가져오기)을 15개 브랜치에서 구현·독립 검토·수리하고 통합 [PR #230](https://github.com/yakisoba0728/PgBase/pull/230)(99 commit)으로 묶었다. migration `000075`로 source는 **schema 75**를 요구한다(stop–migrate–start). 운영은 schema 72 그대로이며 #230 병합 뒤 74·75를 함께 올린다. 세부는 [현재 상태](project-status.md) §23.
+
 2026-11-29 기준: 2026-11-23 운영 업그레이드(schema 72) 기록 뒤 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`, migration `000073`, schema 73)를 squash 병합했고, #198·#200–#206을 쌓은 통합 [PR #207](https://github.com/yakisoba0728/PgBase/pull/207)에 Dependabot #209–#221의 변경과 이 기록을 더해 2026-11-24 rebase 병합했다(main `cc2dd661`). 원래 PR #198·#200–#206·#208은 닫혔다. #205가 migration `000074`를 넣어 병합 뒤 source는 **schema 74**를 요구한다(stop–migrate–start). 운영은 소유자가 잠시 종료해 두었고 schema 72 그대로다. 배포·릴리스는 하지 않았다. 세부는 [현재 상태](project-status.md) §22를 따른다.
 
 2026-11-23 기준: 운영 `https://pgbase.yaki.kr`을 main `f34fb961`(schema 72)로 업그레이드했다. 서버 코드는 v0.5.0(`66d52205`)과 같고 그 뒤 commit은 문서와 SDK([PR #196](https://github.com/yakisoba0728/PgBase/pull/196))뿐이다. 배포 전 운영은 기록과 달리 2026-11-19에 main `64512f78`(schema 71)로 이미 배포돼 있었고 관리자 4·사용자 2·컬렉션 3·파일 3과 그날의 서버 백업이 있었다. 앱 정지 → DB·파일 백업(`/etc/dokploy/backups/pgbase/20261123T023721Z-schema72-f34fb961`, 서버 안에만 있음) → 격리 PostgreSQL 복원과 새 binary `migrate up`(72/72, 건수 일치) → Dokploy `compose.deploy` deployment `uLGyq2Dr0esFKInD2Vd1T` done → 사후 검증 순서로 진행했고 중단은 약 1분 10초다. 세부는 [현재 상태](project-status.md) §21을 따른다.
@@ -20,6 +22,11 @@
 
 | 구분 | 항목 | 현재 상태 / 다음 조건 |
 | --- | --- | --- |
+| 완료(#230) | 2026-11-29 전체 감사 | 확인 73건 중 high 6건(파일 전송 timeout, cursor index, set_null 갱신 규칙, realtime replay 과거 비공개 버전 노출, SDK realtime 3시간 정지, S3 Content-Length)과 medium·low 대부분 수정. 감사 결과 원본은 PR 본문 |
+| 완료(#230) | compat 필터 multi-relation 의미(#26) | `compat=pocketbase`는 규칙 컴파일러와 같은 all-match, native는 any-match 유지·문서화(`:each`로 all-match) |
+| 완료(#230) | Dokploy build provenance(#52) | `PGBASE_VERSION`·`PGBASE_SOURCE_COMMIT`·`PGBASE_BUILT_AT` build 인자. 서명된 GHCR 이미지로 배포하는 방식 전환은 하지 않음(배포 모델 변경, 별도 결정) |
+| 완료(#230) | schema 타입 생성(#55)·레코드 JSON 가져오기(#56) | `pgbase schema types`, `GET /api/admin/schema/types`, TS `PgBaseClient<Collections>`; 관리자 Import JSON(create/upsert, JSON batch 상한 기준 분할, 재개). 남은 것: collection별 OpenAPI 3.1 출력, 파일 필드 가져오기 |
+| 남음 | 운영 schema 72 → 75 | #230 병합 뒤 백업 → 격리 복원·migrate 검증 → stop–migrate–start → 사후 확인 |
 | 소유자 요청으로 제외 | 운영 백업·복원 | 운영 백업 생성·외부 저장소·예약 설정을 하지 않음. 서버 밖 DB·파일·키 사본과 실제 복원 인수는 미완료. 소유자가 재개를 요청할 때 진행 |
 | 완료 | SQL view·auth snapshot 일관성 | catalog·whole-row·기존 view 검사, realm 최종 diff 보존과 삭제 정책 회귀 통과 |
 | 완료 | 서비스 토큰 로그·검색·파일 metadata·오류 field | schema 66·UI 구현, migration/복원·HTTP·UI·CI 통과, 운영 반영 |
