@@ -357,6 +357,16 @@ func TestSecurityForwardedAddressesRespectTrustedProxyBoundaries(t *testing.T) {
 			sensitive:     []string{"203.0.113.50", "10.0.0.5"},
 		},
 		{
+			name:          "malformed entry beyond the first untrusted hop is not read",
+			remoteAddress: "10.0.0.9:4000",
+			forwardedFor:  "security-left-garbage, 203.0.113.50",
+			wantSubject:   "203.0.113.50",
+			wantStatus:    http.StatusUnauthorized,
+			wantCode:      "invalid_credentials",
+			wantCalls:     1,
+			sensitive:     []string{"203.0.113.50", "security-left-garbage"},
+		},
+		{
 			name:          "malformed trusted proxy chain is rejected",
 			remoteAddress: "10.0.0.9:4000",
 			forwardedFor:  "203.0.113.50, security-malformed-forwarded-7f31",

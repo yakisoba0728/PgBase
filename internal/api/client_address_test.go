@@ -48,6 +48,34 @@ func TestClientAddressRejectsMalformedTrustedProxyChain(t *testing.T) {
 	}
 }
 
+// Entries left of the first untrusted hop were written by the client or an
+// upstream forward proxy, so they are never parsed and cannot invalidate the
+// address a trusted proxy recorded.
+func TestClientIPIgnoresMalformedEntriesBeyondTheFirstUntrustedHop(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	for _, test := range []struct {
+		forwarded string
+		want      string
+		valid     bool
+	}{
+		{forwarded: "garbage, 203.0.113.5", want: "203.0.113.5", valid: true},
+		{forwarded: "unknown, 203.0.113.5, 10.0.0.4", want: "203.0.113.5", valid: true},
+		{forwarded: "fe80::1%eth0, 203.0.113.5", want: "203.0.113.5", valid: true},
+		{forwarded: ", 203.0.113.5", want: "203.0.113.5", valid: true},
+		{forwarded: "203.0.113.5, garbage"},
+		{forwarded: "garbage, 10.0.0.4"},
+		{forwarded: "203.0.113.5,"},
+	} {
+		request := httptest.NewRequest("GET", "http://pgbase.internal", nil)
+		request.RemoteAddr = "10.0.0.5:4321"
+		request.Header.Set("X-Forwarded-For", test.forwarded)
+		got, ok := clientIP(request, trusted)
+		if ok != test.valid || got != test.want {
+			t.Fatalf("X-Forwarded-For %q: client IP=%q valid=%t, want %q valid=%t", test.forwarded, got, ok, test.want, test.valid)
+		}
+	}
+}
+
 func TestClientAddressFallsBackToPeerWhenEveryForwardedAddressIsTrusted(t *testing.T) {
 	request := httptest.NewRequest("GET", "http://pgbase.internal", nil)
 	request.RemoteAddr = "10.0.0.5:4321"
