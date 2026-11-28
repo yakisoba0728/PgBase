@@ -443,19 +443,36 @@ const aclRecordAlias = "acl_record"
 // Record rules must pass for it as well as for acl_record.
 const aclSnapshotAlias = "acl_snapshot"
 
-// eventSnapshotJSON is the event-time row as jsonb. The outbox snapshot omits
-// relation columns, so each single relation's stored internal target ID is
-// restored from the envelope's relation metadata; a legacy envelope without it
-// leaves the column NULL, so rules that depend on it fail closed. Multiple
-// relations live in edge tables keyed by the record ID and are therefore read
-// as they are now.
+// eventSnapshotJSON is the event-time row as jsonb, safe to cast to the
+// current table row type. The outbox snapshot omits relation columns, so each
+// single relation's stored internal target ID is restored from the envelope's
+// relation metadata; a legacy envelope without it leaves the column NULL, so
+// rules that depend on it fail closed. Multiple relations live in edge tables
+// keyed by the record ID and are therefore read as they are now.
+//
+// A field dropped and added back with another type reuses its column name, so
+// an older snapshot can hold a value the column type no longer accepts. Each
+// column whose type can reject a JSON value therefore keeps the value only
+// when pg_input_is_valid accepts the text jsonb_populate_record would convert;
+// otherwise it reads as NULL and rules that use it fail closed instead of the
+// whole replay query failing.
 func eventSnapshotJSON(collection schema.Collection) string {
 	pairs := make([]string, 0)
 	for _, field := range collection.Fields {
-		if field.Type != schema.TypeRelation || field.Relation == nil || field.Relation.Cardinality != schema.RelationSingle {
+		if field.Type == schema.TypeRelation {
+			if field.Relation == nil || field.Relation.Cardinality != schema.RelationSingle {
+				continue
+			}
+			target := `outbox.envelope->'relations'->` + sqlStringLiteral(field.ID.String()) + `->'ids'->0`
+			pairs = append(pairs, sqlStringLiteral(field.ColumnName)+`,`+guardedSnapshotValue(target, target+`#>>'{}'`, "uuid"))
 			continue
 		}
-		pairs = append(pairs, sqlStringLiteral(field.ColumnName)+`,outbox.envelope->'relations'->`+sqlStringLiteral(field.ID.String())+`->'ids'->0`)
+		columnType, guarded := snapshotGuardType(field.Type)
+		if !guarded {
+			continue
+		}
+		key := sqlStringLiteral(field.ColumnName)
+		pairs = append(pairs, key+`,`+guardedSnapshotValue(`outbox.record_snapshot->`+key, `outbox.record_snapshot->>`+key, columnType))
 	}
 	if len(pairs) == 0 {
 		return "outbox.record_snapshot"
@@ -467,6 +484,28 @@ func eventSnapshotJSON(collection schema.Collection) string {
 		objects = append(objects, "jsonb_build_object("+strings.Join(pairs[start:end], ",")+")")
 	}
 	return `(CASE WHEN jsonb_typeof(outbox.record_snapshot)='object' THEN outbox.record_snapshot||` + strings.Join(objects, "||") + ` ELSE outbox.record_snapshot END)`
+}
+
+// guardedSnapshotValue keeps the jsonb value only when its text form is valid
+// input for columnType. jsonb_populate_record converts a scalar column from
+// the unquoted string or the JSON text of any other value, which is what ->>
+// and #>>'{}' return.
+func guardedSnapshotValue(value, text, columnType string) string {
+	return `CASE WHEN pg_input_is_valid(` + text + `,` + sqlStringLiteral(columnType) + `) THEN ` + value + ` END`
+}
+
+// snapshotGuardType is the column type of a field whose column can reject a
+// JSON value. Text and jsonb columns accept every JSON value, and file fields
+// have no column.
+func snapshotGuardType(fieldType schema.FieldType) (string, bool) {
+	switch fieldType {
+	case schema.TypeBoolean, schema.TypeInteger, schema.TypeBigInt, schema.TypeNumeric, schema.TypeUUID:
+		return string(fieldType), true
+	case schema.TypeTimestampTZ, schema.TypeAutoDate:
+		return "timestamptz", true
+	default:
+		return "", false
+	}
 }
 
 func sqlStringLiteral(value string) string {
