@@ -316,6 +316,9 @@ func compileComparison(collection schema.Collection, comparison filterComparison
 	field, identityCollectionID := textIdentityField(collection, field)
 	column := quoted(field.ColumnName)
 	if identityCollectionID != uuid.Nil {
+		if identityEqualityLookup(comparison) {
+			return compileIdentityEquality(identityCollectionID, qualified(collection.TableName, systemFieldID), comparison, builder), nil
+		}
 		column = recordIdentityExpression(identityCollectionID, qualified(collection.TableName, systemFieldID))
 	}
 	if !ok {

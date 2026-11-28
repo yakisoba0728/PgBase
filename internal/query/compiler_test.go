@@ -770,3 +770,35 @@ func TestPageStatementsRejectKeysetlessBoundariesOutsideTheV5FirstPage(t *testin
 		})
 	}
 }
+
+// An equality with a text-identity id resolves the literal once and compares
+// the internal id column; other operators keep comparing each row's external
+// id.
+func TestCompileListResolvesTextIdentityEqualityOnce(t *testing.T) {
+	t.Parallel()
+
+	collection := schema.Collection{
+		ID: uuid.MustParse("11111111-2222-4333-8444-555555555555"), Name: "records", TableName: "physical_records",
+		RecordID: schema.RecordIDPolicy{Kind: schema.RecordIDText},
+	}
+	lookup := `(SELECT "rq_identity_key"."internal_id" FROM "pgbase_meta"."record_identities" AS "rq_identity_key" ` +
+		`WHERE "rq_identity_key"."scope_id"='11111111-2222-4333-8444-555555555555'::uuid AND "rq_identity_key"."external_id"=$1 ` +
+		`AND "rq_identity_key"."collection_kind"='base' AND "rq_identity_key"."collection_id"='11111111-2222-4333-8444-555555555555'::uuid)`
+	for _, test := range []struct {
+		filter string
+		where  string
+	}{
+		{`id = "abc"`, `("physical_records"."id" = ` + lookup + `)`},
+		{`id ?= "abc"`, `("physical_records"."id" = ` + lookup + `)`},
+		{`id != "abc"`, `(` + recordIdentityExpression(collection.ID, `"physical_records"."id"`) + ` != $1)`},
+		{`id > "abc"`, `(` + recordIdentityExpression(collection.ID, `"physical_records"."id"`) + ` > $1)`},
+	} {
+		statement, err := CompileList(collection, ListQuery{Filter: mustParseFilter(t, test.filter), Limit: 1})
+		if err != nil {
+			t.Fatalf("%s: %v", test.filter, err)
+		}
+		if !strings.Contains(statement.SQL, " WHERE "+test.where+" ORDER BY ") || statement.Args[0] != "abc" {
+			t.Fatalf("%s: SQL =\n%s\nwant WHERE %s", test.filter, statement.SQL, test.where)
+		}
+	}
+}

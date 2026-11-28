@@ -515,6 +515,9 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		if comparison.rootField != nil {
 			leftColumn := qualified(sourceAlias, comparison.rootField.ColumnName)
 			if comparison.rootIdentityCollectionID != uuid.Nil {
+				if comparison.otherRootField == nil && identityEqualityLookup(comparison.input) {
+					return compileIdentityEquality(comparison.rootIdentityCollectionID, qualified(sourceAlias, systemFieldID), comparison.input, renderer.builder), nil
+				}
 				leftColumn = recordIdentityExpression(comparison.rootIdentityCollectionID, qualified(sourceAlias, systemFieldID))
 			}
 			if comparison.otherRootField != nil {
@@ -533,6 +536,20 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		if len(comparison.path.jsonPath) != 0 && len(comparison.path.hops) == 0 {
 			column, field := jsonPathExpression(qualified(sourceAlias, comparison.path.terminal.ColumnName), comparison.path.jsonPath, comparison.input.value)
 			return compileQualifiedComparison(field, comparison.input, column, renderer.builder)
+		}
+		if hop, ok := identityRelationKeyHop(comparison); ok {
+			// `relation = "external"` on a text-identity target: the root's own
+			// relation column must equal the literal's internal id. Stating that
+			// beside the unchanged EXISTS lets the relation column's index find
+			// the candidate rows instead of probing every root row's target.
+			exists, err := renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
+				return compileIdentityEquality(comparison.path.identityCollectionID, qualified(alias, systemFieldID), comparison.input, renderer.builder), nil
+			})
+			if err != nil {
+				return "", err
+			}
+			key := compileIdentityEquality(comparison.path.identityCollectionID, qualified(sourceAlias, hop.field.ColumnName), comparison.input, renderer.builder)
+			return "(" + key + " AND " + exists + ")", nil
 		}
 		if comparison.input.modifier == "each" && len(comparison.path.hops) != 0 {
 			input := comparison.input
@@ -589,6 +606,22 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		parts = append(parts, part)
 	}
 	return "(" + strings.Join(parts, node.separator) + ")", nil
+}
+
+// identityRelationKeyHop returns the hop of a one-hop, forward, single
+// relation equality on a text-identity target's id: `relation = "external"`
+// or `relation.id = "external"`.
+func identityRelationKeyHop(comparison *plannedRelationComparison) (plannedRelationHop, bool) {
+	path := comparison.path
+	if path == nil || path.identityCollectionID == uuid.Nil || len(path.hops) != 1 ||
+		!identityEqualityLookup(comparison.input) {
+		return plannedRelationHop{}, false
+	}
+	hop := path.hops[0]
+	if hop.reverse || hop.field.Relation == nil || hop.field.Relation.Cardinality != schema.RelationSingle {
+		return plannedRelationHop{}, false
+	}
+	return hop, true
 }
 
 func invertFilterOperator(op string) (string, bool) {
