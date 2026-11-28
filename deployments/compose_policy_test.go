@@ -181,6 +181,9 @@ func TestDokployComposeKeepsMigrationAndStoragePrivate(t *testing.T) {
 		"PGBASE_SHUTDOWN_TIMEOUT: 15s",
 		"PGBASE_STOP_GRACE_PERIOD: 20s",
 		"stop_grace_period: 20s",
+		"VERSION: ${PGBASE_VERSION:-dev}",
+		"SOURCE_COMMIT: ${PGBASE_SOURCE_COMMIT:-unknown}",
+		"BUILT_AT: ${PGBASE_BUILT_AT:-unknown}",
 	} {
 		if !strings.Contains(compose, contract) {
 			t.Errorf("dokploy/compose.yml is missing %q", contract)
@@ -196,6 +199,11 @@ func TestDokployComposeKeepsMigrationAndStoragePrivate(t *testing.T) {
 	} {
 		if !strings.Contains(compose, "${"+key+":?") || !strings.Contains(example, key+"=") {
 			t.Errorf("Dokploy must require and document %s", key)
+		}
+	}
+	for _, key := range []string{"PGBASE_VERSION", "PGBASE_SOURCE_COMMIT", "PGBASE_BUILT_AT"} {
+		if !strings.Contains(example, key+"=") {
+			t.Errorf("Dokploy must document the build provenance variable %s", key)
 		}
 	}
 }

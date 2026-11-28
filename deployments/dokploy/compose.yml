@@ -2,6 +2,11 @@ x-pgbase: &pgbase
   build:
     context: ../..
     dockerfile: deployments/Dockerfile
+    # Provenance written into the binary; `pgbase version --json` reports it.
+    args:
+      VERSION: ${PGBASE_VERSION:-dev}
+      SOURCE_COMMIT: ${PGBASE_SOURCE_COMMIT:-unknown}
+      BUILT_AT: ${PGBASE_BUILT_AT:-unknown}
   environment: &pgbase-environment
     PGBASE_DATABASE_URL: postgres://pgbase:${PGBASE_POSTGRES_PASSWORD:?Set a hex database password}@postgres:5432/pgbase?sslmode=disable
     # Plaintext is restricted to this stack's private database network.

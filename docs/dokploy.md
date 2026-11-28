@@ -40,6 +40,7 @@ openssl rand -base64 32    # PGBASE_RUNTIME_SETTINGS_ENCRYPTION_KEY
 | `PGBASE_RUNTIME_SETTINGS_ENCRYPTION_KEY` | 저장된 운영 설정을 암호화하는 별도 base64 키 |
 | `PGBASE_PUBLIC_URL` | 예: `https://pgbase.example.com`. 경로·마지막 `/`·query 없이 실제 외부 origin 지정 |
 | `PGBASE_TRUSTED_PROXIES` | 실제 Traefik 네트워크의 CIDR. 여러 개면 쉼표로 구분 |
+| `PGBASE_VERSION`·`PGBASE_SOURCE_COMMIT`·`PGBASE_BUILT_AT` | 선택. build 인자로 binary에 기록되어 `pgbase version --json`과 `/api/admin/system`이 보고한다. 비우면 `dev`·`unknown` |
 
 Dokploy 서버에서 프록시 네트워크를 확인한다.
 
@@ -98,8 +99,9 @@ setup token을 입력해 첫 관리자를 만든다. 사용자 공개 가입은 
 
 1. 아래 절차로 앱을 멈추고 DB·파일·환경을 백업한다.
 2. Dokploy에서 스택을 **Stop**한다. **Delete나 volume 제거는 하지 않는다.**
-3. 배포할 커밋을 선택하고 Deploy한다. 새로운 이미지의 `migrate`가 먼저 성공해야 앱이 시작된다.
-4. readiness·관리자 로그인·CRUD·파일 다운로드를 확인한 뒤 사용을 재개한다.
+3. 배포할 커밋을 선택하고 Environment 탭의 `PGBASE_SOURCE_COMMIT`을 그 커밋의 40자리 SHA로, `PGBASE_VERSION`을 릴리스 tag(없으면 `dev`)로, `PGBASE_BUILT_AT`을 `date -u +%Y-%m-%dT%H:%M:%SZ` 값으로 바꾼 뒤 Deploy한다. 새로운 이미지의 `migrate`가 먼저 성공해야 앱이 시작된다.
+4. `docker exec <앱 컨테이너> /pgbase version --json`의 `commit`이 Dokploy 배포 커밋과 같은지 확인한다.
+5. readiness·관리자 로그인·CRUD·파일 다운로드를 확인한 뒤 사용을 재개한다.
 
 DB 스키마가 바뀐 릴리스에서 이전 이미지로만 되돌리는 것은 안전한 롤백이 아니다.
 스키마 호환성을 확인하거나 배포 전 DB·파일·키 묶음을 함께 복원한다.
