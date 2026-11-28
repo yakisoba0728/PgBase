@@ -472,6 +472,12 @@ func (s *Service) syncAuthRealmFields(ctx context.Context, tx pgx.Tx, catalog Ca
 		if _, err := tx.Exec(ctx, `update pgbase_meta.user_auth_profiles p set attributes=(p.attributes-$2::text)||jsonb_build_object($3::text,p.attributes->$2::text) from pgbase_meta.users u join pgbase_meta.auth_collections a on a.id=u.auth_collection_id where p.user_id=u.id and a.name=$1 and p.attributes ? $2::text`, next.Name, rename[0], rename[1]); err != nil {
 			return err
 		}
+		// Users' files are owned by the realm, not the catalog collection, so the
+		// catalog's record_files rename never reaches them. Renamed before the realm
+		// sync below drops the old name, so they are kept rather than deleted.
+		if _, err := tx.Exec(ctx, `update pgbase_meta.record_files f set field_name=$3 from pgbase_meta.auth_collections a where a.name=$1 and f.auth_collection_id=a.id and f.field_name=$2`, next.Name, rename[0], rename[1]); err != nil {
+			return err
+		}
 	}
 	if len(removed) == 0 && len(upserts) == 0 {
 		return nil

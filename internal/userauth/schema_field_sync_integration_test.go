@@ -86,3 +86,68 @@ func TestDesignerFieldSyncAndPartialUpdateKeepRealmFields(t *testing.T) {
 		t.Fatalf("missing realm = %v", err)
 	}
 }
+
+// Users' files are owned by the realm, so dropping a realm file field (by a
+// designer sync or a direct realm update) drops them and queues their objects;
+// a later field with the same name starts empty.
+func TestDroppedRealmFileFieldDropsUsersFiles(t *testing.T) {
+	service := NewService(newUserAuthPool(t), adminauth.NewArgon2idPasswords(), []byte("0123456789abcdef0123456789abcdef"), time.Hour)
+	ctx := context.Background()
+	id := uuid.New()
+	name := "files_" + id.String()[:8]
+	avatar := schema.FieldInput{Name: "avatar", Type: schema.TypeFile, Options: &schema.FieldOptions{}}
+	document := schema.FieldInput{Name: "document", Type: schema.TypeFile, Options: &schema.FieldOptions{}}
+	if _, err := service.CreateAuthCollection(ctx, CreateAuthCollectionInput{ID: id, Name: name, RegistrationEnabled: true, Fields: []schema.FieldInput{avatar, document}}); err != nil {
+		t.Fatal(err)
+	}
+	session, err := service.RegisterInCollection(ctx, id, "files@example.test", "correct horse battery staple", "198.51.100.42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := func(field string) string {
+		key := "objects/" + uuid.NewString()
+		if _, err := service.pool.Exec(ctx, `insert into pgbase_meta.record_files(id,auth_collection_id,auth_user_id,field_name,filename,content_type,size_bytes,sha256,object_key,status,created_at,ready_at) values($1,$2,$3,$4,'f.txt','text/plain',4,decode(repeat('ab',32),'hex'),$5,'ready',now(),now())`, uuid.New(), id, session.User.ID, field, key); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	files := func(field string) int {
+		var count int
+		if err := service.pool.QueryRow(ctx, `select count(*) from pgbase_meta.record_files where auth_collection_id=$1 and field_name=$2`, id, field).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	queued := func(key string) bool {
+		var exists bool
+		if err := service.pool.QueryRow(ctx, `select exists(select 1 from pgbase_meta.file_object_deletions where object_key=$1)`, key).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		return exists
+	}
+	avatarKey, documentKey := upload("avatar"), upload("document")
+
+	if err := service.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return service.SyncAuthCollectionFields(ctx, tx, name, []string{"avatar"}, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if files("avatar") != 0 || !queued(avatarKey) || files("document") != 1 || queued(documentKey) {
+		t.Fatalf("after designer drop: avatar=%d queued=%t document=%d", files("avatar"), queued(avatarKey), files("document"))
+	}
+	if err := service.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return service.SyncAuthCollectionFields(ctx, tx, name, nil, []schema.FieldInput{avatar})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if files("avatar") != 0 {
+		t.Fatal("a re-added file field brought back the dropped field's files")
+	}
+
+	if _, err := service.UpdateAuthCollection(ctx, id, UpdateAuthCollectionInput{RegistrationEnabled: true, Fields: []schema.FieldInput{avatar}}); err != nil {
+		t.Fatal(err)
+	}
+	if files("document") != 0 || !queued(documentKey) {
+		t.Fatalf("after direct realm drop: document=%d queued=%t", files("document"), queued(documentKey))
+	}
+}
