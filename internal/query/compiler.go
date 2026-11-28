@@ -246,8 +246,12 @@ func rootOrderTerm(key SortKey, field schema.Field, allowViewScan ...bool) (orde
 	if !indexed && (len(allowViewScan) == 0 || !allowViewScan[0]) {
 		return orderTerm{}, validation("sort", "unindexed_field")
 	}
+	sqlView := len(allowViewScan) != 0 && allowViewScan[0]
 	term := orderTerm{
 		key: key, expression: quoted(field.ColumnName), cursorField: field, indexHint: indexHint,
+		// A SQL view column carries no NOT NULL guarantee whatever the field
+		// declares, so only table-backed columns may skip NULL handling.
+		notNull: notNullColumn(field) && !sqlView,
 	}
 	if key.Desc && notNullColumn(field) {
 		term.nulls = orderNullsFirst

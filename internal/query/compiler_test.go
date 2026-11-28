@@ -169,8 +169,7 @@ func TestCompileListBuildsStableFirstAndNextPagesWithLimitPlusOne(t *testing.T) 
 	}
 	wantNext := Statement{
 		SQL: `SELECT "id", "created_at", "updated_at", "title", "large_count", "metadata", "optional_note" FROM "app"."physical_records" ` +
-			`WHERE (("created_at" > $1 OR ($1 IS NOT NULL AND "created_at" IS NULL)) ` +
-			`OR (("created_at" IS NOT DISTINCT FROM $1) AND ("id" > $2 OR ($2 IS NOT NULL AND "id" IS NULL)))) ` +
+			`WHERE (("created_at", "id") > ($1, $2)) ` +
 			`ORDER BY "created_at" ASC NULLS LAST, "id" ASC NULLS LAST LIMIT $3`,
 		Args: []any{
 			time.Date(2026, 8, 28, 12, 34, 56, 123456789, time.UTC),
@@ -261,10 +260,10 @@ func TestCompileListOrdersDescendingPagesAlongOneIndexDirection(t *testing.T) {
 	// Both keys are "not null" columns, so the descending page is spelled with
 	// the btree default NULLS FIRST and the appended tiebreaker follows the key
 	// it breaks ties for. A mixed "DESC NULLS FIRST, ASC NULLS LAST" order can
-	// use the "(created_at, id)" index in neither direction.
+	// use the "(created_at, id)" index in neither direction. The continuation
+	// is a row comparison so that index serves it as an Index Cond.
 	wantSQL := `SELECT "id", "created_at", "updated_at", "title", "large_count", "metadata", "optional_note" FROM "app"."physical_records" ` +
-		`WHERE (("created_at" < $1 OR ($1 IS NULL AND "created_at" IS NOT NULL)) ` +
-		`OR (("created_at" IS NOT DISTINCT FROM $1) AND ("id" < $2 OR ($2 IS NULL AND "id" IS NOT NULL)))) ` +
+		`WHERE (("created_at", "id") < ($1, $2)) ` +
 		`ORDER BY "created_at" DESC NULLS FIRST, "id" DESC NULLS FIRST LIMIT $3`
 	if statement.SQL != wantSQL {
 		t.Fatalf("SQL =\n%q\nwant\n%q", statement.SQL, wantSQL)
@@ -303,8 +302,8 @@ func TestCompileListKeepsNullsLastForNullableSortColumnsAndExplicitTiebreakers(t
 		t.Fatalf("CompileList() error = %v", err)
 	}
 	wantSQL := `SELECT "id", "created_at", "updated_at", "note" FROM "app"."physical_records" ` +
-		`WHERE (("note" < $1 OR ($1 IS NOT NULL AND "note" IS NULL)) ` +
-		`OR (("note" IS NOT DISTINCT FROM $1) AND ("id" < $2 OR ($2 IS NULL AND "id" IS NOT NULL)))) ` +
+		`WHERE (("note" IS NULL) AND (("note" < $1 OR ($1 IS NOT NULL AND "note" IS NULL)) ` +
+		`OR (("note" IS NOT DISTINCT FROM $1) AND ("id" < $2 OR ($2 IS NULL AND "id" IS NOT NULL))))) ` +
 		`ORDER BY "note" DESC NULLS LAST, "id" DESC NULLS FIRST LIMIT $3`
 	if statement.SQL != wantSQL {
 		t.Fatalf("SQL =\n%q\nwant\n%q", statement.SQL, wantSQL)
@@ -326,6 +325,93 @@ func TestCompileListKeepsNullsLastForNullableSortColumnsAndExplicitTiebreakers(t
 		`ORDER BY "note" DESC NULLS LAST, "id" ASC NULLS LAST LIMIT $1`
 	if explicit.SQL != wantExplicit {
 		t.Fatalf("SQL =\n%q\nwant\n%q", explicit.SQL, wantExplicit)
+	}
+}
+
+// The continuation predicate must give the planner an index-usable range on
+// the leading key; the NULL-aware disjunction alone forces every page to scan
+// and discard every earlier row of the order.
+func TestCompileListKeysetLeadsWithAnIndexUsableBound(t *testing.T) {
+	t.Parallel()
+
+	id := json.RawMessage(`"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"`)
+	nullable := schema.Collection{
+		Name: "records", TableName: "physical_records",
+		Fields: []schema.Field{{Name: "note", ColumnName: "note", Type: schema.TypeText, Indexed: true}},
+	}
+	tests := []struct {
+		name       string
+		collection schema.Collection
+		sort       []SortKey
+		values     []json.RawMessage
+		where      string
+	}{
+		{
+			name: "required field in one direction is a row comparison", collection: compilerCollection(),
+			sort: []SortKey{{Field: "title", Desc: true}}, values: []json.RawMessage{json.RawMessage(`"m"`), id},
+			where: `(("title", "id") < ($1, $2))`,
+		},
+		{
+			name: "id alone is a row comparison", collection: compilerCollection(),
+			sort: []SortKey{{Field: systemFieldID}}, values: []json.RawMessage{id},
+			where: `(("id") > ($1))`,
+		},
+		{
+			name: "mixed directions bound the leading required key", collection: compilerCollection(),
+			sort: []SortKey{{Field: "title", Desc: true}, {Field: systemFieldID}}, values: []json.RawMessage{json.RawMessage(`"m"`), id},
+			where: `(("title" <= $1) AND (("title" < $1 OR ($1 IS NULL AND "title" IS NOT NULL)) ` +
+				`OR (("title" IS NOT DISTINCT FROM $1) AND ("id" > $2 OR ($2 IS NOT NULL AND "id" IS NULL)))))`,
+		},
+		{
+			// A present value of a nullable NULLS LAST key is still followed by
+			// the NULL keys, so no one-sided range bounds its successors.
+			name: "nullable key with a present value keeps the disjunction", collection: nullable,
+			sort: []SortKey{{Field: "note"}}, values: []json.RawMessage{json.RawMessage(`"m"`), id},
+			where: `(("note" > $1 OR ($1 IS NOT NULL AND "note" IS NULL)) ` +
+				`OR (("note" IS NOT DISTINCT FROM $1) AND ("id" > $2 OR ($2 IS NOT NULL AND "id" IS NULL))))`,
+		},
+		{
+			name: "nullable key past NULL only admits NULL keys", collection: nullable,
+			sort: []SortKey{{Field: "note"}}, values: []json.RawMessage{json.RawMessage(`null`), id},
+			where: `(("note" IS NULL) AND (("note" > $1 OR ($1 IS NOT NULL AND "note" IS NULL)) ` +
+				`OR (("note" IS NOT DISTINCT FROM $1) AND ("id" > $2 OR ($2 IS NOT NULL AND "id" IS NULL)))))`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			statement, err := CompileList(test.collection, ListQuery{
+				Sort: test.sort, After: &pageBoundary{Values: test.values}, Limit: 10,
+			})
+			if err != nil {
+				t.Fatalf("CompileList() error = %v", err)
+			}
+			if !strings.Contains(statement.SQL, " WHERE "+test.where+" ORDER BY ") {
+				t.Fatalf("SQL =\n%s\nwant WHERE %s", statement.SQL, test.where)
+			}
+		})
+	}
+}
+
+// A SQL view column can hold NULL whatever its field declares, so its order
+// keeps the NULL-aware disjunction instead of a row comparison.
+func TestCompileListKeysetKeepsNullHandlingForSQLViews(t *testing.T) {
+	t.Parallel()
+
+	view := schema.Collection{
+		Name: "records", TableName: "physical_records", View: &schema.ViewSpec{SQL: "SELECT 1"},
+		Fields: []schema.Field{{Name: "title", ColumnName: "title", Type: schema.TypeText, Required: true}},
+	}
+	statement, err := CompileList(view, ListQuery{
+		Sort:  []SortKey{{Field: "title"}},
+		After: &pageBoundary{Values: []json.RawMessage{json.RawMessage(`"m"`), json.RawMessage(`"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"`)}},
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("CompileList() error = %v", err)
+	}
+	if strings.Contains(statement.SQL, `("title", "id") >`) || !strings.Contains(statement.SQL, `IS NOT DISTINCT FROM`) {
+		t.Fatalf("SQL view keyset = %s, want the NULL-aware disjunction", statement.SQL)
 	}
 }
 

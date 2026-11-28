@@ -44,6 +44,10 @@ type orderTerm struct {
 	indexHint            orderIndexHint
 	random               bool
 	identityCollectionID uuid.UUID
+	// notNull marks a plain root column the table declares NOT NULL, so its
+	// continuation can be spelled as an index-usable range instead of only the
+	// NULL-aware disjunction.
+	notNull bool
 	// visibility masks a bare relation key for a principal whose relation
 	// values are filtered by the target's view policy: a target the principal
 	// cannot view sorts as NULL, exactly like a missing relation. It is bound
@@ -123,12 +127,18 @@ func (s orderSpec) keyset(cursor *pageBoundary, builder *statementBuilder) (stri
 		return "", invalidCursor()
 	}
 	placeholders := make([]string, len(s.terms))
+	values := make([]any, len(s.terms))
 	for index, raw := range cursor.Values {
 		value, err := decodeCursorValue(s.terms[index].cursorField, raw)
 		if err != nil {
 			return "", err
 		}
+		values[index] = value
 		placeholders[index] = builder.placeholder(value)
+	}
+
+	if s.rowComparable(values) {
+		return s.rowComparison(placeholders), nil
 	}
 
 	disjunctions := make([]string, 0, len(s.terms))
@@ -153,7 +163,71 @@ func (s orderSpec) keyset(cursor *pageBoundary, builder *statementBuilder) (stri
 		}
 		disjunctions = append(disjunctions, conjunction)
 	}
-	return "(" + strings.Join(disjunctions, " OR ") + ")", nil
+	predicate := "(" + strings.Join(disjunctions, " OR ") + ")"
+	if bound := s.terms[0].leadingBound(values[0], placeholders[0]); bound != "" {
+		return "(" + bound + " AND " + predicate + ")", nil
+	}
+	return predicate, nil
+}
+
+// indexable reports whether the term orders by a plain root column whose
+// expression an index on that column can serve. Random, relation-path,
+// external-identity and visibility-masked terms are computed per row.
+func (t orderTerm) indexable() bool {
+	return !t.random && !t.hiddenCursor()
+}
+
+// rowComparable reports whether the continuation is exactly a row-value
+// comparison: every term is an indexable NOT NULL column ordered in one
+// direction and every cursor value is present. NULL placement is then
+// irrelevant, and "(k1, k2, ...) > ($1, $2, ...)" is both the lexicographic
+// successor set and an Index Cond for the (k1, k2, ...) page index.
+func (s orderSpec) rowComparable(values []any) bool {
+	for index, term := range s.terms {
+		if !term.indexable() || !term.notNull || values[index] == nil || term.key.Desc != s.terms[0].key.Desc {
+			return false
+		}
+	}
+	return true
+}
+
+func (s orderSpec) rowComparison(placeholders []string) string {
+	expressions := make([]string, len(s.terms))
+	for index, term := range s.terms {
+		expressions[index] = term.expression
+	}
+	operator := " > "
+	if s.terms[0].key.Desc {
+		operator = " < "
+	}
+	return "((" + strings.Join(expressions, ", ") + ")" + operator + "(" + strings.Join(placeholders, ", ") + "))"
+}
+
+// leadingBound returns a redundant range on the first order key that every
+// successor row satisfies. It does not change which rows the disjunction
+// admits; it gives the planner an Index Cond so a deep cursor starts its scan
+// at the boundary instead of filtering every earlier row.
+func (t orderTerm) leadingBound(value any, placeholder string) string {
+	if !t.indexable() {
+		return ""
+	}
+	if value == nil {
+		// Past a NULL key under NULLS LAST only NULL keys remain.
+		if t.nulls == orderNullsLast {
+			return "(" + t.expression + " IS NULL)"
+		}
+		return ""
+	}
+	// A present key bounds its successors from one side only when no NULL key
+	// can follow it: the column holds no NULL, or NULLs sort first.
+	if !t.notNull && t.nulls != orderNullsFirst {
+		return ""
+	}
+	operator := " >= "
+	if t.key.Desc {
+		operator = " <= "
+	}
+	return "(" + t.expression + operator + placeholder + ")"
 }
 
 func (s orderSpec) orderBy() string {
