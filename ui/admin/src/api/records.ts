@@ -164,6 +164,32 @@ export async function deleteRecordsBatch(collection: string, ids: string[], matc
   await request("POST", "/api/v1/collections/batch", { body: { requests: ids.map((id) => ({ method: "DELETE", url: `${recordsPath(collection)}/${seg(id)}` })) } });
 }
 
+/** One nested request of the generic batch envelope `{requests:[...]}`. */
+export interface BatchRequest {
+  method: "POST" | "PUT";
+  url: string;
+  body: Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+/**
+ * The nested request that writes one imported row. "create" POSTs the row (an `id` in it is kept, so exported ids
+ * survive) under `idempotencyKey`, which makes a resent chunk replay instead of duplicating; "upsert" PUTs the row
+ * to its id, updating that record or creating it with that id.
+ */
+export function importRequest(collection: string, row: Record<string, unknown>, mode: "create" | "upsert", idempotencyKey?: string): BatchRequest {
+  if (mode === "create") {
+    return { method: "POST", url: recordsPath(collection), body: row, ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}) };
+  }
+  const { id, ...body } = row;
+  return { method: "PUT", url: `${recordsPath(collection)}/${seg(String(id))}`, body };
+}
+
+/** Sends `requests` as one atomic batch (all or none). Results are projected to ids, keeping the response small. */
+export async function sendRecordBatch(requests: BatchRequest[]): Promise<void> {
+  await request("POST", "/api/v1/collections/batch", { query: { fields: "id" }, body: { requests } });
+}
+
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
