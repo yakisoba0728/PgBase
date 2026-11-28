@@ -182,6 +182,8 @@ export class PgBaseAdminClient {
   operation(id: string, signal?: AbortSignal): Promise<SchemaOperation> { return this.request(`/api/admin/schema-operations/${encodeURIComponent(id)}`, {}, signal); }
   exportSchema(signal?: AbortSignal): Promise<SchemaDocument> { return this.request("/api/admin/schema/export", {}, signal); }
   exportSchemaJSON(signal?: AbortSignal): Promise<string> { return this.requestText("/api/admin/schema/export", {}, signal); }
+  /** Record and profile type declarations for the live schema, as `pgbase schema types` writes them. */
+  schemaTypes(language: "ts" | "dart" = "ts", signal?: AbortSignal): Promise<string> { return this.requestText(`/api/admin/schema/types?lang=${language}`, {}, signal); }
   async previewSchemaImport(document: SchemaDocument, signal?: AbortSignal): Promise<ApprovedSchemaImportPlan> {
     return this.previewSchemaImportJSON(JSON.stringify(document), signal);
   }

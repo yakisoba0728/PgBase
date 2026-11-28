@@ -2,6 +2,15 @@ export type User = { id: string; email: string; createdAt: string; verified?: bo
 export type UserSession = { token?: string; user: User; expiresAt: string; impersonated?: boolean; impersonatingAdministratorId?: string };
 export type GeoPoint = { lon: number; lat: number };
 export type RecordData = Record<string, unknown>;
+/** One collection of a generated `Collections` map: its record and create input types. A view's create is `never`. */
+export type CollectionTypes = { record: RecordData; create: RecordData };
+/**
+ * Collection name to types, as `pgbase schema types --lang ts` generates it.
+ * Pass it as `new PgBaseClient<Collections>(url)` so `records("posts")` infers the record type.
+ */
+export type CollectionTypeMap = { [collection: string]: CollectionTypes };
+/** The create input a typed collection accepts: its generated create type plus mutation modifiers. */
+export type CollectionCreateInput<E extends CollectionTypes> = E["create"] & RecordModifiers;
 /** Values accepted by [PgBaseClient.filter] placeholder substitution. */
 export type FilterParams = Record<string, unknown>;
 

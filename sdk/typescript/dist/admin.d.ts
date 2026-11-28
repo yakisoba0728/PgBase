@@ -460,6 +460,8 @@ export declare class PgBaseAdminClient {
     operation(id: string, signal?: AbortSignal): Promise<SchemaOperation>;
     exportSchema(signal?: AbortSignal): Promise<SchemaDocument>;
     exportSchemaJSON(signal?: AbortSignal): Promise<string>;
+    /** Record and profile type declarations for the live schema, as `pgbase schema types` writes them. */
+    schemaTypes(language?: "ts" | "dart", signal?: AbortSignal): Promise<string>;
     previewSchemaImport(document: SchemaDocument, signal?: AbortSignal): Promise<ApprovedSchemaImportPlan>;
     previewSchemaImportJSON(documentJSON: string, signal?: AbortSignal): Promise<ApprovedSchemaImportPlan>;
     applySchemaImport(plan: SchemaImportPlan, signal?: AbortSignal): Promise<SchemaImportResult>;

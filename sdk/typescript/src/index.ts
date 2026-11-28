@@ -5,7 +5,7 @@ import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import { PgBaseError, MFAChallengeError } from "./types.js";
 import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
-import type { User, UserSession, GeoPoint, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
+import type { User, UserSession, GeoPoint, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
 import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect, healthyStreamMs } from "./sse.js";
 
 export * from "./admin.js";
@@ -15,7 +15,11 @@ export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-st
 
 type ResponseWithMetadata<T> = { body: T; etag?: string; enrichmentFailed?: true };
 
-export class PgBaseClient {
+/**
+ * `C` maps collection names to generated record types (`pgbase schema types --lang ts`).
+ * Without it every collection is untyped, exactly as before.
+ */
+export class PgBaseClient<C extends CollectionTypeMap = Record<never, never>> {
   readonly auth: AuthStore;
   readonly realtime: RealtimeService;
   private readonly fetcher: typeof fetch;
@@ -180,9 +184,15 @@ export class PgBaseClient {
     if (generation === this.auth.generation) this.auth.clear();
   }
 
-  /** `{ scope: "public" }` uses the anonymous record routes without the bearer. */
-  records<T extends RecordData = RecordData>(collection: string, options: RecordsOptions = {}): Records<T> {
-    return new Records<T>(this, collection, options.scope);
+  /**
+   * A collection named in the client's `Collections` map uses its generated
+   * record and create types. `{ scope: "public" }` uses the anonymous record
+   * routes without the bearer.
+   */
+  records<K extends keyof C & string>(collection: K, options?: RecordsOptions): Records<C[K]["record"], CollectionCreateInput<C[K]>>;
+  records<T extends RecordData = RecordData>(collection: string, options?: RecordsOptions): Records<T>;
+  records(collection: string, options: RecordsOptions = {}): Records<RecordData, unknown> {
+    return new Records(this, collection, options.scope);
   }
 
   /**
@@ -583,7 +593,8 @@ export class OAuthCallbackError extends Error {
   constructor(readonly code: string, message?: string) { super(message ?? code); this.name = "OAuthCallbackError"; }
 }
 
-export class Records<T extends RecordData> {
+/** `I` is the create input; it defaults to the untyped mutation of `T`. */
+export class Records<T extends RecordData, I = RecordMutation<T>> {
   readonly scope: RecordScope;
   constructor(
     private readonly client: PgBaseClient,
@@ -635,11 +646,11 @@ export class Records<T extends RecordData> {
   }
 
   /** Returns the response body. Use createWithETag to detect an ID-only committed write. */
-  create(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
+  create(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
     return inAuthScope(this.client.auth, async () => (await this.createWithETag(data, idempotencyKey, options, signal)).record as T);
   }
 
-  createWithETag(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
+  createWithETag(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
     const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
     return this.mutationResponse(this.path(undefined, query), {
       method: "POST",

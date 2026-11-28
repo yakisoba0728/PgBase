@@ -8,6 +8,10 @@ import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent,
 export * from "./admin.js";
 import { responseJSON } from "./response.js";
 export { browserAuthStorage } from "./state-storage.js";
+/**
+ * `C` maps collection names to generated record types (`pgbase schema types --lang ts`).
+ * Without it every collection is untyped, exactly as before.
+ */
 export class PgBaseClient {
     baseURL;
     auth;
@@ -166,7 +170,6 @@ export class PgBaseClient {
         if (generation === this.auth.generation)
             this.auth.clear();
     }
-    /** `{ scope: "public" }` uses the anonymous record routes without the bearer. */
     records(collection, options = {}) {
         return new Records(this, collection, options.scope);
     }
@@ -590,6 +593,7 @@ export class OAuthCallbackError extends Error {
         this.name = "OAuthCallbackError";
     }
 }
+/** `I` is the create input; it defaults to the untyped mutation of `T`. */
 export class Records {
     client;
     collection;

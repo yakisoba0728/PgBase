@@ -4,7 +4,7 @@ export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
-import type { UserSession, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
+import type { UserSession, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
 export * from "./admin.js";
 export { browserAuthStorage } from "./state-storage.js";
 export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-storage.js";
@@ -13,7 +13,11 @@ type ResponseWithMetadata<T> = {
     etag?: string;
     enrichmentFailed?: true;
 };
-export declare class PgBaseClient {
+/**
+ * `C` maps collection names to generated record types (`pgbase schema types --lang ts`).
+ * Without it every collection is untyped, exactly as before.
+ */
+export declare class PgBaseClient<C extends CollectionTypeMap = Record<never, never>> {
     readonly baseURL: string;
     readonly auth: AuthStore;
     readonly realtime: RealtimeService;
@@ -58,7 +62,12 @@ export declare class PgBaseClient {
      * failure (where the change may have committed) clears it.
      */
     private clearAfter;
-    /** `{ scope: "public" }` uses the anonymous record routes without the bearer. */
+    /**
+     * A collection named in the client's `Collections` map uses its generated
+     * record and create types. `{ scope: "public" }` uses the anonymous record
+     * routes without the bearer.
+     */
+    records<K extends keyof C & string>(collection: K, options?: RecordsOptions): Records<C[K]["record"], CollectionCreateInput<C[K]>>;
     records<T extends RecordData = RecordData>(collection: string, options?: RecordsOptions): Records<T>;
     /**
      * Constructs a pgBase filter expression without interpolating values.
@@ -156,7 +165,8 @@ export declare class OAuthCallbackError extends Error {
     readonly code: string;
     constructor(code: string, message?: string);
 }
-export declare class Records<T extends RecordData> {
+/** `I` is the create input; it defaults to the untyped mutation of `T`. */
+export declare class Records<T extends RecordData, I = RecordMutation<T>> {
     private readonly client;
     private readonly collection;
     readonly scope: RecordScope;
@@ -177,8 +187,8 @@ export declare class Records<T extends RecordData> {
     getJSON(id: string, signal?: AbortSignal): Promise<RecordJSONResult>;
     getJSON(id: string, options?: RecordGetOptions, signal?: AbortSignal): Promise<RecordJSONResult>;
     /** Returns the response body. Use createWithETag to detect an ID-only committed write. */
-    create(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T>;
-    createWithETag(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>>;
+    create(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T>;
+    createWithETag(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>>;
     /** Sends a JSON object verbatim; retry an uncertain create with the same body and key. */
     createJSON(recordJSON: string, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordJSONResult>;
     /** Returns the response body. Use updateWithETag to detect an ID-only committed write. */

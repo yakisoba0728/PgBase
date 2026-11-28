@@ -131,6 +131,8 @@ export class PgBaseAdminClient {
     operation(id, signal) { return this.request(`/api/admin/schema-operations/${encodeURIComponent(id)}`, {}, signal); }
     exportSchema(signal) { return this.request("/api/admin/schema/export", {}, signal); }
     exportSchemaJSON(signal) { return this.requestText("/api/admin/schema/export", {}, signal); }
+    /** Record and profile type declarations for the live schema, as `pgbase schema types` writes them. */
+    schemaTypes(language = "ts", signal) { return this.requestText(`/api/admin/schema/types?lang=${language}`, {}, signal); }
     async previewSchemaImport(document, signal) {
         return this.previewSchemaImportJSON(JSON.stringify(document), signal);
     }
