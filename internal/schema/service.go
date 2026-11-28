@@ -185,6 +185,12 @@ func (s *Service) Preview(ctx context.Context, change Change) (plan Plan, err er
 	if err != nil {
 		return Plan{}, err
 	}
+	if change.kind == changeUpdate {
+		current, _ := collectionForUpdate(catalog, change.update)
+		if err := refuseDroppedRuleFields(ctx, s.pool, catalog, current, projected.Collections[plan.Definition.Name]); err != nil {
+			return Plan{}, err
+		}
+	}
 	if change.kind == changeUpdate && s.authPolicyValidator != nil {
 		// Preview of the apply-time refusal in syncAuthRealmFields, so it lands on the field.
 		current, _ := collectionForUpdate(catalog, change.update)

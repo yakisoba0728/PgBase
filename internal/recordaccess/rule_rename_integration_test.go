@@ -5,6 +5,8 @@ package recordaccess_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -126,5 +128,135 @@ func TestCollectionRenameRewritesStoredRuleExpressions(t *testing.T) {
 	}
 	if got := *rules.PocketBase().View; got != `@collection.rr_team_members.user ?= @request.auth.id || title = "@collection.rr_members.x"` {
 		t.Fatalf("pocketbase view rule after rename = %q", got)
+	}
+}
+
+// updateFields applies one designer update of collection's fields: edit may
+// rename a field and returns false to drop it.
+func (f *ruleRenameFixture) updateFields(collection string, edit func(*schema.FieldInput) bool) (schema.Plan, schema.Change, error) {
+	catalog, err := f.schemas.Catalog(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	inputs := []schema.FieldInput{}
+	for _, field := range catalog.Collections[collection].Fields {
+		id, system := field.ID, field.System
+		input := schema.FieldInput{ID: &id, Name: field.Name, Type: field.Type, Required: field.Required, Unique: field.Unique, Indexed: field.Indexed, Hidden: field.Hidden, System: &system}
+		if field.Relation != nil {
+			for _, target := range catalog.Collections {
+				if target.ID == field.Relation.TargetCollectionID {
+					input.Relation = &schema.RelationInput{TargetCollection: target.Name, Cardinality: field.Relation.Cardinality, OnDelete: field.Relation.OnDelete}
+				}
+			}
+		}
+		if edit(&input) {
+			inputs = append(inputs, input)
+		}
+	}
+	change := schema.NewUpdateChange(schema.UpdateCollectionInput{Name: collection, Fields: inputs})
+	plan, err := f.schemas.Preview(f.ctx, change)
+	return plan, change, err
+}
+
+func (f *ruleRenameFixture) rename(collection string, names map[string]string) {
+	plan, change, err := f.updateFields(collection, func(field *schema.FieldInput) bool {
+		if name, ok := names[field.Name]; ok {
+			field.Name = name
+		}
+		return true
+	})
+	if err == nil {
+		_, err = f.schemas.Apply(f.ctx, schema.LegacyApply(change, plan, f.actor))
+	}
+	if err != nil {
+		f.t.Fatalf("rename %s fields %v: %v", collection, names, err)
+	}
+}
+
+func TestFieldRenameRewritesEveryRuleThatReachesTheField(t *testing.T) {
+	f := newRuleRenameFixture(t)
+	f.create(schema.CreateCollectionInput{Name: "rr_people", Fields: []schema.FieldInput{{Name: "name", Type: schema.TypeText}, {Name: "verified", Type: schema.TypeBoolean}, {Name: "nickname", Type: schema.TypeText}}})
+	f.create(schema.CreateCollectionInput{Name: "rr_posts", Fields: []schema.FieldInput{
+		{Name: "title", Type: schema.TypeText}, {Name: "meta", Type: schema.TypeJSONB},
+		{Name: "author", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "rr_people", Cardinality: schema.RelationSingle, OnDelete: schema.RelationRestrict}},
+	}})
+	f.create(schema.CreateCollectionInput{Name: "rr_comments", Fields: []schema.FieldInput{
+		{Name: "body", Type: schema.TypeText},
+		{Name: "post", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "rr_posts", Cardinality: schema.RelationSingle, OnDelete: schema.RelationCascade}},
+	}})
+	f.setExpressions("rr_posts",
+		"title:lower = 'title' && author.verified = true && meta.title = 'x'",
+		"title = @request.body.title || rr_comments_via_post.body ?= title")
+	f.setExpressions("rr_people",
+		"@collection.rr_posts.title ?= 'title' && name:length > 0",
+		"rr_posts_via_author.title ?= name")
+	f.setExpressions("rr_comments",
+		"post.title != '' && post.author.name = 'a'",
+		"post.author.verified = true && body = post.title")
+
+	f.rename("rr_posts", map[string]string{"title": "headline", "author": "writer"})
+	f.rename("rr_people", map[string]string{"name": "display_name"})
+
+	for collection, want := range map[string][2]string{
+		"rr_posts":    {"headline:lower = 'title' && writer.verified = true && meta.title = 'x'", "headline = @request.body.headline || rr_comments_via_post.body ?= headline"},
+		"rr_people":   {"@collection.rr_posts.headline ?= 'title' && display_name:length > 0", "rr_posts_via_writer.headline ?= display_name"},
+		"rr_comments": {"post.headline != '' && post.writer.display_name = 'a'", "post.writer.verified = true && body = post.headline"},
+	} {
+		rules := f.stored(collection)
+		if got := [2]string{*rules.List.Expression, *rules.View.Expression}; got != want {
+			t.Errorf("%s expressions after renames =\n %q\nwant\n %q", collection, got, want)
+		}
+	}
+}
+
+func TestFieldDropRefusedWhileARuleReadsIt(t *testing.T) {
+	f := newRuleRenameFixture(t)
+	f.create(schema.CreateCollectionInput{Name: "rd_people", Fields: []schema.FieldInput{{Name: "verified", Type: schema.TypeBoolean}, {Name: "nickname", Type: schema.TypeText}}})
+	f.create(schema.CreateCollectionInput{Name: "rd_posts", Fields: []schema.FieldInput{
+		{Name: "title", Type: schema.TypeText},
+		{Name: "author", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "rd_people", Cardinality: schema.RelationSingle, OnDelete: schema.RelationRestrict}},
+	}})
+	f.setExpressions("rd_posts", "author.verified = true", "title != ''")
+	drop := func(name string) func(*schema.FieldInput) bool {
+		return func(field *schema.FieldInput) bool { return field.Name != name }
+	}
+	details := func(err error) []schema.ValidationDetail {
+		var invalid *schema.ValidationError
+		if !errors.As(err, &invalid) {
+			t.Fatalf("drop error = %v", err)
+		}
+		return invalid.Details
+	}
+	want := []schema.ValidationDetail{{Field: "collections.rd_posts.rules.list", Code: "rule_references_field"}}
+	if _, _, err := f.updateFields("rd_people", drop("verified")); !reflect.DeepEqual(details(err), want) {
+		t.Fatalf("plan drop of a rule-read field = %v", err)
+	}
+
+	// A rule that starts reading the field after the plan is still caught at apply.
+	plan, change, err := f.updateFields("rd_people", drop("nickname"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setExpressions("rd_posts", "author.verified = true", "author.nickname = 'x'")
+	want = []schema.ValidationDetail{{Field: "collections.rd_posts.rules.view", Code: "rule_references_field"}}
+	if _, err := f.schemas.Apply(f.ctx, schema.LegacyApply(change, plan, f.actor)); !reflect.DeepEqual(details(err), want) {
+		t.Fatalf("apply drop of a rule-read field = %v", err)
+	}
+	catalog, err := f.schemas.Catalog(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catalog.Collections["rd_people"].Fields) != 2 {
+		t.Fatalf("refused drop removed a field: %+v", catalog.Collections["rd_people"].Fields)
+	}
+
+	// Once no rule reads it, the field drops as before.
+	f.setExpressions("rd_posts", "title != ''", "title != ''")
+	plan, change, err = f.updateFields("rd_people", drop("verified"))
+	if err == nil {
+		_, err = f.schemas.Apply(f.ctx, schema.LegacyApply(change, plan, f.actor))
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }

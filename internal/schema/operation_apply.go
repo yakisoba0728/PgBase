@@ -342,6 +342,9 @@ func (s *Service) executeClaimedOperation(
 	}
 	started := time.Now()
 	if intent.change.kind == changeUpdate {
+		if err := refuseDroppedRuleFields(ctx, tx, catalog, current, result.Collection); err != nil {
+			return ApplyResult{}, nil, operationRow{}, err
+		}
 		if err := validateChangedFieldOptions(ctx, tx, current, result.Collection); err != nil {
 			return ApplyResult{}, nil, operationRow{}, err
 		}
