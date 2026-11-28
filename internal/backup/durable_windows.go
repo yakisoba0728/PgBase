@@ -16,3 +16,7 @@ func DurableRename(source, destination string) error {
 	}
 	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 }
+
+// syncDirectory is a no-op: Windows cannot flush a directory handle, and
+// renames that must be durable use MOVEFILE_WRITE_THROUGH instead.
+func syncDirectory(string) error { return nil }

@@ -15,7 +15,12 @@ func DurableRename(source, destination string) error {
 	if err := os.Rename(source, destination); err != nil {
 		return err
 	}
-	directory, err := os.Open(filepath.Dir(destination))
+	return syncDirectory(filepath.Dir(destination))
+}
+
+// syncDirectory persists the entries of an existing directory.
+func syncDirectory(path string) error {
+	directory, err := os.Open(path)
 	if err != nil {
 		return err
 	}
