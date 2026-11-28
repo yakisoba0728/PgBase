@@ -215,6 +215,15 @@ func planRelationSort(catalog schema.Catalog, root schema.Collection, keys []Sor
 		if (len(path.hops) == 0 && path.geoProperty == "") || len(path.hops) > maximumRelationSortDepth || path.terminal.Type == schema.TypeJSONB || path.terminal.Type == schema.TypePassword || !indexed {
 			return orderSpec{}, relationSortUnsupported()
 		}
+		if len(path.hops) == 0 {
+			// A root geoPoint coordinate involves no relation: it is a plain
+			// root expression whose value the caller can already read.
+			terms = append(terms, orderTerm{
+				key: key, expression: geoPointExpression(quoted(path.terminal.ColumnName), path.geoProperty),
+				cursorField: path.terminal, indexHint: indexHint, geoProperty: path.geoProperty,
+			})
+			continue
+		}
 		copy := path
 		terms = append(terms, orderTerm{
 			key: key, cursorField: path.terminal, relationPath: &copy, indexHint: indexHint,
@@ -446,8 +455,8 @@ func (s orderSpec) renderRelation(
 			term.expression = "random()"
 			continue
 		}
-		if term.relationPath != nil && term.relationPath.geoProperty != "" && len(term.relationPath.hops) == 0 {
-			term.expression = geoPointExpression(qualified(rootAlias, term.cursorField.ColumnName), term.relationPath.geoProperty)
+		if term.geoProperty != "" {
+			term.expression = geoPointExpression(qualified(rootAlias, term.cursorField.ColumnName), term.geoProperty)
 			continue
 		}
 		if term.relationPath == nil {

@@ -67,7 +67,7 @@ func relationListPlanUsesRelation(plan relationListPlan) bool {
 		return true
 	}
 	for _, term := range plan.order.terms {
-		if term.identityCollectionID != uuid.Nil || term.visibility != nil {
+		if term.identityCollectionID != uuid.Nil || term.visibility != nil || term.geoProperty != "" {
 			return true
 		}
 	}

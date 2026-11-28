@@ -48,6 +48,10 @@ type orderTerm struct {
 	// continuation can be spelled as an index-usable range instead of only the
 	// NULL-aware disjunction.
 	notNull bool
+	// geoProperty orders a root geoPoint column by one coordinate ("lat" or
+	// "lon"). The record carries the point, not the coordinate, so the
+	// cursor value is selected beside it.
+	geoProperty string
 	// visibility masks a bare relation key for a principal whose relation
 	// values are filtered by the target's view policy: a target the principal
 	// cannot view sorts as NULL, exactly like a missing relation. It is bound
@@ -59,7 +63,7 @@ type orderTerm struct {
 // record instead of being read from it, because the record does not carry the
 // ordered value.
 func (t orderTerm) hiddenCursor() bool {
-	return t.relationPath != nil || t.identityCollectionID != uuid.Nil || t.visibility != nil
+	return t.relationPath != nil || t.identityCollectionID != uuid.Nil || t.visibility != nil || t.geoProperty != ""
 }
 
 func (s orderSpec) random() bool {
@@ -81,6 +85,17 @@ func (s orderSpec) sortKeys() []SortKey {
 		keys[index] = s.terms[index].key
 	}
 	return keys
+}
+
+// sortsUnindexedExpression reports whether a term orders by a computed root
+// expression no index serves, so every page sorts the whole root collection.
+func (s orderSpec) sortsUnindexedExpression() bool {
+	for index := range s.terms {
+		if s.terms[index].geoProperty != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s orderSpec) private() bool {

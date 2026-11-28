@@ -57,7 +57,10 @@ func (s *Service) readRootPageInTx(
 	if charge == nil {
 		charge = func(int) error { return nil }
 	}
-	if order.private() {
+	// A relation-path order may need a root-wide join and sort, and a root
+	// geoPoint coordinate order is a root-wide sort of an unindexed
+	// expression; both are refused above the documented root-size cap.
+	if order.private() || order.sortsUnindexedExpression() {
 		if err := charge(1); err != nil {
 			return rootPageReadResult{}, err
 		}

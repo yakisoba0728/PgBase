@@ -78,4 +78,32 @@ func TestGeoPointDirectAndRelationPathsCompileNumericExpressions(t *testing.T) {
 	if _, err := resolveRelationPath(catalog, root, "location.alt", "filter"); err == nil {
 		t.Fatal("unknown coordinate accepted")
 	}
+
+	// A root coordinate sort involves no relation: it is a root term whose
+	// value cursor carries the coordinate, selected beside the record. A
+	// coordinate reached through a relation stays a private relation sort.
+	direct, err := compileRelationListPlan(catalog, root, nil, effectiveSortKeys([]SortKey{{Field: "location.lat"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	term := direct.order.terms[0]
+	if term.relationPath != nil || term.geoProperty != "lat" || !term.hiddenCursor() ||
+		direct.order.private() || direct.order.privateCursor() || !direct.order.sortsUnindexedExpression() ||
+		!relationListPlanUsesRelation(direct) {
+		t.Fatalf("root geo sort term = %#v", term)
+	}
+	statement, err := direct.pageStatementWithPolicy(nil, 10, nil, ruleBinding{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `, (("rq_root"."location"->>'lat')::numeric)::text FROM`; !strings.Contains(statement.SQL, want) {
+		t.Fatalf("root geo sort selects no cursor value: %s", statement.SQL)
+	}
+	related, err := compileRelationListPlan(catalog, root, nil, effectiveSortKeys([]SortKey{{Field: "city.center.lat"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if related.order.terms[0].relationPath == nil || !related.order.private() {
+		t.Fatalf("relation geo sort term = %#v", related.order.terms[0])
+	}
 }
