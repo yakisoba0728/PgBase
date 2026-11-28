@@ -140,6 +140,8 @@ if (created.etag) {
 
 The JSON methods accept the same query/projection options and `AbortSignal` argument forms as their parsed counterparts. They use the same bearer authentication and `PgBaseError` status/details/ETag handling. A failed or interrupted response body rejects instead of returning partial JSON. Requests are not automatically retried. After an uncertain create response, explicitly retry the **same JSON body and idempotency key**. Updates use `If-Match`; after an uncertain update response, read the record again and reconcile its current ETag before retrying. Cancellation does not prove a mutation was rolled back. Batch, auth profile, and realtime methods retain their existing native JSON behavior.
 
+A records file written by the administrator UI's **Export** is meant for the UI's **Import** ([record data import](../../docs/schema-import-export.md#record-data)). That importer keeps every value exact and resumes from a refused chunk. If you replay such a file with `batch` or `batchRequests` instead, parse it with a lossless JSON parser and keep `bigint`/`numeric` values as strings. The batch methods serialize with native `JSON.stringify`, so JSONB numbers beyond double precision are rounded.
+
 ## Typed collections
 
 Generate record types from your schema and pass the `Collections` map to the client:

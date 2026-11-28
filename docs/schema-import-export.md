@@ -59,3 +59,32 @@ Field types follow the wire format, not the PostgreSQL column type:
 | `file` | not in the record body | read attachments through the files API |
 
 A field that is not `required` is `T | null` in a record; a `hidden` field is optional because only administrators receive it. Create inputs omit `autodate` and `file` fields; a field is optional on create when it is not required, has a default, or is a text field with an `autogeneratePattern`. A non-required field also accepts `null` on create to store no value, except `editor`, `geoPoint`, `jsonb` with `allowedValues` and multiple relation fields (and single relations with `minSelect`): the server rejects `null` for those with 422, so their create type is optional but not nullable. Leave them out instead. Collections with text record IDs accept an optional `id` on create. Auth realm profiles are different: numbers are exact JSON numbers rather than strings, unset attributes are absent rather than null, file fields are arrays of attachment IDs, and password attributes appear only in the input type.
+
+## Record data
+
+Schema import and export move collection definitions only. To move the records of one collection, use the administrator records view. **Export** writes a JSON array of records with exact values: ids, `bigint` and `numeric` values are strings, and JSONB numbers keep every digit. **Import** reads that same file back into a collection. No full-database backup restore is needed.
+
+Import checks the whole file in the browser before sending anything. Every row must be an object. A row's `id` must be a UUID, or fit the collection's text id policy lengths, and must not repeat. Every other key must be a field of the collection, and its value must have the JSON type the server accepts. Problems are listed by row and field, and the import stays disabled until the file is fixed.
+
+These keys are left out of every request and listed in the preview:
+
+- `created_at`, `updated_at` and `expand`: the server sets or computes them.
+- `autodate` fields: they are read-only.
+- Password fields: an export holds only an empty placeholder, so auth records whose password is required are refused.
+- File fields: version 1 does not import attachments. Upload them again after the import.
+
+Relations are written as the raw ids in the file, so the target records must already exist. Import the target collection first.
+
+There are two modes:
+
+- **Create** sends `POST /api/v1/collections/{name}/records` per row and keeps the row's id when it has one. Every create carries an `Idempotency-Key` derived from the loaded file and the row number. Sending a chunk again after a lost response therefore replays it instead of creating duplicates. An id that already exists refuses its chunk with `409 record_id_conflict`.
+- **Upsert by id** sends `PUT /api/v1/collections/{name}/records/{id}`. When the id exists, PgBase updates that record with the fields in the file. Otherwise it creates the record with that id. Every row needs an id.
+
+Rows go through the administrator batch endpoint (`POST /api/v1/collections/batch?fields=id`, generic `requests` envelope). Chunks are sized by the runtime `batch.maxRequests` and `batch.maxBodyBytes` settings, and import needs Batch turned on. Each chunk commits or rolls back as a whole, and the import stops at the first refused chunk. Every row before that chunk is saved and no row after it is sent.
+
+The report shows the chunk's row range, the error code and any per-field codes. The server does not say which row in a chunk failed. From the report you can do one of two things:
+
+- Fix the file and import again from the chunk's first row. The **Start at row** field is set to that row, and it also works after a reload.
+- Skip the chunk and continue. **Download skipped rows** then saves the skipped rows in export format, so you can fix them and import them later.
+
+**Stop** lets the chunk in flight finish and then reports the row to resume from. After an import, the collection's record lists reload. Files of up to 64 MiB are accepted, the most an export writes. There is no CLI or SDK helper for record import. A script can follow the same batch contract (see [Public API](public-api.md)).
