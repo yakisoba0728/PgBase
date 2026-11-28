@@ -1,0 +1,101 @@
+{
+  "format": "pgbase.schema/v1",
+  "collections": [
+    {
+      "name": "posts",
+      "type": "base",
+      "fields": [
+        {"name": "title", "type": "text", "required": true, "unique": false, "indexed": false, "help": "Shown in lists */ and feeds"},
+        {"name": "slug", "type": "text", "required": true, "unique": true, "indexed": false, "options": {"autogeneratePattern": "[a-z0-9]{12}"}},
+        {"name": "body", "type": "editor", "required": false, "unique": false, "indexed": false},
+        {"name": "status", "type": "text", "required": true, "unique": false, "indexed": false, "default": "\"draft\"", "options": {"allowedValues": ["draft", "published", "it's $5"]}},
+        {"name": "tags", "type": "jsonb", "required": false, "unique": false, "indexed": false, "options": {"allowedValues": ["news", "tech"], "maxSelect": 2}},
+        {"name": "views", "type": "integer", "required": true, "unique": false, "indexed": false, "default": "0"},
+        {"name": "big_count", "type": "bigint", "required": false, "unique": false, "indexed": false},
+        {"name": "price", "type": "numeric", "required": true, "unique": false, "indexed": false},
+        {"name": "featured", "type": "boolean", "required": false, "unique": false, "indexed": false},
+        {"name": "published_at", "type": "timestamptz", "required": false, "unique": false, "indexed": false},
+        {"name": "touched", "type": "autodate", "required": true, "unique": false, "indexed": false, "options": {"onCreate": true, "onUpdate": true}},
+        {"name": "external_id", "type": "uuid", "required": false, "unique": false, "indexed": false},
+        {"name": "meta", "type": "jsonb", "required": false, "unique": false, "indexed": false},
+        {"name": "place", "type": "geoPoint", "required": true, "unique": false, "indexed": false},
+        {"name": "author", "type": "relation", "required": true, "unique": false, "indexed": false, "relation": {"targetCollection": "users", "cardinality": "single", "onDelete": "restrict"}},
+        {"name": "editors", "type": "relation", "required": false, "unique": false, "indexed": false, "relation": {"targetCollection": "users", "cardinality": "multiple", "maxSelect": 5}},
+        {"name": "secret", "type": "password", "required": false, "unique": false, "indexed": false, "hidden": true},
+        {"name": "cover", "type": "file", "required": false, "unique": false, "indexed": false, "options": {"maxSelect": 1}},
+        {"name": "attachments", "type": "file", "required": false, "unique": false, "indexed": false, "options": {"maxSelect": 10}},
+        {"name": "class", "type": "text", "required": false, "unique": false, "indexed": false},
+        {"name": "int", "type": "integer", "required": false, "unique": false, "indexed": false}
+      ],
+      "userAccess": true,
+      "rules": null
+    },
+    {
+      "name": "notes",
+      "type": "base",
+      "recordId": {"kind": "text", "minLength": 15, "maxLength": 15, "pattern": "^[a-z0-9]+$", "autogeneratePattern": "[a-z0-9]{15}"},
+      "fields": [
+        {"name": "text", "type": "text", "required": true, "unique": false, "indexed": false}
+      ],
+      "userAccess": false,
+      "rules": null
+    },
+    {
+      "name": "users",
+      "type": "auth",
+      "fields": [
+        {"name": "email", "type": "text", "required": true, "unique": true, "indexed": false, "options": {"format": "email"}},
+        {"name": "name", "type": "text", "required": false, "unique": false, "indexed": false}
+      ],
+      "userAccess": false,
+      "rules": null
+    },
+    {
+      "name": "post_stats",
+      "type": "view",
+      "fields": [
+        {"name": "author", "type": "relation", "required": false, "unique": false, "indexed": false, "relation": {"targetCollection": "users", "cardinality": "single"}},
+        {"name": "total", "type": "bigint", "required": false, "unique": false, "indexed": false}
+      ],
+      "view": {"source": "", "projection": null, "sql": "select author, count(*)::bigint as total from posts group by author"},
+      "dependsOn": ["posts"],
+      "userAccess": false,
+      "rules": null
+    },
+    {
+      "name": "post__stats",
+      "type": "base",
+      "userAccess": false,
+      "rules": null
+    }
+  ],
+  "authCollections": [
+    {
+      "name": "members",
+      "registrationEnabled": true,
+      "fields": [
+        {"name": "display_name", "type": "text", "required": true, "unique": false, "indexed": false},
+        {"name": "age", "type": "integer", "required": false, "unique": false, "indexed": false},
+        {"name": "karma", "type": "bigint", "required": false, "unique": false, "indexed": false},
+        {"name": "balance", "type": "numeric", "required": false, "unique": false, "indexed": false},
+        {"name": "newsletter", "type": "boolean", "required": false, "unique": false, "indexed": false},
+        {"name": "birthday", "type": "timestamptz", "required": false, "unique": false, "indexed": false},
+        {"name": "joined", "type": "autodate", "required": false, "unique": false, "indexed": false, "options": {"onCreate": true}},
+        {"name": "home", "type": "geoPoint", "required": false, "unique": false, "indexed": false},
+        {"name": "team", "type": "relation", "required": false, "unique": false, "indexed": false, "relation": {"targetCollection": "posts", "cardinality": "single"}},
+        {"name": "favorites", "type": "relation", "required": false, "unique": false, "indexed": false, "relation": {"targetCollection": "posts", "cardinality": "multiple"}},
+        {"name": "avatar", "type": "file", "required": false, "unique": false, "indexed": false, "options": {"maxSelect": 1}},
+        {"name": "pin", "type": "password", "required": false, "unique": false, "indexed": false},
+        {"name": "settings", "type": "jsonb", "required": false, "unique": false, "indexed": false}
+      ],
+      "rules": {},
+      "policy": {"passwordEnabled": true, "minimumPasswordBytes": 12, "maximumPasswordBytes": 72, "passwordPattern": "", "identityFields": ["email"], "mfaEnabled": false, "mfaDurationSeconds": 600, "mfaRule": "", "otpEnabled": false, "otpDurationSeconds": 600, "otpMaxAttempts": 5}
+    },
+    {
+      "name": "staff-users",
+      "registrationEnabled": false,
+      "rules": {},
+      "policy": {"passwordEnabled": true, "minimumPasswordBytes": 12, "maximumPasswordBytes": 72, "passwordPattern": "", "identityFields": ["email"], "mfaEnabled": false, "mfaDurationSeconds": 600, "mfaRule": "", "otpEnabled": false, "otpDurationSeconds": 600, "otpMaxAttempts": 5}
+    }
+  ]
+}
