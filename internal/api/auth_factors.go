@@ -180,7 +180,10 @@ func (e userEndpoints) factorAction(action string) http.Handler {
 			result = value
 		case "otp/complete":
 			var value userauth.Session
-			value, err = service.CompleteEmailOTP(r.Context(), input.OTPID, input.Code)
+			// Like mfa/complete and oauth/complete, the session's origin is
+			// recorded so a sign-in from a new address can send an alert.
+			address, _ := clientAddress(r, e.dependencies.trustedProxies())
+			value, err = service.CompleteEmailOTP(userauth.WithAuthOrigin(requestContext, address), input.OTPID, input.Code)
 			result = userSessionResponse{Token: value.RawToken, User: publicUser(value.User), ExpiresAt: value.ExpiresAt}
 		case "oauth/start", "oauth/link":
 			var value userauth.OAuthAuthorization
