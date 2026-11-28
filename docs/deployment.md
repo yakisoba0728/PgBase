@@ -112,7 +112,7 @@ An older channel created before OCI version labels were added fails closed. For 
 
 ## Configuration
 
-The production binary reads configuration from environment variables:
+The production binary reads configuration from environment variables. A rejected value makes `serve`, `migrate`, `doctor`, `admin`, `backup` and the other database commands exit 2 with `pgbase: invalid configuration: <cause>` on stderr, where the cause names the variable (for example `PGBASE_STOP_GRACE_PERIOD: must be at least PGBASE_SHUTDOWN_TIMEOUT plus 5s`) and never repeats database credentials. `pgbase doctor` reports the same cause in its `configuration_invalid` finding.
 
 | Variable | Requirement and behavior |
 | --- | --- |

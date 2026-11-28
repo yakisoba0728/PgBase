@@ -49,11 +49,11 @@ func (e bootstrapError) Unwrap() error { return e.err }
 func openDatabase(ctx context.Context, env environment, streams IO) (*databaseRuntime, error) {
 	options, err := config.LoadEnv(env)
 	if err != nil {
-		return nil, bootstrapError{configuration: true, err: configurationError{err: err}}
+		return nil, bootstrapError{configuration: true, err: invalidConfiguration(err)}
 	}
 	options, err = pgbase.ResolveActiveRestoreTarget(options)
 	if err != nil {
-		return nil, bootstrapError{configuration: true, err: configurationError{err: err}}
+		return nil, bootstrapError{configuration: true, err: invalidConfiguration(err)}
 	}
 	options.Logger = observability.NewJSONLogger(streams.stderr())
 	pool, err := database.Open(ctx, options.DatabaseURL, options.StatementTimeout, options.AllowInsecureDatabase)

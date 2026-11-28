@@ -37,11 +37,11 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 	}
 	options, err := config.LoadEnv(env)
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	options, err = pgbase.ResolveActiveRestoreTarget(options)
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	options.Logger = observability.NewJSONLogger(streams.stderr())
 	files := ""

@@ -16,7 +16,7 @@
       "name": "invalid configuration",
       "exit": 2,
       "stdout": "",
-      "stderr": "pgbase: invalid configuration\n"
+      "stderr": "pgbase: invalid configuration: PGBASE_DATABASE_URL: is required\n"
     },
     {
       "name": "successful command streams",

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -121,7 +122,25 @@ func execute(ctx context.Context, args []string, env environment, streams IO, co
 type configurationError struct {
 	err     error
 	message string
+	// detail is the redacted cause of a rejected environment, also reported
+	// by doctor's configuration_invalid finding.
+	detail string
 }
+
+// invalidConfiguration reports a rejected PGBASE_* environment with its cause.
+// Configuration errors name the variable rather than echo secret values, and
+// Redact still strips any DSN credential a nested parser might repeat.
+func invalidConfiguration(err error) configurationError {
+	detail := observability.Redact(err.Error())
+	// A leading variable name such as PGBASE_TOKEN_SECRET is not a value; keep
+	// it out of the "key: value" redaction so the rejection stays readable.
+	if name, rest, found := strings.Cut(err.Error(), ": "); found && environmentVariableName.MatchString(name) {
+		detail = name + ": " + observability.Redact(rest)
+	}
+	return configurationError{err: err, message: "invalid configuration: " + detail, detail: detail}
+}
+
+var environmentVariableName = regexp.MustCompile(`^PGBASE_[A-Z0-9_]+$`)
 
 func (e configurationError) Error() string { return e.err.Error() }
 
@@ -198,7 +217,7 @@ func runServe(ctx context.Context, args []string, env environment, streams IO) (
 		options, err = config.LoadEnv(env)
 	}
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	flags.Visit(func(item *flag.Flag) {
 		switch item.Name {
@@ -442,7 +461,12 @@ func runDoctor(ctx context.Context, args []string, env environment, streams IO) 
 	runtime, err := openDatabase(ctx, env, streams)
 	if err != nil {
 		if rejectedBeforeConnecting(err) {
-			return emitDoctorFailure(stdout, *jsonOutput, "configuration_invalid", "pgBase configuration is invalid", err)
+			message := "pgBase configuration is invalid"
+			var configErr configurationError
+			if errors.As(err, &configErr) && configErr.detail != "" {
+				message += ": " + configErr.detail
+			}
+			return emitDoctorFailure(stdout, *jsonOutput, "configuration_invalid", message, err)
 		}
 		return emitDoctorFailure(stdout, *jsonOutput, "database_unreachable", "PostgreSQL is unreachable", err)
 	}
