@@ -119,6 +119,19 @@ func TestTextIdentityEqualityUsesIndexes(t *testing.T) {
 		Name: "lookup_explain_posts", RecordID: policy,
 		Fields: []schema.FieldInput{{Name: "owner", Type: schema.TypeRelation, Indexed: true, Relation: &schema.RelationInput{TargetCollection: people.Name, Cardinality: schema.RelationSingle}}},
 	})
+	// The fixture is bulk-loaded on one connection without the service's
+	// statement timeout, which a shared, busy test server can exceed.
+	connection, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Release()
+	if _, err := connection.Exec(ctx, "SET statement_timeout = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec(ctx, "SET max_parallel_workers_per_gather = 0"); err != nil {
+		t.Fatal(err)
+	}
 	peopleTable := pgx.Identifier{"app", people.TableName}.Sanitize()
 	postsTable := pgx.Identifier{"app", posts.TableName}.Sanitize()
 	for _, statement := range []struct {
@@ -144,20 +157,12 @@ func TestTextIdentityEqualityUsesIndexes(t *testing.T) {
 		{"ANALYZE " + postsTable, nil},
 		{"ANALYZE pgbase_meta.record_identities", nil},
 	} {
-		if _, err := pool.Exec(ctx, statement.sql, statement.args...); err != nil {
+		if _, err := connection.Exec(ctx, statement.sql, statement.args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	catalog, err := schemas.Catalog(ctx)
 	if err != nil {
-		t.Fatal(err)
-	}
-	connection, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Release()
-	if _, err := connection.Exec(ctx, "SET max_parallel_workers_per_gather = 0"); err != nil {
 		t.Fatal(err)
 	}
 	postIndexes := map[string]bool{}

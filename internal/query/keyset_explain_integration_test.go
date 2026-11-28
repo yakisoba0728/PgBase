@@ -54,8 +54,21 @@ func TestKeysetContinuationSeeksTheOrderIndex(t *testing.T) {
 			{Name: "rank", Type: schema.TypeInteger, Required: true, Indexed: true},
 		},
 	})
+	// The fixture is bulk-loaded on one connection without the service's
+	// statement timeout, which a shared, busy test server can exceed.
+	connection, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Release()
+	if _, err := connection.Exec(ctx, "SET statement_timeout = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec(ctx, "SET max_parallel_workers_per_gather = 0"); err != nil {
+		t.Fatal(err)
+	}
 	table := pgx.Identifier{"app", collection.TableName}.Sanitize()
-	if tag, err := pool.Exec(ctx, `INSERT INTO `+table+` (id, created_at, updated_at, rank)
+	if tag, err := connection.Exec(ctx, `INSERT INTO `+table+` (id, created_at, updated_at, rank)
 		SELECT md5('keyset-explain-' || value::text)::uuid,
 			'2020-01-01 00:00:00+00'::timestamptz + (value / 2) * interval '1 millisecond',
 			'2020-01-01 00:00:00+00'::timestamptz,
@@ -65,19 +78,11 @@ func TestKeysetContinuationSeeksTheOrderIndex(t *testing.T) {
 	} else if tag.RowsAffected() != keysetExplainRows {
 		t.Fatalf("fixture rows = %d, want %d", tag.RowsAffected(), keysetExplainRows)
 	}
-	if _, err := pool.Exec(ctx, "ANALYZE "+table); err != nil {
+	if _, err := connection.Exec(ctx, "ANALYZE "+table); err != nil {
 		t.Fatal(err)
 	}
 	catalog, err := schemas.Catalog(ctx)
 	if err != nil {
-		t.Fatal(err)
-	}
-	connection, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Release()
-	if _, err := connection.Exec(ctx, "SET max_parallel_workers_per_gather = 0"); err != nil {
 		t.Fatal(err)
 	}
 
