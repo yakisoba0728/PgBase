@@ -463,10 +463,15 @@ func touchDeleteSurvivors(
 			return nil, err
 		}
 
+		// authorizeDeleteClosure already judged every survivor's update rule on
+		// the row before its relation was cleared. Re-judging the cleared row
+		// would deny any rule that traverses that relation, so the owner of a
+		// set_null target could never delete it.
 		batch := artifactBatch{
 			collection: group.collection, operation: "update",
 			schemaVersion: catalog.Version, schemaDigest: group.digest,
-			rows: make([]artifactRow, 0, len(group.updates)),
+			rows:        make([]artifactRow, 0, len(group.updates)),
+			ruleChecked: true,
 		}
 		for _, update := range group.updates {
 			snapshot, ok := group.snapshots[update.Source.RecordID]
