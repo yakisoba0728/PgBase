@@ -80,7 +80,7 @@ There are two modes:
 - **Create** sends `POST /api/v1/collections/{name}/records` per row and keeps the row's id when it has one. Every create carries an `Idempotency-Key` derived from the loaded file and the row number. Sending a chunk again after a lost response therefore replays it instead of creating duplicates. An id that already exists refuses its chunk with `409 record_id_conflict`.
 - **Upsert by id** sends `PUT /api/v1/collections/{name}/records/{id}`. When the id exists, PgBase updates that record with the fields in the file. Otherwise it creates the record with that id. Every row needs an id.
 
-Rows go through the administrator batch endpoint (`POST /api/v1/collections/batch?fields=id`, generic `requests` envelope). Chunks are sized by the runtime `batch.maxRequests` and `batch.maxBodyBytes` settings, and import needs Batch turned on. Each chunk commits or rolls back as a whole, and the import stops at the first refused chunk. Every row before that chunk is saved and no row after it is sent.
+Rows go through the administrator batch endpoint (`POST /api/v1/collections/batch?fields=id`, generic `requests` envelope). Chunks are sized by the runtime `batch.maxRequests` setting and by the JSON batch body cap, which is the smaller of `batch.maxBodyBytes` and 48 MiB plus 4 KiB (a larger `batch.maxBodyBytes` applies only to multipart batches). Import needs Batch turned on. Each chunk commits or rolls back as a whole, and the import stops at the first refused chunk. Every row before that chunk is saved and no row after it is sent.
 
 The report shows the chunk's row range, the error code and any per-field codes. The server does not say which row in a chunk failed. From the report you can do one of two things:
 

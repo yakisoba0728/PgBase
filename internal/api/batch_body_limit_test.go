@@ -1,6 +1,11 @@
 package api
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // The configured maxBodyBytes (up to 148 MiB) exists so a multipart batch can
 // carry files. A JSON batch has no file parts and is buffered and decoded
@@ -23,5 +28,21 @@ func TestBatchRequestLimitKeepsJSONBodiesAtTheDocumentCap(t *testing.T) {
 		if got := batchRequestLimit(test.media, test.maximum, test.configured); got != test.want {
 			t.Fatalf("%s: limit = %d, want %d", test.name, got, test.want)
 		}
+	}
+}
+
+// The admin records import sends JSON batches, so it sizes its chunks by the
+// JSON cap above. Its copy of that cap must not drift from the server's.
+func TestAdminRecordImportUsesTheJSONBatchCap(t *testing.T) {
+	const want = "export const jsonBatchBodyLimit = 48 * 1024 * 1024 + 4096;"
+	if 48*1024*1024+4096 != maximumBatchRequestBytes {
+		t.Fatalf("maximumBatchRequestBytes = %d; update %q in ui/admin/src/collections/recordImport.ts", maximumBatchRequestBytes, want)
+	}
+	source, err := os.ReadFile(filepath.Join("..", "..", "ui", "admin", "src", "collections", "recordImport.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(source), "\n"+want+"\n") {
+		t.Fatalf("ui/admin/src/collections/recordImport.ts must declare %q to match maximumBatchRequestBytes", want)
 	}
 }

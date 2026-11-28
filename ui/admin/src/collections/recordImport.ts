@@ -67,6 +67,18 @@ export interface BatchLimits {
   maxBodyBytes: number;
 }
 
+/**
+ * The server's cap on a JSON batch body: the 48 MiB record document plus 4 KiB of framing (maximumBatchRequestBytes
+ * in internal/api). `batch.maxBodyBytes` (148 MiB + 4 KiB by default) caps multipart batches only; a JSON batch gets
+ * the smaller of the two. internal/api/batch_body_limit_test.go pins this line to the Go constant.
+ */
+export const jsonBatchBodyLimit = 48 * 1024 * 1024 + 4096;
+
+/** The limits an import chunk must fit: the runtime batch settings, with the body capped at the JSON batch limit. */
+export function importLimits(batch: BatchLimits): BatchLimits {
+  return { maxRequests: batch.maxRequests, maxBodyBytes: Math.min(batch.maxBodyBytes, jsonBatchBodyLimit) };
+}
+
 const systemKeys = new Set(["created_at", "updated_at", "expand"]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const integerText = /^-?[0-9]+$/;

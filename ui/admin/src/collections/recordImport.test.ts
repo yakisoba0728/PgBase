@@ -3,7 +3,7 @@ import type { Collection, CollectionField, FieldType } from "../api/collections"
 import { ApiError, parseJson, stringifyJson } from "../api/http";
 import type { RecordData } from "../api/records";
 import { RecordExport } from "./bulk";
-import { chunkEnd, countChunks, planImport, planProblems, readImportFile, runImport, valueFits } from "./recordImport";
+import { chunkEnd, countChunks, importLimits, jsonBatchBodyLimit, planImport, planProblems, readImportFile, runImport, valueFits } from "./recordImport";
 
 const field = (name: string, type: FieldType, extra: Partial<CollectionField> = {}): CollectionField => ({
   id: name, name, columnName: name, type, required: false, unique: false, indexed: false, ordinal: 0, hidden: false, presentable: false, ...extra,
@@ -136,6 +136,30 @@ describe("planning chunks", () => {
     // A single request is always sent alone, even over the limit (planProblems blocks it beforehand).
     expect(chunkEnd([500], 0, { maxRequests: 50, maxBodyBytes: 100 })).toBe(1);
     expect(countChunks(sizes, 1, { maxRequests: 2, maxBodyBytes: 1000 })).toBe(2);
+  });
+
+  it("caps chunks at the server's JSON batch limit, not the multipart batch.maxBodyBytes", () => {
+    // Default settings: batch.maxBodyBytes is 148 MiB + 4 KiB, but the server refuses a JSON batch over 48 MiB + 4 KiB.
+    const defaults = { maxRequests: 50, maxBodyBytes: 148 * 1024 * 1024 + 4096 };
+    const limits = importLimits(defaults);
+    expect(jsonBatchBodyLimit).toBe(48 * 1024 * 1024 + 4096);
+    expect(limits).toEqual({ maxRequests: 50, maxBodyBytes: jsonBatchBodyLimit });
+    // 20 rows of 2.5 MiB (about 50 MiB in all) fit one 148 MiB chunk but must be split for the JSON cap.
+    const sizes = Array.from({ length: 20 }, () => 2.5 * 1024 * 1024);
+    expect(chunkEnd(sizes, 0, defaults)).toBe(20);
+    const end = chunkEnd(sizes, 0, limits);
+    expect(end).toBe(19);
+    const body = '{"requests":[]}'.length + sizes.slice(0, end).reduce((sum, size) => sum + size, 0) + end - 1;
+    expect(body).toBeLessThanOrEqual(jsonBatchBodyLimit);
+    expect(countChunks(sizes, 0, limits)).toBe(2);
+    // A row over the JSON cap is reported before anything is sent, even though it fits batch.maxBodyBytes.
+    const file = readImportFile(`[{"id":"${id1}","title":"big"}]`, products);
+    // The row's encoded size, set directly: parsing a real 48 MiB row is too slow for a unit test.
+    const plan = { ...planImport(file, "products", "upsert", "k"), sizes: [jsonBatchBodyLimit] };
+    expect(planProblems(file, plan, "upsert", defaults).count).toBe(0);
+    expect(planProblems(file, plan, "upsert", limits)).toEqual({ problems: [{ code: "row_too_large", row: 0 }], count: 1 });
+    // A lower configured cap still wins.
+    expect(importLimits({ maxRequests: 10, maxBodyBytes: 1 << 20 })).toEqual({ maxRequests: 10, maxBodyBytes: 1 << 20 });
   });
 });
 

@@ -19,6 +19,7 @@ import { RecordExport } from "./bulk";
 import {
   countChunks,
   importFileLimit,
+  importLimits,
   planImport,
   planProblems,
   readImportFile,
@@ -152,7 +153,8 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
   }, []);
 
   const batch = settings.data?.batch;
-  const limits = batch ? { maxRequests: batch.maxRequests, maxBodyBytes: batch.maxBodyBytes } : undefined;
+  // A JSON batch is capped below batch.maxBodyBytes (which sizes multipart bodies), so chunks use the smaller cap.
+  const limits = batch ? importLimits(batch) : undefined;
   const plan = useMemo(() => (file.problemCount === 0 ? planImport(file, collection.name, mode, loaded.key) : null), [file, collection.name, mode, loaded.key]);
   const extra = plan && limits ? planProblems(file, plan, mode, limits) : { problems: [], count: 0 };
   const problems = [...file.problems, ...extra.problems];

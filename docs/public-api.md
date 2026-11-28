@@ -132,7 +132,7 @@ On a standard server, `batch.maxRequests` defaults to 50 and accepts 1–100. `b
 
 The same endpoint also accepts the generic `{requests:[{method,url,body,headers}]}` envelope. Nested URLs are limited to record POST, PATCH, PUT upsert, and DELETE paths under `/api/v1/collections/{name}/records`; `/api/admin/...` is also accepted for administrator batches. Nested authorization and cookie headers are rejected because every request uses the authenticated parent principal. Generic results contain the nested `status`, `headers.ETag`, and `body`.
 
-The administrator records view imports a records export through this envelope. It sends one `POST` create (with the row's `id` and a per-row `Idempotency-Key`) or one `PUT` upsert per row, chunked by `batch.maxRequests` and `batch.maxBodyBytes`, and stops at the first refused chunk. See [record data import](schema-import-export.md#record-data).
+The administrator records view imports a records export through this envelope. It sends one `POST` create (with the row's `id` and a per-row `Idempotency-Key`) or one `PUT` upsert per row, chunked by `batch.maxRequests` and by the JSON batch body cap (the smaller of `batch.maxBodyBytes` and 48 MiB plus 4 KiB), and stops at the first refused chunk. See [record data import](schema-import-export.md#record-data).
 
 PUT creates the requested UUID when it is absent and otherwise applies the normal update contract. Repeating a PUT converges to the same record state; an update to an existing record still creates a new version, ETag, audit event, and outbox event, including when the submitted values already match.
 
