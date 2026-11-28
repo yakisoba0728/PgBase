@@ -286,6 +286,7 @@ func (c *StorageController) build(ctx context.Context, s StorageSettings, encryp
 	}
 	return NewS3Store(ctx, S3Config{Bucket: s.Bucket, Region: s.Region, Endpoint: s.Endpoint, AccessKey: s.AccessKey, SecretKey: string(secret), UsePathStyle: s.UsePathStyle})
 }
+
 // SetRecorder reports each object store call as a bounded storage operation.
 // Call it before the controller serves requests.
 func (c *StorageController) SetRecorder(recorder observability.Recorder) {

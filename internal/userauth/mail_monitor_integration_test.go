@@ -21,8 +21,8 @@ type mailLogHandler struct {
 }
 
 func (h *mailLogHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h *mailLogHandler) WithAttrs([]slog.Attr) slog.Handler      { return h }
-func (h *mailLogHandler) WithGroup(string) slog.Handler           { return h }
+func (h *mailLogHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *mailLogHandler) WithGroup(string) slog.Handler            { return h }
 func (h *mailLogHandler) Handle(_ context.Context, record slog.Record) error {
 	attributes := map[string]string{"message": record.Message, "level": record.Level.String()}
 	record.Attrs(func(attribute slog.Attr) bool {
