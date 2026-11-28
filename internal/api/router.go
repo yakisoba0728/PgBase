@@ -193,9 +193,9 @@ func declareRoutes(dependencies Dependencies, metricsEnabled bool) []route {
 			route{method: "PUT", pattern: "/api/admin/collections/{collection}/user-access", access: accessAdminSession, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, handler: http.HandlerFunc(users.access)},
 		)
 	}
-	routes = append(routes, route{method: "POST", pattern: "/api/v1/collections/batch", access: accessAdminSession, response: atomicJSON(maximumBatchResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumMultipartBatchRequestBytes, streamedUpload: true, handler: http.HandlerFunc(records.batch)})
+	routes = append(routes, route{method: "POST", pattern: "/api/v1/collections/batch", access: accessAdminSession, response: atomicJSON(maximumBatchResponseBytes), deadline: deadlineTransfer, maximumRequestBytes: maximumMultipartBatchRequestBytes, streamedUpload: true, handler: http.HandlerFunc(records.batch)})
 	if dependencies.UserAuth != nil {
-		routes = append(routes, route{method: "POST", pattern: "/api/v1/user/collections/batch", access: accessUserSession, response: atomicJSON(maximumBatchResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumMultipartBatchRequestBytes, streamedUpload: true, handler: http.HandlerFunc(records.batch)})
+		routes = append(routes, route{method: "POST", pattern: "/api/v1/user/collections/batch", access: accessUserSession, response: atomicJSON(maximumBatchResponseBytes), deadline: deadlineTransfer, maximumRequestBytes: maximumMultipartBatchRequestBytes, streamedUpload: true, handler: http.HandlerFunc(records.batch)})
 	}
 	routes = append(routes, authCollectionRoutes(dependencies)...)
 	routes = append(routes, adminProfileRoutes(dependencies)...)
@@ -306,9 +306,15 @@ func NewRouter(dependencies Dependencies) (http.Handler, error) {
 			return nil, err
 		}
 	}
+	// A public site can serve media far larger than the fixed write timeout
+	// can deliver, so its files run under the rolling transfer deadline.
+	var publicStatic http.Handler
+	if dependencies.PublicStatic != nil {
+		publicStatic = applyDeadline(deadlineTransfer, dependencies.SchemaApplyTimeout, dependencies.PublicStatic)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if dependencies.PublicStatic != nil && publicStaticEligible(r.URL.Path) {
-			dependencies.PublicStatic.ServeHTTP(w, r)
+		if publicStatic != nil && publicStaticEligible(r.URL.Path) {
+			publicStatic.ServeHTTP(w, r)
 			return
 		}
 		writeAPIError(w, r, APIError{Status: http.StatusNotFound, Code: "not_found", Message: "Not found"})

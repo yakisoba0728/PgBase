@@ -168,8 +168,12 @@ func TestBufferedRoutesNameACapAndOnlySchemaApplyRunsLong(t *testing.T) {
 			t.Fatalf("route %q streams but names a cap", key)
 		}
 		wantDeadline := deadlineDefault
-		if key == "POST /api/admin/collections/apply" {
+		switch {
+		case key == "POST /api/admin/collections/apply":
 			wantDeadline = deadlineSchemaApply
+		case declared.streamedUpload,
+			declared.method == "GET" && strings.HasSuffix(declared.pattern, "/files/{fileId}"):
+			wantDeadline = deadlineTransfer
 		}
 		if declared.deadline != wantDeadline {
 			t.Fatalf("route %q deadline = %d, want %d", key, declared.deadline, wantDeadline)
@@ -316,6 +320,13 @@ func TestValidateRoutesRejectsIncompleteDuplicateAndUncappedEntries(t *testing.T
 			routes: []route{{method: "POST", pattern: "/a", access: accessPublic,
 				response: atomicJSON(1 << 10), deadline: deadlineDefault,
 				maximumRequestBytes: maxJSONBodyBytes + 1, handler: handler}},
+			want: errRouteRequestCap,
+		},
+		{
+			name: "streamed upload under the fixed server deadline",
+			routes: []route{{method: "POST", pattern: "/a", access: accessPublic,
+				response: atomicJSON(1 << 10), deadline: deadlineDefault,
+				maximumRequestBytes: 1 << 20, streamedUpload: true, handler: handler}},
 			want: errRouteRequestCap,
 		},
 		{

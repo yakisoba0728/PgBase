@@ -49,6 +49,9 @@ const (
 	deadlineDefault deadlinePolicy = iota + 1
 	deadlineSchemaApply
 	deadlineBackupTransfer
+	// deadlineTransfer rolls the connection deadlines forward while a large
+	// file or multipart body keeps moving; see applyTransferDeadline.
+	deadlineTransfer
 )
 
 type route struct {
@@ -123,7 +126,10 @@ func validateRoutes(routes []route) error {
 			(declared.pattern != "/api/admin/schema/import/preview" && declared.pattern != "/api/admin/schema/import/apply")) {
 			return fmt.Errorf("%w: %q", errRouteRequestCap, declared)
 		}
-		if declared.streamedUpload && (declared.maximumRequestBytes == 0 || declared.method != "POST") {
+		// A streamed upload is larger than the server's fixed read timeout can
+		// move, so it must carry a rolling or long transfer deadline.
+		if declared.streamedUpload && (declared.maximumRequestBytes == 0 || declared.method != "POST" ||
+			(declared.deadline != deadlineTransfer && declared.deadline != deadlineBackupTransfer)) {
 			return fmt.Errorf("%w: %q", errRouteRequestCap, declared)
 		}
 		if declared.method == "" {
