@@ -145,5 +145,65 @@ func TestStagedPublicationRejectsLostOwnership(t *testing.T) {
 			_ = reader.Close()
 		}
 	})
-
+	t.Run("retried transaction commits the same staged handles", func(t *testing.T) {
+		controller, err := NewStorageController(ctx, pool, bytes.Repeat([]byte{8}, 32), StorageConfig{Driver: "local", LocalDirectory: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		guarded, err := NewService(pool, controller, authorize, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `update pgbase_meta.record_files set status='deleted',deleted_at=now() where collection_id=$1 and record_id=$2 and status='ready'`, collectionID, recordID); err != nil {
+			t.Fatal(err)
+		}
+		body := []byte("retried")
+		staged, err := guarded.Stage(ctx, principal, Upload{Filename: "retried.txt", ContentType: "text/plain", Size: int64(len(body)), SHA256: sha256.Sum256(body), Body: bytes.NewReader(body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer guarded.CompleteStaged([]StagedFile{staged}, nil)
+		change := []AttachmentChange{{CollectionID: collectionID, RecordID: recordID, Field: "attachment", Additions: []StagedFile{staged}}}
+		retryable := errors.New("serialization failure after the file participant")
+		err = pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+			if _, err := guarded.Commit(ctx, tx, principal, change); err != nil {
+				return err
+			}
+			return retryable
+		})
+		if !errors.Is(err, retryable) {
+			t.Fatalf("first attempt=%v", err)
+		}
+		// Between the rolled-back attempt and its retry, GC must not take the
+		// staged object: its intent row is back and only the staging lock
+		// protects it.
+		for {
+			worked, err := guarded.DrainOne(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !worked {
+				break
+			}
+		}
+		if reader, err := controller.Open(ctx, staged.file.ObjectKey); err != nil {
+			t.Fatalf("GC deleted a staged object between attempts: %v", err)
+		} else {
+			_ = reader.Close()
+		}
+		var files []File
+		err = pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+			var err error
+			files, err = guarded.Commit(ctx, tx, principal, change)
+			return err
+		})
+		if err != nil || len(files) != 1 || files[0].ID != staged.file.ID {
+			t.Fatalf("retried commit files=%v err=%v", files, err)
+		}
+		var status string
+		var queued bool
+		if err := pool.QueryRow(ctx, `select status,exists(select 1 from pgbase_meta.file_object_deletions where object_key=$2) from pgbase_meta.record_files where id=$1`, staged.file.ID, staged.file.ObjectKey).Scan(&status, &queued); err != nil || status != "ready" || queued {
+			t.Fatalf("retried commit status=%q queued=%t err=%v", status, queued, err)
+		}
+	})
 }

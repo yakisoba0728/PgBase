@@ -149,7 +149,11 @@ func (s *Service) reserveObject(ctx context.Context, key string, retain bool) (*
 func stagedObjectLockName(key string) string { return "file-staged-object/" + key }
 
 // Commit attaches staged objects in the caller's transaction. Repeating the
-// exact same staged handles is safe and returns the already-ready rows.
+// exact same staged handles is safe: after a committed attempt it returns the
+// already-ready rows, and after a rolled-back attempt (for example a retried
+// serialization failure) it attaches them again. Commit keeps each handle's
+// staging lock; CompleteStaged or Cleanup releases it once the outcome of the
+// caller's transaction is known.
 func (s *Service) Commit(ctx context.Context, tx pgx.Tx, principal identity.Subject, changes []AttachmentChange) ([]File, error) {
 	if tx == nil || !principal.Valid() {
 		return nil, ErrInvalid
@@ -217,8 +221,9 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, principal identity.Subj
 			var object, status string
 			err := tx.QueryRow(ctx, `select object_key,status from pgbase_meta.record_files where id=$1`, staged.file.ID).Scan(&object, &status)
 			if errors.Is(err, pgx.ErrNoRows) {
-				// The reference lock blocks GC before we inspect and release the
-				// original staging lock, including if its session dies afterward.
+				// The reference lock blocks GC for the rest of this transaction.
+				// The staging lock stays held until CompleteStaged, so a rollback
+				// leaves the object fenced from GC and a retry still owns it.
 				if staged.ownership == nil {
 					return nil, ErrStorageConflict
 				}
@@ -229,7 +234,6 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, principal identity.Subj
 				if !owned {
 					return nil, ErrStorageConflict
 				}
-				staged.ownership.release()
 				newCount++
 				continue
 			}
