@@ -56,6 +56,7 @@ func productionCommands() commandTable {
 		"migration":    runUserMigration,
 		"admin":        runAdmin,
 		"doctor":       runDoctor,
+		"schema":       runSchema,
 		"schema-index": runSchemaIndex,
 		"membership":   runMembership,
 		"healthcheck":  runHealthcheck,
@@ -147,7 +148,7 @@ func (e configurationError) Error() string { return e.err.Error() }
 func (e configurationError) Unwrap() error { return e.err }
 
 func printUsage(stderr io.Writer) error {
-	_, err := fmt.Fprintln(stderr, "usage: pgbase <serve, migrate, migration, admin, doctor, schema-index, membership, backup, js, version, update> [arguments]")
+	_, err := fmt.Fprintln(stderr, "usage: pgbase <serve, migrate, migration, admin, doctor, schema, schema-index, membership, backup, js, version, update> [arguments]")
 	return err
 }
 
