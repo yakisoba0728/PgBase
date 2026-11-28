@@ -124,6 +124,40 @@ test("a stale tab's logout does not remove a newer session another tab stored", 
   }
 });
 
+test("logout removes a stored session this tab replaced without writing it", () => {
+  for (const [make, key] of [[sdk.browserAuthStorage, "pgbase.user.auth"], [sdk.browserTokenStorage, "pgbase.user.token"]]) {
+    const storage = sharedStorage();
+    const auth = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    auth.save("T_old", { id: "A" });
+    // A cookie-loaded session never reaches storage.
+    const source = new sdk.AuthStore();
+    source.save("T_new", { id: "B" });
+    auth.loadFromCookie(source.exportToCookie());
+    assert.equal(auth.token, "T_new");
+    auth.clear();
+    assert.equal(storage.getItem(key), null, `${key} drops the replaced session`);
+    assert.equal(new sdk.AuthStore(make(storage, undefined, new EventTarget())).token, null);
+  }
+});
+
+test("logout removes the stored session a failed write left behind", () => {
+  for (const [make, key] of [[sdk.browserAuthStorage, "pgbase.user.auth"], [sdk.browserTokenStorage, "pgbase.user.token"]]) {
+    const base = sharedStorage();
+    const failure = new Error("quota exceeded");
+    let failing = false;
+    const storage = { ...base, setItem: (k, v) => { if (failing) throw failure; base.setItem(k, v); } };
+    const auth = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    auth.save("T1", { id: "user" });
+    failing = true;
+    assert.throws(() => auth.save("T2", { id: "user" }), (error) => error === failure);
+    failing = false;
+    assert.notEqual(storage.getItem(key), null);
+    auth.clear();
+    assert.equal(storage.getItem(key), null, `${key} drops the stale session`);
+    assert.equal(new sdk.AuthStore(make(storage, undefined, new EventTarget())).token, null);
+  }
+});
+
 test("browser token storage adopts another tab's token and ignores events outside a browser", () => {
   const storage = sharedStorage();
   const events = new EventTarget();

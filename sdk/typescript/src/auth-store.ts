@@ -19,11 +19,14 @@ export class AuthStore {
   #generation = 0;
   #listeners = new Set<(generation: number) => void>();
   #unsubscribe?: () => void;
+  /** The token this store last knew to be in storage (null when none). */
+  #persisted: string | null = null;
 
   constructor(private readonly storage?: TokenStorage | AuthStateStorage) {
     const state = storage && "read" in storage ? authState(storage.read()) : null;
     this.#token = storage && "get" in storage ? storage.get() : state?.token ?? null;
     this.#record = state?.record ?? null;
+    this.#persisted = this.#token;
     this.#unsubscribe = storage?.subscribe?.(() => this.adoptStored());
   }
 
@@ -50,6 +53,7 @@ export class AuthStore {
     try {
       if (this.storage && "write" in this.storage) this.storage.write(authState({ token, record })!);
       else this.storage?.set(token);
+      this.#persisted = token;
     } finally { this.notify(); }
   }
 
@@ -60,9 +64,16 @@ export class AuthStore {
     this.#generation += 1;
     try {
       // Shared storage may already hold a newer session another tab saved
-      // (refresh tokens are single-use); clearing must not wipe it.
+      // (refresh tokens are single-use); clearing must not wipe it. A stored
+      // token this store held or last knew to be stored is still its own (a
+      // cookie-loaded session never reaches storage, and a failed write
+      // leaves the previous one), so it is removed.
       const stored = this.storage?.subscribe ? this.storedToken() : undefined;
-      if (stored === undefined || stored === null || stored === held) this.storage?.clear();
+      const newer = typeof stored === "string" && stored !== held && stored !== this.#persisted;
+      if (!newer) {
+        this.storage?.clear();
+        this.#persisted = null;
+      }
     } finally { this.notify(); }
   }
 
@@ -100,6 +111,7 @@ export class AuthStore {
         record = token === this.#token ? this.#record : null;
       }
     } catch { return; }
+    this.#persisted = token;
     if (token === this.#token && JSON.stringify(record) === JSON.stringify(this.#record)) return;
     this.#token = token;
     this.#record = record;
