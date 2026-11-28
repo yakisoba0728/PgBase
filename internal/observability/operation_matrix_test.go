@@ -29,6 +29,8 @@ var operationMatrix = []struct{ operation, component string }{
 	{operation: "relation_read", component: "relation"},
 	{operation: "request_log_prune", component: "request_log"},
 	{operation: "realtime_outbox_prune", component: "realtime"},
+	{operation: "mail_send", component: "mail"},
+	{operation: "mail_enqueue", component: "mail"},
 }
 
 var allOutcomes = []Outcome{

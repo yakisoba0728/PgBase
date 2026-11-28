@@ -42,6 +42,7 @@ const (
 	ComponentRelation       Component = "relation"
 	ComponentRequestLog     Component = "request_log"
 	ComponentRealtime       Component = "realtime"
+	ComponentMail           Component = "mail"
 )
 
 // Operation is a bounded application operation label.
@@ -65,6 +66,12 @@ const (
 	OperationRequestLogPrune Operation = "request_log_prune"
 	// OperationRealtimeOutboxPrune is one bounded delivered-outbox retention batch.
 	OperationRealtimeOutboxPrune Operation = "realtime_outbox_prune"
+	// OperationMailSend is one queued or best-effort message: success when the
+	// mail server accepted it, failure or canceled otherwise.
+	OperationMailSend Operation = "mail_send"
+	// OperationMailEnqueue reports mail work the in-memory queue refused
+	// (outcome unavailable) because it was full or shutting down.
+	OperationMailEnqueue Operation = "mail_enqueue"
 )
 
 // Counter is a bounded application counter label.
@@ -162,6 +169,8 @@ func componentForOperation(operation Operation) Component {
 		return ComponentRequestLog
 	case OperationRealtimeOutboxPrune:
 		return ComponentRealtime
+	case OperationMailSend, OperationMailEnqueue:
+		return ComponentMail
 	default:
 		return ""
 	}

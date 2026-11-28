@@ -10,6 +10,7 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/apiratelimit"
 	"github.com/yakisoba0728/PgBase/internal/backup"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/mailer"
 	"github.com/yakisoba0728/PgBase/internal/membership"
 	"github.com/yakisoba0728/PgBase/internal/migrate"
 	"github.com/yakisoba0728/PgBase/internal/observability"
@@ -183,6 +184,7 @@ func newWithCatalogPreflight(
 		normalized.AdminSessionTTL,
 		nil,
 	)
+	authService.ConfigureMailMonitor(mailer.NewMonitor(normalized.Logger, metrics))
 	recordService := recordops.NewService(
 		pool, schemaService, normalized.TokenSecret, normalized.Logger, metrics, membershipRuntime,
 	)

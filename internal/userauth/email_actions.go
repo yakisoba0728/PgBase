@@ -125,24 +125,37 @@ func (s *Service) RequestPasswordResetInCollection(ctx context.Context, collecti
 	// The account lookup, the token and the mail all run in the mail queue,
 	// so a registered and an unknown address do the same work before this
 	// answers, however slow the mail server is.
-	s.mailQueue.Go(ctx, func(ctx context.Context) {
+	if !s.mailQueue.Go(ctx, func(ctx context.Context) {
 		s.issuePasswordReset(ctx, collectionID, normalized)
-	})
+	}) {
+		s.mailMonitor.Dropped(ctx, "password_reset")
+	}
 	return nil
 }
 
 // issuePasswordReset runs in the mail queue. The token remains bounded by
-// expiry and cleanup if delivery fails.
+// expiry and cleanup if delivery fails. An unknown address is silent; every
+// other failure is reported to the operator, never to the requester.
 func (s *Service) issuePasswordReset(ctx context.Context, collectionID uuid.UUID, email string) {
+	started := time.Now()
 	user, passwordHash, err := userByEmailDB(ctx, s.pool, collectionID, email, false)
+	if errors.Is(err, ErrInvalidCredentials) {
+		return
+	}
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageLookup, collectionID, err, started)
 		return
 	}
 	raw, err := s.issueEmailAction(ctx, user.ID, "password_reset", nil, passwordHash, user.Email)
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageIssue, collectionID, err, started)
 		return
 	}
-	_ = s.sendAction(ctx, user.ID, user.Email, "Reset your password", "reset", raw)
+	if err := s.sendAction(ctx, user.ID, user.Email, "Reset your password", "reset", raw); err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageSend, collectionID, err, started)
+		return
+	}
+	s.mailMonitor.Sent(ctx, started)
 }
 
 func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPassword string) error {
@@ -460,10 +473,16 @@ func (s *Service) consumeEmailAction(ctx context.Context, purpose, rawToken stri
 	})
 }
 
+// sendActionError keeps the caller-visible error opaque and fixed while the
+// stage and cause stay available to the mail monitor.
+func sendActionError(stage string, cause error) error {
+	return &mailer.StageError{Message: "send user email action", Stage: stage, Cause: cause}
+}
+
 func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject, action, raw string) error {
 	var collectionID uuid.UUID
 	if err := s.pool.QueryRow(ctx, `select auth_collection_id from pgbase_meta.users where id=$1`, userID).Scan(&collectionID); err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageLookup, err)
 	}
 	actionURL := s.emailBaseURL + "/auth/action#action=" + action + "&token=" + url.QueryEscape(raw)
 	body, htmlBody := actionURL, ""
@@ -479,15 +498,15 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 		if configuredHTML != "" {
 			htmlBody, err = mailer.RenderHTML(configuredHTML, mailer.HTMLVariables{ActionURL: actionURL})
 			if err != nil {
-				return errors.New("send user email action")
+				return sendActionError(mailer.StageTemplate, err)
 			}
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageTemplate, err)
 	}
 	sender, err := s.smtpSender(ctx, collectionID)
 	if err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageSend, err)
 	}
 	purpose := "verification"
 	if action == "reset" {
@@ -497,7 +516,7 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 	}
 	message := mailer.Message{Purpose: purpose, To: to, Subject: subject, Text: body, HTML: htmlBody}
 	if err := sender.Send(ctx, message); err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageSend, err)
 	}
 	return nil
 }
@@ -506,21 +525,33 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 // turn a successfully verified credential into a failed login. Administrators
 // opt in by storing the auth_alert template for the collection.
 func (s *Service) sendAuthAlert(ctx context.Context, user User, alert string) {
-	_ = s.sendAuthAlertMessage(ctx, user, alert)
+	started := time.Now()
+	err := s.sendAuthAlertMessage(ctx, user, alert)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// No auth_alert template: the collection has not opted in.
+	case err != nil:
+		s.mailMonitor.Failed(ctx, "auth_alert", mailer.StageSend, user.AuthCollectionID, err, started)
+	default:
+		s.mailMonitor.Sent(ctx, started)
+	}
 }
 
 func (s *Service) sendAuthAlertMessage(ctx context.Context, user User, alert string) error {
 	var subject, body, htmlBody string
 	err := s.pool.QueryRow(ctx, `select subject,body,html_body from pgbase_meta.auth_mail_templates where auth_collection_id=$1 and purpose='auth_alert'`, user.AuthCollectionID).Scan(&subject, &body, &htmlBody)
 	if err != nil {
-		return err
+		if errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		return &mailer.StageError{Message: "send auth alert", Stage: mailer.StageTemplate, Cause: err}
 	}
 	body = strings.ReplaceAll(body, "{{alert}}", alert)
 	if htmlBody != "" {
 		var wrapErr error
 		htmlBody, wrapErr = mailer.RenderHTML(htmlBody, mailer.HTMLVariables{Alert: alert})
 		if wrapErr != nil {
-			return wrapErr
+			return &mailer.StageError{Message: "send auth alert", Stage: mailer.StageTemplate, Cause: wrapErr}
 		}
 	}
 	sender, err := s.smtpSender(ctx, user.AuthCollectionID)
