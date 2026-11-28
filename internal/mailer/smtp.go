@@ -4,20 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/yakisoba0728/PgBase/internal/validation"
 	"io"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type SMTPConfig struct {
@@ -29,11 +34,14 @@ type SMTPConfig struct {
 	ImplicitTLS   bool
 	AllowInsecure bool
 	Timeout       time.Duration
+	// LocalName is the EHLO name. When empty, a fully qualified host name
+	// is used, or else the sender address's domain, never "localhost".
+	LocalName string
 }
 
 type SMTP struct {
 	config SMTPConfig
-	from   string
+	from   *mail.Address
 }
 
 func NewSMTP(config SMTPConfig) (*SMTP, error) {
@@ -61,7 +69,46 @@ func NewSMTP(config SMTPConfig) (*SMTP, error) {
 	if config.ServerName == "" {
 		config.ServerName = host
 	}
-	return &SMTP{config: config, from: from.Address}, nil
+	if config.LocalName == "" {
+		config.LocalName = defaultLocalName(from.Address)
+	} else if !validLocalName(config.LocalName) {
+		return nil, &validation.Error{Details: []validation.Detail{{Field: "localName", Code: "invalid"}}}
+	}
+	return &SMTP{config: config, from: from}, nil
+}
+
+// defaultLocalName prefers a fully qualified host name. Container and
+// workstation host names are often single labels, which strict relays reject
+// as an EHLO name, so the sender's domain is the fallback.
+func defaultLocalName(sender string) string {
+	if host, err := os.Hostname(); err == nil && strings.Contains(strings.Trim(host, "."), ".") && validLocalName(host) {
+		return strings.TrimSuffix(host, ".")
+	}
+	if _, domain, ok := strings.Cut(sender, "@"); ok && validLocalName(domain) {
+		return domain
+	}
+	return "localhost"
+}
+
+func validLocalName(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		literal := strings.TrimPrefix(name[1:len(name)-1], "IPv6:")
+		return net.ParseIP(literal) != nil
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, character := range label {
+			if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || character == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func localSMTPHost(host string) bool {
@@ -81,7 +128,11 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 	if err != nil {
 		return errors.New("invalid email recipient")
 	}
-	body, err := encodeMessage(s.config.From, message)
+	messageID, err := newMessageID(s.from.Address)
+	if err != nil {
+		return err
+	}
+	body, err := encodeMessage(s.from, to, time.Now(), messageID, message)
 	if err != nil {
 		return err
 	}
@@ -118,6 +169,9 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 		return fmt.Errorf("start SMTP client: %w", err)
 	}
 	defer func() { _ = client.Close() }()
+	if err := client.Hello(s.config.LocalName); err != nil {
+		return fmt.Errorf("greet SMTP server: %w", err)
+	}
 	if !s.config.ImplicitTLS {
 		if ok, _ := client.Extension("STARTTLS"); ok {
 			if err := client.StartTLS(tlsConfig); err != nil {
@@ -133,7 +187,7 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 			return fmt.Errorf("authenticate SMTP client: %w", err)
 		}
 	}
-	if err := client.Mail(s.from); err != nil {
+	if err := client.Mail(s.from.Address); err != nil {
 		return fmt.Errorf("set SMTP sender: %w", err)
 	}
 	if err := client.Rcpt(to.Address); err != nil {
@@ -161,10 +215,37 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 	return nil
 }
 
-func encodeMessage(from string, message Message) (string, error) {
-	headers := "From: " + from + "\r\nTo: " + message.To + "\r\nSubject: " + message.Subject + "\r\nMIME-Version: 1.0\r\n"
+func newMessageID(sender string) (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	_, domain, _ := strings.Cut(sender, "@")
+	if !validLocalName(domain) {
+		domain = "localhost"
+	}
+	return "<" + hex.EncodeToString(random[:]) + "@" + domain + ">", nil
+}
+
+// formatAddress keeps a bare address unchanged and encodes a display name
+// with RFC 2047 when it is not ASCII.
+func formatAddress(address *mail.Address) string {
+	if address.Name == "" {
+		return address.Address
+	}
+	return address.String()
+}
+
+func encodeMessage(from, to *mail.Address, date time.Time, messageID string, message Message) (string, error) {
+	headers := "Date: " + date.Format(time.RFC1123Z) + "\r\nMessage-ID: " + messageID +
+		"\r\nFrom: " + formatAddress(from) + "\r\nTo: " + formatAddress(to) +
+		"\r\nSubject: " + mime.QEncoding.Encode("utf-8", message.Subject) + "\r\nMIME-Version: 1.0\r\n"
 	if message.HTML == "" && len(message.Attachments) == 0 {
-		return headers + "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + message.Text, nil
+		encoding, text, err := encodeTextBody(message.Text)
+		if err != nil {
+			return "", err
+		}
+		return headers + "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: " + encoding + "\r\n\r\n" + text, nil
 	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -203,11 +284,61 @@ func encodeMessage(from string, message Message) (string, error) {
 	return headers + "Content-Type: " + subtype + "; boundary=\"" + writer.Boundary() + "\"\r\n\r\n" + body.String(), nil
 }
 
+// encodeTextBody sends plain ASCII with short lines unchanged as 7bit. Any
+// other text is quoted-printable, which needs no 8BITMIME support and keeps
+// every line within the SMTP line limit.
+func encodeTextBody(text string) (string, string, error) {
+	if sevenBitSafe(text) {
+		return "7bit", text, nil
+	}
+	var encoded strings.Builder
+	writer := quotedprintable.NewWriter(&encoded)
+	if _, err := writer.Write([]byte(text)); err != nil {
+		return "", "", err
+	}
+	if err := writer.Close(); err != nil {
+		return "", "", err
+	}
+	return "quoted-printable", encoded.String(), nil
+}
+
+func sevenBitSafe(text string) bool {
+	if !utf8.ValidString(text) {
+		return false
+	}
+	line := 0
+	for index := 0; index < len(text); index++ {
+		character := text[index]
+		switch {
+		case character == '\n':
+			line = 0
+			continue
+		case character == '\r':
+			if index+1 >= len(text) || text[index+1] != '\n' {
+				return false
+			}
+			continue
+		case character == 0 || character >= 0x80:
+			return false
+		}
+		line++
+		if line > 998 {
+			return false
+		}
+	}
+	return true
+}
+
 func writeMailPart(writer *multipart.Writer, contentType, filename string, data []byte, encoded bool) error {
 	header := textproto.MIMEHeader{}
 	header.Set("Content-Type", contentType)
 	if !encoded {
-		header.Set("Content-Transfer-Encoding", "8bit")
+		encoding, text, err := encodeTextBody(string(data))
+		if err != nil {
+			return err
+		}
+		header.Set("Content-Transfer-Encoding", encoding)
+		data = []byte(text)
 	}
 	if encoded {
 		header.Set("Content-Transfer-Encoding", "base64")
