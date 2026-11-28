@@ -24,10 +24,22 @@ import "../styles/system.css";
 
 const actions: ServiceTokenScope["action"][] = ["read", "create", "update", "delete"];
 
+/** A live token closer than this to its expiry is flagged so it can be replaced in time. */
+const expiringSoonMs = 14 * 24 * 60 * 60 * 1000;
+
+/** Whole days left before a live token expires, or null when it is not expiring soon. */
+function daysUntilExpiry(token: ServiceToken, now = Date.now()): number | null {
+  if (token.revokedAt || !token.active) return null;
+  const remaining = Date.parse(token.expiresAt) - now;
+  if (remaining <= 0 || remaining > expiringSoonMs) return null;
+  return Math.max(1, Math.ceil(remaining / (24 * 60 * 60 * 1000)));
+}
+
 function tokenState(t: Translate, token: ServiceToken): { label: string; tone?: string } {
   if (token.revokedAt) return { label: t("system.tokens.revoked"), tone: "danger" };
   if (Date.parse(token.expiresAt) <= Date.now()) return { label: t("system.tokens.expired"), tone: "warning" };
   if (!token.active) return { label: t("system.tokens.inactive") };
+  if (daysUntilExpiry(token) !== null) return { label: t("system.tokens.expiringSoon"), tone: "warning" };
   return { label: t("system.tokens.active"), tone: "success" };
 }
 
@@ -81,6 +93,7 @@ export function ServiceTokensView() {
                   <th>{t("system.tokens.state")}</th>
                   <th>{t("system.tokens.scopes")}</th>
                   <th>{t("system.tokens.expires")}</th>
+                  <th>{t("system.tokens.lastUsed")}</th>
                   <th>{t("system.tokens.created")}</th>
                 </tr>
               </thead>
@@ -93,6 +106,7 @@ export function ServiceTokensView() {
                       <td><span className="dot" data-tone={state.tone}>{state.label}</span></td>
                       <td className="sys-scope-cell">{[...new Set(item.scopes.map((scope) => names.get(scope.collectionId) ?? scope.collectionId))].join(", ")}</td>
                       <td className="mono">{time(item.expiresAt)}</td>
+                      <td className="mono">{item.lastUsedAt ? time(item.lastUsedAt) : t("system.tokens.neverUsed")}</td>
                       <td className="mono">{time(item.createdAt)}</td>
                     </Row>
                   );
@@ -118,6 +132,7 @@ function TokenPane({ token, names, onClose }: { token: ServiceToken; names: Map<
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const state = tokenState(t, token);
+  const expiringIn = daysUntilExpiry(token);
   const revoke = useMutation({
     mutationFn: () => revokeServiceToken(token.id),
     onSuccess: () => toast(t("system.tokens.revokedToast", { name: token.name })),
@@ -133,10 +148,14 @@ function TokenPane({ token, names, onClose }: { token: ServiceToken; names: Map<
     <div className="pane-form">
       <PaneHeader title={token.name} onClose={onClose} />
       <div className="pane-body">
+        {expiringIn !== null && (
+          <Notice role="note" title={t("system.tokens.expiringTitle", { count: expiringIn })}>{t("system.tokens.expiringText")}</Notice>
+        )}
         <Facts
           items={[
             { label: t("system.tokens.state"), value: <span className="dot" data-tone={state.tone}>{state.label}</span> },
             { label: t("system.tokens.expires"), value: time(token.expiresAt, true) },
+            { label: t("system.tokens.lastUsed"), value: token.lastUsedAt ? time(token.lastUsedAt, true) : t("system.tokens.neverUsed") },
             { label: t("system.tokens.created"), value: time(token.createdAt, true) },
             Boolean(token.revokedAt) && { label: t("system.tokens.revokedAt"), value: time(token.revokedAt!, true) },
             { label: "ID", value: token.id, mono: true, copy: true },

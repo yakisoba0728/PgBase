@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,7 +36,10 @@ type Token struct {
 	ExpiresAt time.Time
 	RevokedAt *time.Time
 	CreatedAt time.Time
-	Scopes    []Scope
+	// LastUsedAt is when the token last authenticated a request, accurate to
+	// usageInterval. Nil when it has not been used since usage tracking began.
+	LastUsedAt *time.Time
+	Scopes     []Scope
 }
 type IssuedToken struct {
 	Token
@@ -48,10 +52,65 @@ type Principal struct {
 type Service struct {
 	pool   *database.Pool
 	secret []byte
+	usage  usageThrottle
 }
 
 func NewService(pool *database.Pool, secret []byte) *Service {
 	return &Service{pool: pool, secret: append([]byte(nil), secret...)}
+}
+
+// usageInterval bounds how often one token's last use is written: at most once
+// per interval per process, and the database row only moves forward by at
+// least this much, so a busy token costs one small write a minute.
+const usageInterval = time.Minute
+
+// maximumTrackedTokens bounds the in-process throttle. Past it the expired
+// entries are dropped, which at worst allows an extra, still-throttled write.
+const maximumTrackedTokens = 4096
+
+type usageThrottle struct {
+	mu   sync.Mutex
+	last map[uuid.UUID]time.Time
+}
+
+// due reports whether id's use should be written now and, if so, claims the
+// slot until usageInterval passes.
+func (u *usageThrottle) due(id uuid.UUID, now time.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if previous, ok := u.last[id]; ok && now.Sub(previous) < usageInterval {
+		return false
+	}
+	if u.last == nil {
+		u.last = make(map[uuid.UUID]time.Time)
+	}
+	if len(u.last) >= maximumTrackedTokens {
+		for key, at := range u.last {
+			if now.Sub(at) >= usageInterval {
+				delete(u.last, key)
+			}
+		}
+		if len(u.last) >= maximumTrackedTokens {
+			clear(u.last)
+		}
+	}
+	u.last[id] = now
+	return true
+}
+
+// recordUse stores the token's last use on its own row. It is best effort:
+// usage is operator information, so a failed write never fails the request.
+// The usage row is separate from the token row, so neither the share lock
+// Authorize takes nor revocation can make this wait or be waited on.
+func (s *Service) recordUse(ctx context.Context, id uuid.UUID) {
+	if !s.usage.due(id, time.Now()) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_, _ = s.pool.Exec(ctx, `insert into pgbase_meta.service_token_usage(token_id,last_used_at) values($1,CURRENT_TIMESTAMP)
+	 on conflict(token_id) do update set last_used_at=excluded.last_used_at
+	 where pgbase_meta.service_token_usage.last_used_at<excluded.last_used_at-make_interval(secs=>$2)`, id, usageInterval.Seconds())
 }
 
 func (s *Service) Issue(ctx context.Context, name string, ttl time.Duration, scopes []Scope) (IssuedToken, error) {
@@ -99,6 +158,7 @@ func (s *Service) Authenticate(ctx context.Context, raw string) (Principal, erro
 		return Principal{}, err
 	}
 	p.Subject = identity.Subject{Kind: identity.Kind("service"), ID: id}
+	s.recordUse(ctx, id)
 	return p, nil
 }
 
@@ -165,8 +225,9 @@ func (s *Service) List(ctx context.Context, options ListOptions) ([]Token, uuid.
 	rows, err := s.pool.Query(ctx, `with listed as (
 		select id,name,active,expires_at,revoked_at,created_at from pgbase_meta.service_tokens
 		`+where+` order by created_at desc,id desc limit 65
-	) select t.id,t.name,t.active,t.expires_at,t.revoked_at,t.created_at,s.collection_id,s.action
-	  from listed t left join pgbase_meta.service_token_scopes s on s.token_id=t.id
+	) select t.id,t.name,t.active,t.expires_at,t.revoked_at,t.created_at,u.last_used_at,s.collection_id,s.action
+	  from listed t left join pgbase_meta.service_token_usage u on u.token_id=t.id
+	  left join pgbase_meta.service_token_scopes s on s.token_id=t.id
 	 order by t.created_at desc,t.id desc,s.collection_id,s.action`, args...)
 	if err != nil {
 		return nil, uuid.Nil, err
@@ -177,7 +238,7 @@ func (s *Service) List(ctx context.Context, options ListOptions) ([]Token, uuid.
 		var v Token
 		var collection *uuid.UUID
 		var action *string
-		if err := rows.Scan(&v.ID, &v.Name, &v.Active, &v.ExpiresAt, &v.RevokedAt, &v.CreatedAt, &collection, &action); err != nil {
+		if err := rows.Scan(&v.ID, &v.Name, &v.Active, &v.ExpiresAt, &v.RevokedAt, &v.CreatedAt, &v.LastUsedAt, &collection, &action); err != nil {
 			return nil, uuid.Nil, err
 		}
 		if len(values) == 0 || values[len(values)-1].ID != v.ID {
