@@ -743,7 +743,9 @@ final class PgBaseClient {
   Map<String, String> _headersForPath(
     String path,
     Map<String, String>? extra,
-  ) => path.startsWith('/api/v1/public/') ? {...?extra} : headersFor(extra);
+  ) => path.startsWith('/api/v1/public/')
+      ? <String, String>{...?extra}
+      : headersFor(extra);
 
   Future<UserSession> _authenticate(
     String path,

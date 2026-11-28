@@ -406,9 +406,7 @@ final class RealtimeService {
     final token = _client.auth.token;
     if (token == null || token.isEmpty) return 'guest';
     final record = _client.auth.record;
-    return record == null
-        ? 'token:$token'
-        : 'user:${record.id}';
+    return record == null ? 'token:$token' : 'user:${record.id}';
   }
 
   void _newReadiness() {

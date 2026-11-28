@@ -269,15 +269,15 @@ final class Records {
           const PgBaseProtocolError('unsupported_record_scope'),
         )
       : recordEvents(
-    _client,
-    collection,
-    lastEventId: lastEventId,
-    fields: fields,
-    cancellation: cancellation,
-    maxReconnects: maxReconnects,
-    reconnectDelay: reconnectDelay,
-    healthySession: healthySession,
-  );
+          _client,
+          collection,
+          lastEventId: lastEventId,
+          fields: fields,
+          cancellation: cancellation,
+          maxReconnects: maxReconnects,
+          reconnectDelay: reconnectDelay,
+          healthySession: healthySession,
+        );
 
   String _path(String id) => '$_base/${Uri.encodeComponent(id)}';
 }
