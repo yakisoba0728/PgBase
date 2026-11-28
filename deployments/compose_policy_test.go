@@ -13,6 +13,16 @@ import (
 // never land while pgBase is still inside its own bounded drain.
 const ComposeStopGraceMargin = 5 * time.Second
 
+// The console's origin must name the published port, so the Compose default
+// for PGBASE_PUBLIC_URL follows PGBASE_HTTP_PORT instead of repeating 8090.
+func TestComposePublicURLDefaultFollowsTheHTTPPort(t *testing.T) {
+	compose := readFile(t, "docker-compose.yml")
+	const want = "PGBASE_PUBLIC_URL: ${PGBASE_PUBLIC_URL:-http://127.0.0.1:${PGBASE_HTTP_PORT:-8090}}"
+	if !strings.Contains(compose, want) {
+		t.Fatalf("docker-compose.yml is missing %q", want)
+	}
+}
+
 func TestComposeShutdownGraceUsesOneConfigurableDefault(t *testing.T) {
 	compose := readFile(t, "docker-compose.yml")
 	want := []string{

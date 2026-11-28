@@ -404,7 +404,9 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			invalid = true
 			continue
 		}
-		configured[origin] = struct{}{}
+		// Both sides are compared in the form browsers serialize an Origin, so
+		// a configured mixed-case host or default port still matches.
+		configured[canonicalOriginString(origin)] = struct{}{}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -417,7 +419,7 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "cors_forbidden", Message: "Origin is not allowed"})
 			return
 		}
-		if _, ok := configured[origin]; !ok {
+		if _, ok := configured[canonicalOriginString(origin)]; !ok {
 			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 				writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "cors_forbidden", Message: "Origin is not allowed"})
 				return

@@ -126,10 +126,10 @@ The production binary reads configuration from environment variables:
 | `PGBASE_HTTP_ADDRESS` | Listener address; default `127.0.0.1:8090`. A reverse-proxy deployment may bind a private or wildcard backend address explicitly. |
 | `PGBASE_PUBLIC_DIR` | Optional absolute directory of a user static site. PgBase resolves it at startup and refuses a missing, non-directory, or unresolved path. |
 | `PGBASE_PUBLIC_SPA_FALLBACK` | Boolean; default `false`. When enabled with `PGBASE_PUBLIC_DIR`, navigation-shaped missing paths serve `index.html`; missing asset-shaped paths remain 404. `/api`, `/admin`, health, metrics, and registered custom routes keep precedence. |
-| `PGBASE_PUBLIC_URL` | Exact external `http` or `https` origin, with no path, query, fragment, credentials, or wildcard. Plain HTTP is accepted only for loopback hosts; use HTTPS for every non-loopback public URL. Set it in production. |
+| `PGBASE_PUBLIC_URL` | Exact external `http` or `https` origin, with no path, query, fragment, credentials, or wildcard. Plain HTTP is accepted only for loopback hosts; use HTTPS for every non-loopback public URL. The host is compared case-insensitively and a default port (`:443` for HTTPS, `:80` for HTTP) is dropped, as browsers do. Set it in production. |
 | `PGBASE_AUTO_MIGRATE` | Boolean; default `false`. Use `true` only for the bundled development Compose path. |
 | `PGBASE_TRUSTED_PROXIES` | Comma-separated, masked CIDR prefixes for proxies allowed to supply forwarded scheme/address data. Empty by default. |
-| `PGBASE_CORS_ALLOWED_ORIGINS` | Comma-separated exact `http`/`https` origins. Wildcards are rejected. Leave empty for same-origin administration. |
+| `PGBASE_CORS_ALLOWED_ORIGINS` | Comma-separated exact `http`/`https` origins, stored with a lowercase host and without a default port so they match the browser's `Origin`. Wildcards are rejected. Leave empty for same-origin administration. |
 | `PGBASE_ADMIN_SESSION_TTL` | Go duration; positive and no greater than `12h`; default `12h`. |
 | `PGBASE_STATEMENT_TIMEOUT` | Go duration; default `5s`. Applies to ordinary request and diagnostic SQL. System migrations and approved collection DDL disable this statement limit locally so large schema work can finish; they retain a 5-second lock-acquisition timeout and remain cancelable through the command/request context. |
 | `PGBASE_SCHEMA_APPLY_TIMEOUT` | Go duration; default `10m`. Bounds the administrator schema-apply HTTP route without widening ordinary request deadlines. |

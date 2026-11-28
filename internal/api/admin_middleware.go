@@ -216,7 +216,10 @@ func sameOrigin(r *http.Request, publicURL *url.URL, trustedProxies []netip.Pref
 		expectedScheme = publicURL.Scheme
 		expectedHost = publicURL.Host
 	}
-	return strings.EqualFold(presented.Scheme, expectedScheme) && strings.EqualFold(presented.Host, expectedHost)
+	// Browsers omit a default port from Origin, so an explicit :443 or :80
+	// on either side must not make the same origin compare unequal.
+	return strings.EqualFold(presented.Scheme, expectedScheme) &&
+		canonicalAuthority(presented.Scheme, presented.Host) == canonicalAuthority(expectedScheme, expectedHost)
 }
 
 func secureAdminCookie(r *http.Request, publicURL *url.URL, trustedProxies []netip.Prefix) bool {

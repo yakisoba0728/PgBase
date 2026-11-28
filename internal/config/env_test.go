@@ -211,6 +211,28 @@ func TestLoadEnvParsesConfiguredValues(t *testing.T) {
 	}
 }
 
+func TestLoadEnvCanonicalizesOrigins(t *testing.T) {
+	env := map[string]string{
+		"PGBASE_DATABASE_URL":         "postgresql://postgres:postgres@localhost/pgbase",
+		"PGBASE_TOKEN_SECRET":         base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		"PGBASE_PUBLIC_URL":           "https://PgBase.Example.com:443",
+		"PGBASE_CORS_ALLOWED_ORIGINS": "https://App.example.com:443,http://localhost:80",
+	}
+	opts, err := LoadEnv(func(key string) (string, bool) {
+		value, ok := env[key]
+		return value, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opts.PublicURL.String(); got != "https://pgbase.example.com" {
+		t.Fatalf("PublicURL = %q", got)
+	}
+	if got := opts.CORSAllowedOrigins; len(got) != 2 || got[0] != "https://app.example.com" || got[1] != "http://localhost" {
+		t.Fatalf("CORSAllowedOrigins = %#v", got)
+	}
+}
+
 func TestLoadEnvEnforcesRemoteDatabaseTransportUnlessExplicitlyOptedOut(t *testing.T) {
 	for _, testCase := range []struct {
 		name          string

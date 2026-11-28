@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yakisoba0728/PgBase/internal/api"
 	"github.com/yakisoba0728/PgBase/pgbase"
 )
 
@@ -270,5 +271,7 @@ func parseOrigin(raw string) (*url.URL, error) {
 	if strings.Contains(parsed.Host, "*") {
 		return nil, fmt.Errorf("must not contain a wildcard")
 	}
-	return parsed, nil
+	// Browsers send a lowercase host without the default port, so a value
+	// such as https://Host.example:443 is stored as https://host.example.
+	return api.CanonicalOrigin(parsed), nil
 }

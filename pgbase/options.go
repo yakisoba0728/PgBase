@@ -170,9 +170,17 @@ func (o Options) Normalized() (Options, error) {
 	if err := validateOptions(o); err != nil {
 		return Options{}, err
 	}
-	if o.PublicURL != nil {
-		publicURL := *o.PublicURL
-		o.PublicURL = &publicURL
+	// Store origins the way browsers serialize them (lowercase host, no
+	// default port), so a configured https://Host:443 still matches the
+	// Origin header every admin mutation and CORS request is checked against.
+	o.PublicURL = api.CanonicalOrigin(o.PublicURL)
+	if o.CORSAllowedOrigins != nil {
+		origins := make([]string, len(o.CORSAllowedOrigins))
+		for i, origin := range o.CORSAllowedOrigins {
+			parsed, _ := url.Parse(origin) // validateOptions has accepted it
+			origins[i] = api.CanonicalOrigin(parsed).String()
+		}
+		o.CORSAllowedOrigins = origins
 	}
 	for _, hook := range o.MutationHooks {
 		if hook == nil {
