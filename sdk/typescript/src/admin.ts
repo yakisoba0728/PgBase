@@ -62,7 +62,7 @@ export type BackupStorageUpdate = Omit<BackupStorageSettings, "secretConfigured"
 export type AppleClientSecretInput = { clientId: string; teamId: string; keyId: string; privateKey: string; duration: number };
 export type AdministratorAccount = { id: string; email: string; active: boolean; createdAt: string; updatedAt: string };
 export type AdministratorAccountPage = { items: AdministratorAccount[]; nextAfter?: string };
-export type BackupEntry = { id: string; createdAt: string; size: number; postgresqlMajor: number; sha256?: string; storageFormat?: string };
+export type BackupEntry = { id: string; createdAt: string; size: number; postgresqlMajor: number; sha256?: string; storageFormat?: string; importedAt?: string };
 export type BackupJob = { id: string; operation: "create" | "restore"; backupId: string; status: "running" | "completed" | "failed"; phase: string; error?: string; createdAt: string; updatedAt: string };
 
 export class AdminAPIError extends Error {

@@ -7,7 +7,7 @@ The official stock image includes pinned PostgreSQL 16, 17 and 18 `pg_dump`/`pg_
 
 PgBase can retain backup archives in an S3-compatible bucket while keeping job receipts, restore activation state, and temporary work in the private local backup directory.
 
-Retention counts all archives in the selected repository, including manual, uploaded, and scheduled backups; it does not reserve manual archives. One value applies, in this order:
+Retention counts all archives in the selected repository, including manual, uploaded, and scheduled backups; it does not reserve manual archives. Pruning removes the archives that entered the repository earliest. An uploaded archive enters at its upload time, recorded as `importedAt` in the backup list, while `createdAt` keeps its original backup time; uploading an old archive to restore it therefore does not make it the next archive pruned. Archives published before this field existed are ordered by `createdAt`. One value applies, in this order:
 
 1. **Keep** in the Settings page backups section (`backups.keep`), when it is greater than `0`.
 2. Otherwise **Backups to keep** on the Backup storage page. `PGBASE_BACKUPS_RETENTION` only seeds that value when the storage settings row is first created; later changes to the variable have no effect. `0` there keeps every archive.

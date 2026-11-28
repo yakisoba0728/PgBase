@@ -356,6 +356,7 @@ export type BackupEntry = {
     postgresqlMajor: number;
     sha256?: string;
     storageFormat?: string;
+    importedAt?: string;
 };
 export type BackupJob = {
     id: string;
