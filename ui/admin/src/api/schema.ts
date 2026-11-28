@@ -1,4 +1,4 @@
-import { request } from "./http";
+import { request, requestBlob } from "./http";
 import type {
   ApplyIdentity,
   CollectionPlan,
@@ -88,6 +88,15 @@ export interface CollectionScaffolds {
 
 export function exportSchema(signal?: AbortSignal): Promise<SchemaDocument> {
   return request("GET", "/api/admin/schema/export", { signal });
+}
+
+/** Client type declarations generated from the whole live schema (internal/schematypes). */
+export type SchemaTypesLanguage = "ts" | "dart";
+
+export const schemaTypesFileName: Record<SchemaTypesLanguage, string> = { ts: "pgbase-types.ts", dart: "pgbase_types.dart" };
+
+export function downloadSchemaTypes(lang: SchemaTypesLanguage, signal?: AbortSignal): Promise<Blob> {
+  return requestBlob("/api/admin/schema/types", { query: { lang }, signal });
 }
 
 export interface SchemaImportPreview {

@@ -10,6 +10,9 @@ export const devtoolsKo: Record<keyof typeof devtoolsEn, string> = {
   "devtools.export.authKept": "인증 설정({count}개)은 항상 포함됩니다.",
   "devtools.export.document": "스키마 문서",
   "devtools.export.size": "{lines}줄",
+  "devtools.export.typesTs": "TypeScript 타입",
+  "devtools.export.typesDart": "Dart 타입",
+  "devtools.export.typesHint": "현재 스키마 전체에서 생성한 SDK용 레코드 타입",
 
   "devtools.import.tab": "가져오기",
   "devtools.import.document": "가져올 문서",
