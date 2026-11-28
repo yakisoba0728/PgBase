@@ -137,15 +137,18 @@ func TestTransferDeadlineGivesTheFinalResponseAFreshWriteWindow(t *testing.T) {
 	}
 }
 
-func TestTransferDeadlineRefusesWhenTheConnectionDeadlineCannotBeSet(t *testing.T) {
-	called := false
+// A writer that cannot move connection deadlines, such as an embedder's test
+// recorder, has no server timeout to lift, so the transfer is still served.
+func TestTransferDeadlineServesWritersWithoutDeadlineControl(t *testing.T) {
+	var bounded bool
 	response := httptest.NewRecorder()
-	applyDeadline(deadlineTransfer, time.Second, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).
-		ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/files/id", nil))
-	if called || response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("called=%t status=%d", called, response.Code)
+	applyDeadline(deadlineTransfer, time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, bounded = r.Context().Deadline()
+		w.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/files/id", nil))
+	if response.Code != http.StatusNoContent || !bounded {
+		t.Fatalf("status=%d bounded=%t", response.Code, bounded)
 	}
-	assertErrorCode(t, response.Body.Bytes(), "transfer_unavailable")
 }
 
 func TestPublicStaticFilesRunUnderTheTransferDeadline(t *testing.T) {

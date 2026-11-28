@@ -81,15 +81,16 @@ func applyTransferDeadline(idle, maximum time.Duration, next http.Handler) http.
 		limit, _ := ctx.Deadline()
 		clock := transferClock{idle: idle, limit: limit.Add(responseMargin)}
 		controller := http.NewResponseController(w)
+		// Unlike schema apply, a transfer has nothing to protect by refusing:
+		// a writer that cannot move deadlines (an embedder's test recorder or
+		// a wrapper without Unwrap) has no server timeouts this policy could
+		// lift, so the request is served as it was before the policy existed.
 		if err := controller.SetWriteDeadline(clock.next()); err != nil {
-			writeDeadlineUnavailable(w, r, "transfer_unavailable", "Transfer is unavailable")
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-			if err := controller.SetReadDeadline(clock.next()); err != nil {
-				writeDeadlineUnavailable(w, r, "transfer_unavailable", "Transfer is unavailable")
-				return
-			}
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 &&
+			controller.SetReadDeadline(clock.next()) == nil {
 			r.Body = &transferBody{ReadCloser: r.Body, controller: controller, clock: clock}
 		}
 		writer := &transferWriter{ResponseWriter: w, controller: controller, clock: clock}
