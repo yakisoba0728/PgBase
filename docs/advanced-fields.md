@@ -64,7 +64,9 @@ All four logical types and their options round-trip through catalog responses an
 
 Numeric fields accept `field+` and `field-` mutation keys. Select and relation
 fields accept `field+` (append), `+field` (prepend), and `field-` (remove).
-Bigint/numeric operands retain their exact decimal-string transport; relation
+Removing the current value of a single select or single relation clears the
+field to `null`, as an explicit `null` would; a required field then reports
+`required`. Bigint/numeric operands retain their exact decimal-string transport; relation
 writes retain duplicate rejection and target authorization. File modifiers use
 the multipart batch attachment lifecycle rather than direct JSON file values.
 PgBase does not accept a text `:autogenerate` write key; absent-on-create is the

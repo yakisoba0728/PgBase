@@ -132,3 +132,50 @@ func TestSelectRelationAndMixedDirectModifiersUseStoredPreimage(t *testing.T) {
 		t.Fatalf("failed modifier changed record: %#v err=%v", got.Data, err)
 	}
 }
+
+func TestRemoveModifierClearsSingleRelationAndSelect(t *testing.T) {
+	_, schemas, records, principal := newRecordOperationsTest(t)
+	ctx := recordOperationsTestContext(t)
+	apply := func(input schema.CreateCollectionInput) {
+		t.Helper()
+		change := schema.NewCreateChange(input)
+		plan, err := schemas.Preview(ctx, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := schemas.Apply(ctx, schema.LegacyApply(change, plan, principal.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(schema.CreateCollectionInput{Name: "clear_people", Fields: []schema.FieldInput{{Name: "name", Type: schema.TypeText}}})
+	apply(schema.CreateCollectionInput{Name: "clear_items", Fields: []schema.FieldInput{
+		{Name: "status", Type: schema.TypeText, Options: &schema.FieldOptions{AllowedValues: []string{"a", "b"}}},
+		{Name: "phase", Type: schema.TypeText, Required: true, Options: &schema.FieldOptions{AllowedValues: []string{"a", "b"}}},
+		{Name: "author", Type: schema.TypeRelation, Relation: &schema.RelationInput{TargetCollection: "clear_people", Cardinality: schema.RelationSingle, OnDelete: schema.RelationSetNull}},
+	}})
+	person, err := records.Create(ctx, CreateRequest{Principal: principal, RequestID: "clear-person", Collection: "clear_people", Input: map[string]json.RawMessage{"name": json.RawMessage(`"ada"`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	author, _ := json.Marshal(person.Record.Data["id"])
+	created, err := records.Create(ctx, CreateRequest{Principal: principal, RequestID: "clear-item", Collection: "clear_items", Input: map[string]json.RawMessage{
+		"status": json.RawMessage(`"b"`), "phase": json.RawMessage(`"a"`), "author": author,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.MustParse(created.Record.Data["id"].(string))
+	updated, err := records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "clear-item-remove", Collection: "clear_items", ID: id, Input: map[string]json.RawMessage{
+		"status-": json.RawMessage(`"b"`), "author-": author,
+	}})
+	if err != nil {
+		t.Fatalf("remove the only single values = %v", err)
+	}
+	if updated.Record.Data["status"] != nil || updated.Record.Data["author"] != nil {
+		t.Fatalf("after remove status=%#v author=%#v, want both cleared", updated.Record.Data["status"], updated.Record.Data["author"])
+	}
+	_, err = records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "clear-item-required", Collection: "clear_items", ID: id, Input: map[string]json.RawMessage{
+		"phase-": json.RawMessage(`"a"`),
+	}})
+	assertQueryValidation(t, err, "phase", "required")
+}

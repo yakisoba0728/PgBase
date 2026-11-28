@@ -105,3 +105,38 @@ func TestResolveInputModifiersPreservesExactNumericTransport(t *testing.T) {
 		}
 	}
 }
+
+// Removing the only value of a single select or single relation clears the
+// field with null, as PocketBase unsets it, instead of producing "" that no
+// select allows and no relation identity resolves.
+func TestResolveInputModifiersRemoveClearsSingleValueFields(t *testing.T) {
+	collection := schema.Collection{TableName: "items", Fields: []schema.Field{
+		{Name: "single", ColumnName: "single", Type: schema.TypeText, Options: schema.FieldOptions{AllowedValues: []string{"a", "b"}}},
+		{Name: "author", ColumnName: "author", Type: schema.TypeRelation, Relation: &schema.RelationSpec{Cardinality: schema.RelationSingle}},
+		{Name: "tags", ColumnName: "tags", Type: schema.TypeRelation, Relation: &schema.RelationSpec{Cardinality: schema.RelationMultiple}},
+	}}
+	resolved, err := resolveInputModifiers(collection, map[string]json.RawMessage{
+		"single-": json.RawMessage(`"b"`),
+		"author-": json.RawMessage(`"0190f2b4-0000-7000-8000-000000000001"`),
+		"tags-":   json.RawMessage(`["0190f2b4-0000-7000-8000-000000000002"]`),
+	}, map[string]any{"single": "b", "author": "0190f2b4-0000-7000-8000-000000000001", "tags": []any{"0190f2b4-0000-7000-8000-000000000002"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"single": `null`, "author": `null`, "tags": `[]`}
+	for field, encoded := range want {
+		if string(resolved[field]) != encoded {
+			t.Errorf("%s = %s, want %s", field, resolved[field], encoded)
+		}
+	}
+	// A direct assignment removed again resolves to null before the row read,
+	// and a non-required select accepts that.
+	input := map[string]json.RawMessage{"single": json.RawMessage(`"b"`), "single-": json.RawMessage(`"b"`)}
+	resolved, err = resolveInputModifiers(collection, input, map[string]any{"single": "a"})
+	if err != nil || string(resolved["single"]) != `null` {
+		t.Fatalf("direct then remove = %s, %v", resolved["single"], err)
+	}
+	if err := validateModifierInput(collection, input); err != nil {
+		t.Fatalf("direct then remove validation = %v", err)
+	}
+}

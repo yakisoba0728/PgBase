@@ -268,8 +268,12 @@ func modifyStringSelection(field schema.Field, current any, raw json.RawMessage,
 	}
 	existing = uniqueStrings(existing)
 	if field.Type == schema.TypeRelation && field.Relation.Cardinality == schema.RelationSingle || field.Type == schema.TypeText {
+		// An emptied single value clears the field, as PocketBase unsets it. ""
+		// is no allowed select value and resolves to no relation identity;
+		// null takes the codec's ordinary null path, so a required field still
+		// reports required (or relation_min_select).
 		if len(existing) == 0 {
-			return "", nil
+			return nil, nil
 		}
 		return existing[len(existing)-1], nil
 	}
