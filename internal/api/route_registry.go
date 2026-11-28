@@ -24,6 +24,11 @@ const (
 	accessUserSession
 	accessServiceSession
 	accessAnonymous
+	// accessOptionalRealtime resolves the optional administrator, user,
+	// service-token or anonymous identity of a realtime request during
+	// admission, so the rate limiter and storage admission that run after
+	// admission see the caller rather than an anonymous guest.
+	accessOptionalRealtime
 )
 
 // responseMode separates a response the router buffers whole from one it
@@ -169,6 +174,8 @@ func (p accessPolicy) String() string {
 		return "anonymous"
 	case accessUserSession:
 		return "user-session"
+	case accessOptionalRealtime:
+		return "optional-realtime"
 	}
 	return "unknown"
 }
@@ -185,6 +192,8 @@ func (d Dependencies) admit(policy accessPolicy, handler http.Handler) http.Hand
 		return anonymousSessionMiddleware(handler)
 	case accessUserSession:
 		return userSessionMiddleware(d.UserAuth, handler)
+	case accessOptionalRealtime:
+		return optionalRealtimeAdmission(d, handler)
 	case accessSameOrigin:
 		return sameOriginMiddleware(d.PublicURL, d.trustedProxies, handler)
 	case accessAdminSession:

@@ -130,10 +130,10 @@ func realtimeSessionRoutes(dependencies Dependencies) []route {
 		return nil
 	}
 	hub := newRealtimeHub(dependencies)
-	handler := optionalRealtimeAdmission(dependencies, http.HandlerFunc(hub.serve))
+	handler := http.HandlerFunc(hub.serve)
 	return []route{
-		{method: http.MethodGet, pattern: "/api/realtime", access: accessPublic, response: passthrough(), deadline: deadlineDefault, handler: handler},
-		{method: http.MethodPost, pattern: "/api/realtime", access: accessPublic, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCredentialRequestBytes, handler: handler},
+		{method: http.MethodGet, pattern: "/api/realtime", access: accessOptionalRealtime, response: passthrough(), deadline: deadlineDefault, handler: handler},
+		{method: http.MethodPost, pattern: "/api/realtime", access: accessOptionalRealtime, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCredentialRequestBytes, handler: handler},
 	}
 }
 

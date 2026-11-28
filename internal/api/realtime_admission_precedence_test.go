@@ -88,3 +88,22 @@ func TestRealtimeAdmissionPrefersAnExplicitBearerOverTheAdminCookie(t *testing.T
 	}
 }
 
+// The realtime routes resolve their caller during route admission, which runs
+// before the API rate limiter and storage admission, so those see the user,
+// service token or administrator instead of an anonymous guest.
+func TestRealtimeRoutesResolveTheCallerDuringAdmission(t *testing.T) {
+	dependencies := Dependencies{Realtime: &sessionRealtimeStub{}, UserAuth: &stubUserAuth{}, PublicURL: mustURL("http://pgbase.test")}
+	for _, declared := range realtimeSessionRoutes(dependencies) {
+		if declared.access != accessOptionalRealtime {
+			t.Fatalf("%s access = %s, want %s", declared, declared.access, accessOptionalRealtime)
+		}
+	}
+	var actor string
+	handler := dependencies.admit(accessOptionalRealtime, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor = apiRateLimitActor(r.Context())
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), realtimeAdmissionRequest(http.MethodPost, "", "Bearer user-token"))
+	if actor != "user:019551d0-e9c0-7000-8000-000000000101" {
+		t.Fatalf("rate-limit actor = %q, want the bearer's user", actor)
+	}
+}
