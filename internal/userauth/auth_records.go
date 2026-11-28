@@ -597,7 +597,7 @@ func (s *Service) updateAuthRecord(ctx context.Context, collectionID, id uuid.UU
 				return err
 			}
 		}
-		tag, e := tx.Exec(ctx, `update pgbase_meta.users set email=coalesce($3,email),email_visibility=coalesce($4,email_visibility),password_hash=coalesce($5,password_hash),verified=coalesce($6,verified),active=coalesce($7,active),updated_at=current_timestamp where auth_collection_id=$1 and id=$2`, collectionID, id, email, in.EmailVisibility, hash, in.Verified, in.Active)
+		tag, e := tx.Exec(ctx, `update pgbase_meta.users set email=coalesce($3,email),email_visibility=coalesce($4,email_visibility),password_hash=coalesce($5,password_hash),password_enabled=case when $5::text is null then password_enabled else true end,verified=coalesce($6,verified),active=coalesce($7,active),updated_at=current_timestamp where auth_collection_id=$1 and id=$2`, collectionID, id, email, in.EmailVisibility, hash, in.Verified, in.Active)
 		if e != nil {
 			return e
 		}

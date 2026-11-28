@@ -225,7 +225,7 @@ func (s *Service) ChangePassword(ctx context.Context, id uuid.UUID, currentPassw
 			operationErr = ErrInvalidCredentials
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `update pgbase_meta.users set password_hash=$2,updated_at=CURRENT_TIMESTAMP where id=$1`, id, newHash); err != nil {
+		if _, err := tx.Exec(ctx, `update pgbase_meta.users set password_hash=$2,password_enabled=true,updated_at=CURRENT_TIMESTAMP where id=$1`, id, newHash); err != nil {
 			return fmt.Errorf("change user password: %w", err)
 		}
 		_, err = revokeSessionsInTx(ctx, tx, id)

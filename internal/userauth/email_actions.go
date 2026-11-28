@@ -174,8 +174,10 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 		if err != nil || !passwordMatchesPolicy(newPassword, policy) {
 			return ErrValidation
 		}
+		// Writing a real password hash always enables password sign-in, also
+		// for a verified account that was registered through OAuth only.
 		var verified bool
-		if err := tx.QueryRow(ctx, `update pgbase_meta.users set password_hash=$2,updated_at=CURRENT_TIMESTAMP where id=$1 returning verified`, action.userID, newHash).Scan(&verified); err != nil {
+		if err := tx.QueryRow(ctx, `update pgbase_meta.users set password_hash=$2,password_enabled=true,updated_at=CURRENT_TIMESTAMP where id=$1 returning verified`, action.userID, newHash).Scan(&verified); err != nil {
 			return err
 		}
 		if !verified {
@@ -193,8 +195,9 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 // not necessarily the mailbox owner, and could have linked an OAuth identity or
 // enrolled TOTP before the owner reclaimed it. The reset token reached only
 // that mailbox, so its redeemer is the owner: every factor added before this
-// point is dropped and the new password becomes the account's sign-in method.
-// Verified accounts never reach here and keep their links and MFA.
+// point is dropped and the new password becomes the account's sign-in method
+// (ConfirmPasswordReset enables password sign-in for every account). Verified
+// accounts never reach here and keep their links and MFA.
 func resetUnprovenAccountFactorsInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
 	for _, statement := range []string{
 		`delete from pgbase_meta.user_oauth_identities where user_id=$1`,
@@ -202,8 +205,6 @@ func resetUnprovenAccountFactorsInTx(ctx context.Context, tx pgx.Tx, userID uuid
 		`delete from pgbase_meta.user_mfa_challenges where user_id=$1`,
 		`delete from pgbase_meta.user_totp_recovery_codes where user_id=$1`,
 		`delete from pgbase_meta.user_totp_factors where user_id=$1`,
-		// An OAuth-only account would otherwise be left with no sign-in method.
-		`update pgbase_meta.users set password_enabled=true where id=$1 and not password_enabled`,
 	} {
 		if _, err := tx.Exec(ctx, statement, userID); err != nil {
 			return fmt.Errorf("reset unproven account factors: %w", err)
