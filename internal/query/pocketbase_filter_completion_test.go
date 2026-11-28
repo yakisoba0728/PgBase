@@ -90,7 +90,8 @@ func TestPocketBaseJSONPathAndTimeMacroCompile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(statement.SQL, `"payload"#>>'{profile,score}'`) || strings.Contains(statement.SQL, "@tomorrow") {
+	guarded := `(CASE WHEN pg_input_is_valid(("rq_root"."payload"#>>'{profile,score}'),'numeric') THEN ("rq_root"."payload"#>>'{profile,score}')::numeric END)`
+	if !strings.Contains(statement.SQL, guarded) || strings.Contains(statement.SQL, "@tomorrow") {
 		t.Fatalf("sql=%s", statement.SQL)
 	}
 }

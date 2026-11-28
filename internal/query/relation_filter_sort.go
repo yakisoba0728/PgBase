@@ -661,13 +661,18 @@ func jsonPathExpression(column string, path []string, literal filterLiteral) (st
 	}
 	text := "(" + column + "#>>'{" + strings.Join(parts, ",") + "}')"
 	field := schema.Field{Type: schema.TypeText}
+	// A JSON field holds whatever clients wrote, so a value the literal's
+	// type cannot read ("n/a", an object, an array) compares as NULL, like a
+	// missing path, instead of failing the whole statement with 22P02. The
+	// guard is the cast's own input check, so every value that cast before
+	// still casts the same way.
 	switch literal.kind {
 	case filterLiteralNumber:
 		field.Type = schema.TypeNumeric
-		return "(NULLIF(" + text + ",'')::numeric)", field
+		return "(CASE WHEN pg_input_is_valid(" + text + ",'numeric') THEN " + text + "::numeric END)", field
 	case filterLiteralBool:
 		field.Type = schema.TypeBoolean
-		return "(NULLIF(" + text + ",'')::boolean)", field
+		return "(CASE WHEN pg_input_is_valid(" + text + ",'boolean') THEN " + text + "::boolean END)", field
 	default:
 		return text, field
 	}
