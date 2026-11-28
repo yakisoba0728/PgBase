@@ -87,7 +87,7 @@ func readSchemaDocument(name string, streams IO) (schema.SchemaDocument, error) 
 		if err != nil {
 			return schema.SchemaDocument{}, err
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 		source = file
 	}
 	raw, err := io.ReadAll(io.LimitReader(source, maximumSchemaDocumentBytes+1))

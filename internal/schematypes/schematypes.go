@@ -150,10 +150,6 @@ func (s shape) hasField(name string) bool {
 
 func (s shape) readOnly() bool { return s.kind == shapeView }
 
-// profile reports whether values follow the auth profile encoding, where
-// numbers are JSON numbers rather than exact strings.
-func (s shape) profile() bool { return s.kind == shapeRealm }
-
 type model struct {
 	collections []shape
 	realms      []shape
