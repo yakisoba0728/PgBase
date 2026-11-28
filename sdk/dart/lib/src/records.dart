@@ -244,6 +244,7 @@ final class Records {
     CancellationToken? cancellation,
     int maxReconnects = 5,
     Duration reconnectDelay = const Duration(milliseconds: 250),
+    Duration healthySession = defaultHealthySession,
   }) => recordEvents(
     _client,
     collection,
@@ -252,6 +253,7 @@ final class Records {
     cancellation: cancellation,
     maxReconnects: maxReconnects,
     reconnectDelay: reconnectDelay,
+    healthySession: healthySession,
   );
 
   String _path(String id) => '$_base/${Uri.encodeComponent(id)}';

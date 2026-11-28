@@ -229,6 +229,34 @@ test("empty record event streams exhaust the configured reconnect budget", async
   }
 });
 
+test("record event streams that ran their normal lifetime keep the reconnect budget", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => {
+    calls += 1;
+    if (calls > 6) controller.abort();
+    return new Response(new ReadableStream({ pull(stream) { now += 30 * 60_000; stream.close(); } }, { highWaterMark: 0 }));
+  } });
+  const result = await client.records("notes").events({ maxReconnects: 1, reconnectDelayMs: 0, signal: controller.signal }).next();
+  assert.equal(result.done, true);
+  assert.equal(calls, 7);
+});
+
+test("record event cursor checkpoints renew the reconnect budget", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => {
+    calls += 1;
+    if (calls > 4) controller.abort();
+    return new Response(`id: ${calls}\nevent: cursor\ndata: {}\n\n`);
+  } });
+  const result = await client.records("notes").events({ maxReconnects: 1, reconnectDelayMs: 0, signal: controller.signal }).next();
+  assert.equal(result.done, true);
+  assert.equal(calls, 5);
+});
+
 test("record event reconnect policies reject invalid values before connecting", async () => {
   let calls = 0;
   const client = new PgBaseClient("http://pgbase.test", { fetch: async () => { calls += 1; return new Response(""); } });

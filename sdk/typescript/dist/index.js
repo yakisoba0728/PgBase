@@ -4,7 +4,7 @@ export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import { PgBaseError, MFAChallengeError } from "./types.js";
-import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect } from "./sse.js";
+import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect, healthyStreamMs } from "./sse.js";
 export * from "./admin.js";
 import { responseJSON } from "./response.js";
 export { browserAuthStorage } from "./state-storage.js";
@@ -692,8 +692,10 @@ export class Records {
         const deliveredEventIDs = new Set();
         try {
             while (!controller.signal.aborted && generation === this.client.auth.generation) {
+                let establishedAt;
                 try {
                     const response = await this.client._eventStream(this.eventsPath(), lastEventId, controller.signal);
+                    establishedAt = Date.now();
                     for await (const message of parseEventStream(response.body, controller.signal)) {
                         if (generation !== this.client.auth.generation || controller.signal.aborted) {
                             return;
@@ -706,6 +708,8 @@ export class Records {
                         // not expose a matching record to this user.
                         lastEventId = deliveryId;
                         if (message.event === "cursor") {
+                            // An advancing checkpoint shows the server is delivering.
+                            reconnects = 0;
                             continue;
                         }
                         const event = recordEvent(message, deliveryId);
@@ -727,6 +731,9 @@ export class Records {
                     }
                     if (error instanceof PgBaseError && ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired"))
                         throw error;
+                    // A quiet stream that ran its normal lifetime is not a failed attempt.
+                    if (establishedAt !== undefined && Date.now() - establishedAt >= healthyStreamMs)
+                        reconnects = 0;
                     if (reconnects >= maximumReconnects) {
                         throw error;
                     }

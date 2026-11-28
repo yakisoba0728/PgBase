@@ -136,6 +136,64 @@ void main() {
   });
 
   test(
+    'realtime sessions that ran their normal lifetime keep the reconnect budget',
+    () async {
+      final httpClient = _LongLivedStreamClient(sessions: 4, realtime: true);
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test/'),
+        httpClient: httpClient,
+      );
+      final realtime = RealtimeService(
+        client,
+        maxReconnects: 1,
+        reconnectDelay: Duration.zero,
+        healthySession: const Duration(milliseconds: 5),
+      );
+      final statuses = <RealtimeStatus>[];
+      realtime.onStatus(statuses.add);
+      await realtime.subscribe('notes', (_) {});
+      for (
+        var i = 0;
+        i < 200 && realtime.status.state != RealtimeState.stopped;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(httpClient.getCalls, 5);
+      expect(realtime.status.reason, RealtimeStopReason.terminal);
+      expect(
+        statuses
+            .where((status) => status.state == RealtimeState.reconnecting)
+            .map((status) => status.attempt),
+        [1, 1, 1, 1],
+      );
+    },
+  );
+
+  test(
+    'record event streams that ran their normal lifetime keep the reconnect budget',
+    () async {
+      final httpClient = _LongLivedStreamClient(sessions: 4, realtime: false);
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test/'),
+        httpClient: httpClient,
+      );
+      await expectLater(
+        client
+            .records('notes')
+            .events(
+              maxReconnects: 1,
+              reconnectDelay: Duration.zero,
+              healthySession: const Duration(milliseconds: 5),
+            )
+            .toList(),
+        throwsA(isA<PgBaseError>().having((e) => e.status, 'status', 410)),
+      );
+      expect(httpClient.getCalls, 5);
+    },
+  );
+
+  test(
     'malformed optional HTTP error fields retain stable error normalization',
     () async {
       for (final body in <String>[
@@ -1374,6 +1432,37 @@ final class _CleanEofThenTerminalClient extends http.BaseClient {
       http.ByteStream.fromBytes(
         utf8.encode('event: PB_CONNECT\ndata: {"clientId":"eof-test"}\n\n'),
       ),
+      200,
+      headers: const {'content-type': 'text/event-stream'},
+    );
+  }
+}
+
+/// Serves [sessions] streams that stay open past the test's healthy threshold
+/// and end cleanly, then a terminal 410.
+final class _LongLivedStreamClient extends http.BaseClient {
+  _LongLivedStreamClient({required this.sessions, required this.realtime});
+  final int sessions;
+  final bool realtime;
+  var getCalls = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    await request.finalize().drain<void>();
+    if (request.method == 'POST') return _jsonResponse(204, null);
+    getCalls++;
+    if (getCalls > sessions)
+      return _jsonResponse(410, {
+        'error': {'code': 'gone'},
+      });
+    Stream<List<int>> body() async* {
+      if (realtime)
+        yield utf8.encode('event: PB_CONNECT\ndata: {"clientId":"long"}\n\n');
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+    }
+
+    return http.StreamedResponse(
+      http.ByteStream(body()),
       200,
       headers: const {'content-type': 'text/event-stream'},
     );

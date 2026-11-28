@@ -1,7 +1,7 @@
 import type { PgBaseClient } from "./index.js";
 import { PgBaseError } from "./types.js";
 import type { RecordData, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RealtimeStatus } from "./types.js";
-import { parseEventStream, canonicalDeliveryCursor, waitForReconnect } from "./sse.js";
+import { parseEventStream, canonicalDeliveryCursor, waitForReconnect, healthyStreamMs } from "./sse.js";
 
 /** Multiplexes realtime topics over one durable SSE connection. */
 export class RealtimeService {
@@ -208,6 +208,7 @@ export class RealtimeService {
     this.notify({ state: "connecting", attempt: 0 });
     while (!controller.signal.aborted && this.listeners.size) {
       let reconnectError: unknown;
+      let establishedAt: number | undefined;
       try {
         const response = await this.client._eventStream("/api/realtime", this.lastEventId, controller.signal);
         for await (const message of parseEventStream(response.body!, controller.signal)) {
@@ -226,6 +227,7 @@ export class RealtimeService {
             if (controller.signal.aborted) return;
             this.resolveReady?.();
             this.readySettled = true;
+            establishedAt = Date.now();
             this.notify({ state: "connected", attempt: reconnects });
             continue;
           }
@@ -250,6 +252,8 @@ export class RealtimeService {
       if (controller.signal.aborted || this.listeners.size === 0) return;
       this.clientId = undefined;
       if (this.readySettled) this.newReadiness();
+      // A quiet session that ran its normal lifetime is not a failed attempt.
+      if (establishedAt !== undefined && Date.now() - establishedAt >= healthyStreamMs) reconnects = 0;
       if (reconnects >= this.maxReconnects) return this.fail(reconnectError ?? new PgBaseError(0, "realtime_reconnect_exhausted"), "exhausted");
       reconnects += 1;
       this.notify({ state: "reconnecting", attempt: reconnects, source: "transport", error: reconnectError ?? new PgBaseError(0, "realtime_stream_ended") });
