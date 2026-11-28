@@ -8,11 +8,67 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
-var hashedAsset = regexp.MustCompile(`-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$`)
+// documentExtensions name files that keep their URL across deployments even
+// when a bundler emits them, such as pages and manifests, so they are never
+// cached as immutable whatever their name looks like.
+var documentExtensions = map[string]bool{
+	".html": true, ".htm": true, ".json": true, ".xml": true, ".txt": true, ".webmanifest": true,
+}
+
+// immutableAsset reports whether name carries a bundler content hash
+// (app-01234567.js, index-BxQ3k9aZ.css, app.a1b2c3d4.js) and may therefore be
+// cached for a year. Hyphenated words such as terms-of-service.html or
+// apple-touch-icon.png are not hashes: a hash run must contain a digit or a
+// lowercase-to-uppercase transition that ordinary words do not have.
+func immutableAsset(name string) bool {
+	base := path.Base(name)
+	extension := path.Ext(base)
+	if len(extension) < 2 || documentExtensions[strings.ToLower(extension)] || !alphanumeric(extension[1:]) {
+		return false
+	}
+	stem := strings.TrimSuffix(base, extension)
+	for index := 0; index < len(stem); index++ {
+		if (stem[index] == '-' || stem[index] == '.') && contentHash(stem[index+1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func contentHash(run string) bool {
+	if len(run) < 8 {
+		return false
+	}
+	hashLike := false
+	for index := 0; index < len(run); index++ {
+		character := run[index]
+		switch {
+		case character >= '0' && character <= '9':
+			hashLike = true
+		case character >= 'A' && character <= 'Z':
+			if index > 0 && (run[index-1] >= 'a' && run[index-1] <= 'z' || run[index-1] >= '0' && run[index-1] <= '9') {
+				hashLike = true
+			}
+		case character >= 'a' && character <= 'z', character == '_', character == '-':
+		default:
+			return false
+		}
+	}
+	return hashLike
+}
+
+func alphanumeric(value string) bool {
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9') {
+			return false
+		}
+	}
+	return true
+}
 
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
@@ -99,7 +155,7 @@ func (h *Handler) serveNamed(w http.ResponseWriter, r *http.Request, name string
 	// PublicDir is an executable frontend surface. Override the API-safe
 	// default only for a file that was opened beneath the configured root.
 	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
-	if hashedAsset.MatchString(path.Base(name)) {
+	if immutableAsset(name) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
