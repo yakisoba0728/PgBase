@@ -1,5 +1,7 @@
 # pgBase 구현 현황 / TODO
 
+2026-11-29 최신 결과: 2026-11-23 운영 업그레이드(schema 72) 기록 뒤 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`, migration `000073`, schema 73)를 squash 병합했고, #198·#200–#206을 쌓은 통합 [PR #207](https://github.com/yakisoba0728/PgBase/pull/207)에 Dependabot #209–#221의 변경과 이 기록을 더해 rebase 병합한다. #205가 migration `000074`를 넣어 병합 뒤 source는 **schema 74**를 요구한다(stop–migrate–start). 운영은 소유자가 잠시 종료해 두었고 schema 72 그대로다. 배포·릴리스는 하지 않았다. 세부는 [현재 상태](docs/project-status.md) §22를 따른다.
+
 2026-11-23 최신 결과: 운영 `https://pgbase.yaki.kr`을 main `f34fb961`(schema 72)로 업그레이드했다. 서버 코드는 v0.5.0(`66d52205`)과 같고 그 뒤 commit은 문서와 SDK([PR #196](https://github.com/yakisoba0728/PgBase/pull/196))뿐이다. 배포 전 운영은 기록과 달리 2026-11-19에 main `64512f78`(schema 71)로 이미 배포돼 있었고 관리자 4·사용자 2·컬렉션 3·파일 3과 그날의 서버 백업이 있었다. 앱 정지 → DB·파일 백업(`/etc/dokploy/backups/pgbase/20261123T023721Z-schema72-f34fb961`, 서버 안에만 있음) → 격리 PostgreSQL 복원과 새 binary `migrate up`(72/72, 건수 일치) → Dokploy `compose.deploy` deployment `uLGyq2Dr0esFKInD2Vd1T` done → 사후 검증 순서로 진행했고 중단은 약 1분 10초다. 세부는 [현재 상태](docs/project-status.md) §21을 따른다.
 
 2026-11-22 (2차) 최신 결과: 1차 기록 뒤 보안 수정 [PR #184](https://github.com/yakisoba0728/PgBase/pull/184), 성능 개선 [PR #185](https://github.com/yakisoba0728/PgBase/pull/185)–[#189](https://github.com/yakisoba0728/PgBase/pull/189)·[PR #191](https://github.com/yakisoba0728/PgBase/pull/191), 보안 통합 [PR #192](https://github.com/yakisoba0728/PgBase/pull/192), 감사 소유자 결정 항목의 권장 처리 [PR #193](https://github.com/yakisoba0728/PgBase/pull/193)을 squash 병합해 main이 `2dbe772a`이 됐다. #184가 system migration `000072`를 넣어 schema 71 → 72이고 나머지 PR은 migration이 없다. v0.4.0 이후 tag 없이 29 commit 앞서 있다. 2026-11-22 [v0.5.0](https://github.com/yakisoba0728/PgBase/releases/tag/v0.5.0)을 main `66d52205`(schema 72)에서 게시했다([release run 44991601606](https://github.com/yakisoba0728/PgBase/actions/runs/44991601606) gate 통과, Windows self-update는 skip, image `sha256:2ac30ba527671141b63f5e84988025deda72c0b240ec7f07033e4862063eeb37`을 `v0.5.0`·`latest`로 승격, 자산 8개 첨부). 운영은 배포하지 않았고 schema 69 그대로인지 확인하지 않았다. #187 이후 깨졌던 Docker 이미지 build는 #192가 고쳤다. 로컬 블랙박스 QA와 v0.4.0 → schema 72 업그레이드 QA를 했고, 운영에는 배포하지 않았으며 운영 상태도 확인하지 않음. 세부는 [현재 상태](docs/project-status.md) §20과 [다음 작업](docs/next-work.md)을 따른다.
@@ -15,6 +17,24 @@
 2026-11-15 최신 결과: 관리자 UI 개편을 [PR #142](https://github.com/yakisoba0728/PgBase/pull/142)로, 이어서 크기 확대·모션 강화를 [PR #144](https://github.com/yakisoba0728/PgBase/pull/144)로 병합해 main `5cb9ea0d`를 운영에 배포했다(schema 67 그대로, migration 없음). 세부·검증 범위·남은 일은 [현재 상태](docs/project-status.md) §13과 [다음 작업](docs/next-work.md)을 따른다. 아래 문단과 미완료 표시는 당시 이력이다.
 
 2026-11-13 최신 결과: PR #124·#125·#133 병합, main CI·전체 릴리스 gate 통과, v0.3.1 게시와 운영 schema 66 배포 완료. [다음 작업](docs/next-work.md), [운영 준비 보완](docs/production-readiness-2026-11-13.md), [배포 기록](docs/deployment-2026-11-13.md)을 따른다. 아래 미완료 표시는 날짜별 실행 당시의 이력이며 현재 열린 작업으로 합산하지 않는다. 운영 백업 생성/설정은 소유자 요청으로 제외했다. npm/pub.dev 공개는 별도 소유자 결정이다.
+
+## 2026-11-29 — schema 73(PR #199), 통합 PR #207(schema 74)과 Dependabot 통합
+
+main `89373f6f`(schema 72)에서 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)를 squash 병합했고(main `95c0a03a`, schema 73), #207을 rebase 병합한다(schema 74). 세부는 [현재 상태](docs/project-status.md) §22.
+
+- [x] [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`): pending 업로드 partial index 두 개와 ready/pending 분리 count, 쓰기 전용 index 세 개 제거, 캐시된 변형 hit를 읽기 전용 query 하나로, 다운로드 coordination session 재사용(pool당 최대 8), `pool_max_conns` 미지정 시 기본값 `2 x GOMAXPROCS + 8`(최대 64)와 doctor `database_pool_small` 경고. migration `000073`, schema 73. main push CI 통과.
+- [x] [PR #198](https://github.com/yakisoba0728/PgBase/pull/198): Go 1.27.4, golangci-lint v2.15.0, PostgreSQL client 단계는 server major별(16.16·17.12·18.7) 유지, `internal/recordops` 20분 hang의 유력 원인(`TestConcurrentAutogenerateUniqueCandidatesSerializeAndRetry`) 수정과 integration test 시간 제한.
+- [x] [PR #200](https://github.com/yakisoba0728/PgBase/pull/200): client가 끊은 요청을 499로 기록, 요청 로그 prune을 5,000행 batch로·metric 기록, reverse proxy 설정 오류를 process당 한 번 log.
+- [x] [PR #201](https://github.com/yakisoba0728/PgBase/pull/201): OTP 요청·비밀번호 재설정의 계정 존재 timing 차이 제거(메일 대기열), 로그인·OTP 실패 예산을 검사 전에 차감, OAuth 이메일 신뢰 강화와 `docs/public-api.md` 수정.
+- [x] [PR #202](https://github.com/yakisoba0728/PgBase/pull/202): 가려진 relation 대상을 정렬에서 없는 relation처럼 취급. 서비스 토큰 batch 파일 첨부 403은 동작 변경 없이 test로 고정(소유자 결정으로 남김).
+- [x] [PR #203](https://github.com/yakisoba0728/PgBase/pull/203): TypeScript·Dart SDK realtime 구독 묶음 전송, `iterate` 기본 200행.
+- [x] [PR #204](https://github.com/yakisoba0728/PgBase/pull/204): `DateTimeInput`, 휴대폰 logs 요청 칸, jobs 목록 결과 말줄임, UI 전용 Pretendard subset.
+- [x] [PR #206](https://github.com/yakisoba0728/PgBase/pull/206): 변형 경합을 503 `file_busy`로, 호출자별 storage slot 상한 16/64.
+- [x] [PR #205](https://github.com/yakisoba0728/PgBase/pull/205): 예약 job 실행 이력(`pgbase_meta.scheduled_job_runs`, migration `000074`), `GET /api/admin/jobs/{id}/runs`, 관리자 UI 실행 이력.
+- [x] Dependabot 통합: #209–#212(setup-go 7.1.0, sbom-action 0.24.4, codeql-action 4.39.4)는 commit 그대로, #213–#217(tiptap 3.35.0, react-query 5.108.4, react-router 8.5.2, jest-dom 8.0.0, user-event 14.6.13)과 #218–#221(AWS SDK config 1.33.21·credentials 1.21.3·s3 1.116.0, x/net 0.63.0)은 다시 적용해 #207에 실었다. #208(golang 1.27.3)은 #198의 1.27.4가 대신한다. 로컬: `go build`·`go vet`, 관리자 UI typecheck·unit 546·build, `ui/admin` Go test 통과.
+- [x] #207 CI: 첫 실행의 `Go unit` 실패는 `sum.golang.org` `INTERNAL_ERROR`(일시적 네트워크, 코드 무관)였다.
+- [ ] 운영 배포: 하지 않음. 운영은 schema 72이고 소유자가 잠시 종료해 두었다. 올리려면 72 → 74 stop–migrate–start와 배포 전 백업이 필요하다.
+- [ ] 릴리스: v0.5.0(schema 72) 이후 tag 없음.
 
 ## 2026-11-22 (2차) — 보안 수정(PR #184), 성능 개선(PR #185–#189, #191), 보안 통합(PR #192), 감사 결정 항목(PR #193)
 
