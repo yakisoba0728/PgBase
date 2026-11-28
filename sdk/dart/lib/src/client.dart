@@ -76,7 +76,8 @@ final class PgBaseClient {
 
   /// Constructs a pgBase filter expression with safe placeholder values.
   ///
-  /// Placeholders use `{:name}`. Strings, dates, lists, and maps are quoted
+  /// Placeholders use `{:name}`. Strings, dates (as UTC RFC 3339, for example
+  /// `"2026-01-02T03:04:05.000Z"`), lists, and maps are quoted
   /// filter literals, while bool, num, and null remain literal values. A
   /// placeholder absent from [params] is left unchanged so server validation
   /// can report the incomplete expression.
@@ -88,9 +89,9 @@ final class PgBaseClient {
         return value.toString();
       }
       if (value is DateTime) {
-        return jsonEncode(
-          value.toUtc().toIso8601String().replaceFirst('T', ' '),
-        );
+        // RFC 3339 with the "T" separator: the server's timestamp filter
+        // literals require it and reject the space-separated form.
+        return jsonEncode(value.toUtc().toIso8601String());
       }
       if (value is String) return jsonEncode(value);
 

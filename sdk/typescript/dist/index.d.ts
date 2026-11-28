@@ -54,7 +54,8 @@ export declare class PgBaseClient {
     /**
      * Constructs a pgBase filter expression without interpolating values.
      *
-     * Parameters use `{:name}` placeholders.  Strings, dates,
+     * Parameters use `{:name}` placeholders.  Strings, dates (as UTC RFC 3339,
+     * for example `"2026-01-02T03:04:05.000Z"`),
      * arrays, and objects are emitted as quoted filter literals; scalar boolean,
      * number, and null values retain their filter-literal form.  A placeholder
      * without a matching parameter is left unchanged so server validation can

@@ -149,7 +149,7 @@ const client = new PgBaseClient(`http://127.0.0.1:${port}`);
 try {
   const repeated = client.filter('title = {:title} || summary = {:title}', { title: 'quoted "value"\\next\nline' });
   assert.equal(repeated, 'title = "quoted \\"value\\"\\\\next\\nline" || summary = "quoted \\"value\\"\\\\next\\nline"');
-  assert.equal(client.filter('created >= {:when}', { when: new Date('2026-01-02T03:04:05.000Z') }), 'created >= "2026-01-02 03:04:05.000Z"');
+  assert.equal(client.filter('created >= {:when}', { when: new Date('2026-01-02T03:04:05.000Z') }), 'created >= "2026-01-02T03:04:05.000Z"');
   assert.equal(client.filter('flags = {:value}', { value: [true, 'two'] }), 'flags = "[true,\\"two\\"]"');
   assert.equal(client.filter('meta = {:value}', { value: { flag: true } }), 'meta = "{\\"flag\\":true}"');
   assert.equal(client.filter('unset = {:value}', { value: undefined }), 'unset = null');
