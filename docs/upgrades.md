@@ -133,6 +133,26 @@ stop–migrate–start procedure above and require the status line under
 [Current requirement](#upgrade-procedure) (`current=74 latest=74 dirty=false`);
 coming from schema 72, the same `pgbase migrate up` applies 73 first.
 
+## Outbox retention and service token usage (system migration 75)
+
+Migration 75 adds two things:
+
+- `outbox_delivery_delivered_idx`, a partial index over the delivered markers
+  in `pgbase_meta.outbox_delivery`. The realtime worker uses it to prune
+  delivered `record_outbox` rows once they have left the replay window and are
+  older than `Operations.RealtimeOutboxRetention` (7 days by default; see
+  [Realtime](realtime.md#outbox-retention)).
+- `pgbase_meta.service_token_usage`, an empty table that records when each
+  service token was last used.
+
+The index build reads every delivered marker and blocks writes to
+`outbox_delivery` (and so record mutations) while it runs. Before this
+version, delivered history was never removed, so size the maintenance window
+for the history you have. A few million markers take seconds. After the
+upgrade, the server removes the backlog in bounded batches, and the first
+passes can take a while on a large history. Follow the standard
+stop–migrate–start procedure above.
+
 ## Image decoding memory
 
 Decoding an uploaded image for its thumbnail, and rendering a variant, now
