@@ -20,6 +20,9 @@ void client.realm("members").oauthComplete("github", "state", "code", { codeVeri
 void client.disableTOTP("password", "123456", new AbortController().signal);
 const fileBytes: Promise<Blob> = client.files("notes", "one").download("file", "token", "thumbnail", new AbortController().signal);
 void fileBytes;
+void client.records<{ title: string }>("posts", { scope: "public" }).list();
+void client.batch([], { scope: "public", fields: "id" });
+void client.batchMultipart([], {}, { scope: "public", signal: new AbortController().signal });
 declare const adminClient: PgBaseAdminClient;
 const administratorPage: Promise<AdministratorAccountPage> = adminClient.administratorAccounts({ limit: 25, after: "id" });
 const schemaImportReceipt: Promise<SchemaImportResult> = adminClient.schemaImportOperation("id");

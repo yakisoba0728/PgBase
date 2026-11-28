@@ -345,6 +345,52 @@ test("MFA challenges keep the response metadata", async () => {
   }
 });
 
+test("public record scope uses the anonymous routes without the bearer", async () => {
+  const calls = [];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    calls.push({ method: init.method ?? "GET", url: new URL(url), authorization: init.headers.get("Authorization"), body: init.body });
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    if (new URL(url).pathname.endsWith("/batch")) return Response.json({ results: [] });
+    return Response.json(new URL(url).pathname.endsWith("/records") && !init.method ? { items: [] } : { id: "p1" }, { headers: { ETag: '"pgb1.e"' } });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const posts = client.records("posts", { scope: "public" });
+  assert.equal(posts.scope, "public");
+  await posts.list({ filter: "published = true" });
+  await posts.get("p1", { expand: "author" });
+  await posts.create({ title: "hello" }, "idempotency-key-0001");
+  await posts.update("p1", { title: "again" }, '"pgb1.e"');
+  await posts.remove("p1", '"pgb1.e"');
+  await client.batch([], { scope: "public" });
+  await client.batchRequests([], { scope: "public", fields: "id" });
+  await client.batchMultipart([{ method: "POST", url: "/api/v1/collections/posts/records", body: { cover: { $file: "cover" } } }], { cover: { blob: new Blob(["x"]), filename: "cover.png" } }, { scope: "public" });
+  assert.deepEqual(calls.map(({ method, url }) => `${method} ${url.pathname}`), [
+    "GET /api/v1/public/collections/posts/records",
+    "GET /api/v1/public/collections/posts/records/p1",
+    "POST /api/v1/public/collections/posts/records",
+    "PATCH /api/v1/public/collections/posts/records/p1",
+    "DELETE /api/v1/public/collections/posts/records/p1",
+    "POST /api/v1/public/collections/batch",
+    "POST /api/v1/public/collections/batch",
+    "POST /api/v1/public/collections/batch",
+  ]);
+  assert.deepEqual(calls.map(({ authorization }) => authorization), Array(8).fill(null));
+  assert.deepEqual([...calls.at(-1).body.keys()], ["requests", "cover"]);
+  assert.equal(calls[1].url.searchParams.get("expand"), "author");
+
+  // The default scope and an explicit user scope keep the user routes and bearer.
+  calls.length = 0;
+  await client.records("posts").list();
+  await client.records("posts", { scope: "user" }).get("p1");
+  await client.batch([]);
+  await client.batchMultipart([], {}, new AbortController().signal);
+  assert.deepEqual(calls.map(({ url }) => url.pathname), ["/api/v1/user/collections/posts/records", "/api/v1/user/collections/posts/records/p1", "/api/v1/user/collections/batch", "/api/v1/user/collections/batch"]);
+  assert.deepEqual(calls.map(({ authorization }) => authorization), Array(4).fill("Bearer user-token"));
+
+  await assert.rejects(posts.events().next(), { code: "unsupported_record_scope" });
+  assert.throws(() => client.records("posts", { scope: "service" }), { code: "invalid_record_scope" });
+});
+
 test("file downloads send the bearer and return the bytes", async () => {
   const calls = [];
   let busy = false;

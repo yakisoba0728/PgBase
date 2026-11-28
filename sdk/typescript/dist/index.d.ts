@@ -3,7 +3,7 @@ export * from "./auth-store.js";
 export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
-import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions } from "./types.js";
+import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
 import type { UserSession, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
 export * from "./admin.js";
 export { browserAuthStorage } from "./state-storage.js";
@@ -58,7 +58,8 @@ export declare class PgBaseClient {
      * failure (where the change may have committed) clears it.
      */
     private clearAfter;
-    records<T extends RecordData = RecordData>(collection: string): Records<T>;
+    /** `{ scope: "public" }` uses the anonymous record routes without the bearer. */
+    records<T extends RecordData = RecordData>(collection: string, options?: RecordsOptions): Records<T>;
     /**
      * Constructs a pgBase filter expression without interpolating values.
      *
@@ -76,7 +77,11 @@ export declare class PgBaseClient {
     batchRequests<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], options?: BatchOptions | AbortSignal, signal?: AbortSignal): Promise<{
         results: BatchHTTPResult<T>[];
     }>;
-    batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string, BatchFilePart>, signal?: AbortSignal): Promise<{
+    /** The `requests` part is always sent before the file parts, as anonymous batches require. */
+    batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string, BatchFilePart>, options?: AbortSignal | {
+        signal?: AbortSignal;
+        scope?: RecordScope;
+    }): Promise<{
         results: BatchHTTPResult<T>[];
     }>;
     files(collection: string, recordID: string): Files;
@@ -150,7 +155,8 @@ export declare class OAuthCallbackError extends Error {
 export declare class Records<T extends RecordData> {
     private readonly client;
     private readonly collection;
-    constructor(client: PgBaseClient, collection: string);
+    readonly scope: RecordScope;
+    constructor(client: PgBaseClient, collection: string, scope?: RecordScope);
     list(query?: Query, signal?: AbortSignal): Promise<RecordPage<T>>;
     /** Returns the complete { items, nextCursor? } JSON envelope without parsing numbers. */
     listJSON(query?: Query, signal?: AbortSignal): Promise<string>;

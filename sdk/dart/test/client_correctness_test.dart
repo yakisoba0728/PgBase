@@ -121,6 +121,82 @@ void main() {
     }
   });
 
+  test('public record scope uses the anonymous routes without the bearer', () async {
+    final requests = <http.Request>[];
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient((request) async {
+        requests.add(request);
+        final body = request.url.path.endsWith('/batch')
+            ? '{"results":[]}'
+            : request.method == 'GET' && request.url.path.endsWith('/records')
+            ? '{"items":[]}'
+            : '{"id":"p1"}';
+        return http.Response(
+          body,
+          200,
+          headers: const {
+            'content-type': 'application/json',
+            'etag': '"pgb1.e"',
+          },
+        );
+      }),
+      auth: AuthStore(initialToken: 'user-token'),
+    );
+    final posts = client.records('posts', scope: RecordScope.public);
+    await posts.list();
+    await posts.get('p1', expand: 'author');
+    await posts.create(JsonObject({}), 'idempotency-key-0001');
+    await client.batch(const [], scope: RecordScope.public);
+    await client.batchMultipart(
+      JsonObject({'requests': JsonArray(const [])}),
+      {
+        'cover': UploadSource(
+          open: () => Stream.value(utf8.encode('x')),
+          length: 1,
+          filename: 'cover.png',
+        ),
+      },
+      scope: RecordScope.public,
+    );
+    expect(requests.map((request) => '${request.method} ${request.url.path}'), [
+      'GET /api/v1/public/collections/posts/records',
+      'GET /api/v1/public/collections/posts/records/p1',
+      'POST /api/v1/public/collections/posts/records',
+      'POST /api/v1/public/collections/batch',
+      'POST /api/v1/public/collections/batch',
+    ]);
+    for (final request in requests) {
+      expect(request.headers.containsKey('authorization'), isFalse);
+    }
+    final multipart = requests.last.body;
+    expect(
+      multipart.indexOf('name="requests"'),
+      lessThan(multipart.indexOf('name="cover"')),
+    );
+
+    requests.clear();
+    await client.records('posts').list();
+    await client.batch(const []);
+    expect(requests.map((request) => request.url.path), [
+      '/api/v1/user/collections/posts/records',
+      '/api/v1/user/collections/batch',
+    ]);
+    for (final request in requests) {
+      expect(request.headers['authorization'], 'Bearer user-token');
+    }
+    await expectLater(
+      posts.events().toList(),
+      throwsA(
+        isA<PgBaseProtocolError>().having(
+          (error) => error.code,
+          'code',
+          'unsupported_record_scope',
+        ),
+      ),
+    );
+  });
+
   test('single-record reads send expand with the projection', () async {
     final urls = <Uri>[];
     final client = PgBaseClient(

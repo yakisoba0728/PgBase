@@ -66,6 +66,12 @@ queued behind an in-flight one share one subscription replacement request. If
 that shared request fails, each call is retried alone, so only the denied call
 fails.
 
+`client.records(name, scope: RecordScope.public)` uses the anonymous
+`/api/v1/public/collections/...` routes without the bearer, for a signed-out
+visitor reading or writing a collection that opted in to anonymous access;
+`batch`, `batchRequests`, `batchHttpRequests` and `batchMultipart` take the same
+`scope`. Record event streams stay user-only; guests use `realtime.subscribe`.
+
 `records(name).get(id, expand: 'author')` and `getWithEtag` embed relations on a
 single-record read the same way `Query.expand` does for `list` and `iterate`.
 

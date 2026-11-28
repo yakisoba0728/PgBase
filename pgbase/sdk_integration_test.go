@@ -122,6 +122,58 @@ if (revoked.status !== 401) throw new Error("realm logout did not revoke session
 	}
 }
 
+// TestSDKAnonymousRecordScopeHTTPConformance runs the packaged TypeScript SDK's
+// public record scope against the live anonymous routes, signed out and while a
+// user is signed in (the scope must not send that user's bearer).
+func TestSDKAnonymousRecordScopeHTTPConformance(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Fatalf("node is required for SDK conformance: %v", err)
+	}
+	app := newPublicUsersAppOptions(t, true, func(options *Options) { options.Files = FileOptions{Driver: "local", LocalDirectory: t.TempDir()} })
+	adminCookie, csrf := setupPublicUsersAdministrator(t, app)
+	headers := map[string]string{"X-PgBase-CSRF": csrf}
+	for _, name := range []string{"sdk_anon_posts", "sdk_anon_closed"} {
+		planAndApplySchemaChange(t, app, adminCookie, csrf, map[string]any{"operation": "create", "name": name, "fields": []map[string]any{{"name": "title", "type": "text"}}}, 201, nil)
+	}
+	assertPublicUsersStatus(t, publicUsersRequest(t, app, "PUT", "/api/admin/collections/sdk_anon_posts/user-access", map[string]any{"enabled": true}, "", adminCookie, headers), 200)
+	allow := map[string]any{"op": "allow"}
+	rules := map[string]any{"rules": map[string]any{"list": allow, "view": allow, "create": allow, "update": allow, "delete": allow}}
+	assertPublicUsersStatus(t, publicUsersRequest(t, app, "PUT", "/api/admin/collections/sdk_anon_posts/rules", rules, "", adminCookie, headers), 200)
+	repo := filepath.Clean("..")
+	build := exec.Command("npm", "--prefix", filepath.Join(repo, "sdk/typescript"), "run", "build")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build SDK: %v\n%s", err, output)
+	}
+	script := `import { PgBaseClient } from "./sdk/typescript/dist/index.js";
+const client = new PgBaseClient(process.argv[1]);
+const posts = client.records("sdk_anon_posts", { scope: "public" });
+const created = await posts.create({title:"guest"}, "sdk-anon-record-create-0001");
+if (!created.id) throw new Error("anonymous create returned no id");
+const read = await posts.getWithETag(created.id);
+if (read.record.title !== "guest" || !read.etag) throw new Error("anonymous read mismatch");
+const updated = await posts.update(created.id, {title:"guest edited"}, read.etag);
+if (updated.title !== "guest edited") throw new Error("anonymous update mismatch");
+const session = await client.register("sdk-anon@example.test", "sdk-anon-password-0123456789");
+if (!session.token) throw new Error("registration returned no token");
+const page = await posts.list({filter: client.filter("title = {:title}", {title:"guest edited"})});
+if (page.items.length !== 1 || page.items[0].id !== created.id) throw new Error("public scope list while signed in did not use the anonymous route");
+const batch = await client.batch([{operation:"create", collection:"sdk_anon_posts", input:{title:"batched"}, idempotencyKey:"sdk-anon-batch-create-0001"}], {scope:"public"});
+if (batch.results.length !== 1) throw new Error("anonymous batch mismatch");
+let denied;
+try { await client.records("sdk_anon_closed", {scope:"public"}).list(); } catch (error) { denied = error; }
+if (denied?.status !== 403 || denied.code !== "access_denied") throw new Error("collection without the opt-in: " + denied?.status + " " + denied?.code);
+const current = await posts.getWithETag(created.id);
+await posts.remove(created.id, current.etag);
+await client.realm("users").logout();`
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "node", "--input-type=module", "--eval", script, app.server.URL)
+	command.Dir = repo
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("SDK anonymous record scope: %v\n%s", err, output)
+	}
+}
+
 // TestSDKRelationFileNativeListRegression exercises a public SDK list over a
 // source collection that carries both a file and a multiple relation. Creating
 // the record succeeds; its immediate native list must also succeed.

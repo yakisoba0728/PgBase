@@ -28,6 +28,19 @@ TOTP enrollment is completed with `beginTOTPEnrollment` and `confirmTOTPEnrollme
 
 Refresh tokens are single-use. The SDK saves a replacement only after it validates the complete response. If the refresh request may have reached the server but its response was lost, the old token might already be invalid and the replacement cannot be recovered; clear local auth and have the user sign in again rather than retrying with the old token.
 
+## Anonymous (public) collections
+
+A signed-out visitor reads or writes a collection that opted in to anonymous access through the public scope:
+
+```ts
+const posts = client.records<{ title: string }>("posts", { scope: "public" });
+const page = await posts.list({ filter: "published = true" });
+await client.batch(operations, { scope: "public" });
+await client.batchMultipart(requests, files, { scope: "public" });
+```
+
+The scope maps to `/api/v1/public/collections/...` and never sends the `Authorization` header, even when a user is signed in, because the anonymous routes refuse one. `batchMultipart` always sends the `requests` part before the file parts, as anonymous batches require. The default scope stays `"user"`. Record event streams (`events()`) are user-only and reject with `unsupported_record_scope`; guests subscribe through `client.realtime.subscribe`.
+
 ## Protected file downloads
 
 `files(collection, recordID).mintDownloadToken(fileID)` returns a short-lived token, and `download(fileID, token, variant?, signal?)` fetches the bytes as a `Blob` with the current bearer. The download URL from `downloadURL` still needs that bearer, so it works with `fetch` but not as a plain `<img src>`, `<a href>` or `window.open` target; for display use `URL.createObjectURL(await files.download(fileID, token))`, and for files of a public field use `FileInfo.publicUrl`. Errors map like other requests, including `503 file_busy` with `retryAfter`, and a download that finishes after an auth change rejects with `session_changed`. Identical concurrent downloads do not cancel each other.

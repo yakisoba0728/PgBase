@@ -4,7 +4,7 @@ export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import { PgBaseError, MFAChallengeError } from "./types.js";
-import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions } from "./types.js";
+import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
 import type { User, UserSession, GeoPoint, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
 import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect, healthyStreamMs } from "./sse.js";
 
@@ -180,8 +180,9 @@ export class PgBaseClient {
     if (generation === this.auth.generation) this.auth.clear();
   }
 
-  records<T extends RecordData = RecordData>(collection: string): Records<T> {
-    return new Records<T>(this, collection);
+  /** `{ scope: "public" }` uses the anonymous record routes without the bearer. */
+  records<T extends RecordData = RecordData>(collection: string, options: RecordsOptions = {}): Records<T> {
+    return new Records<T>(this, collection, options.scope);
   }
 
   /**
@@ -202,19 +203,22 @@ export class PgBaseClient {
   }
 
   batch<T extends RecordData = RecordData>(operations: BatchOperation<T>[], options?: BatchOptions | AbortSignal, signal?: AbortSignal): Promise<{ results: BatchResult<T>[] }> {
-    const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
-    return this.request(`/api/v1/user/collections/batch${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ operations }) }, requestSignal, query?.requestKey);
+    const [query, requestSignal] = recordGetArguments(options as BatchOptions | AbortSignal | undefined, signal);
+    return this.request(`${batchPath(query?.scope)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ operations }) }, requestSignal, query?.requestKey);
   }
 
   batchRequests<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], options?: BatchOptions | AbortSignal, signal?: AbortSignal): Promise<{ results: BatchHTTPResult<T>[] }> {
-    const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
-    return this.request(`/api/v1/user/collections/batch${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ requests }) }, requestSignal, query?.requestKey);
+    const [query, requestSignal] = recordGetArguments(options as BatchOptions | AbortSignal | undefined, signal);
+    return this.request(`${batchPath(query?.scope)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ requests }) }, requestSignal, query?.requestKey);
   }
 
-  batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string,BatchFilePart>, signal?: AbortSignal): Promise<{ results: BatchHTTPResult<T>[] }> {
+  /** The `requests` part is always sent before the file parts, as anonymous batches require. */
+  batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string,BatchFilePart>, options?: AbortSignal | { signal?: AbortSignal; scope?: RecordScope }): Promise<{ results: BatchHTTPResult<T>[] }> {
+    const { signal, scope } = options && "aborted" in options ? { signal: options, scope: undefined } : options ?? {};
+    const path = batchPath(scope);
     const body=new FormData();body.append("requests",JSON.stringify({requests}));
     for(const [key,file] of Object.entries(files)){if(key==="requests"||key===""||file.filename==="")throw new PgBaseError(0,"invalid_batch_file");body.append(key,file.blob,file.filename)}
-    return this.request("/api/v1/user/collections/batch",{method:"POST",body},signal);
+    return this.request(path,{method:"POST",body},signal);
   }
 
   files(collection: string, recordID: string): Files {
@@ -362,7 +366,8 @@ export class PgBaseClient {
     if (url.origin !== base.origin) throw new PgBaseError(0, "invalid_path");
     const headers = new Headers(init.headers);
     headers.set("Accept", accept);
-    if (this.auth.token) {
+    // Anonymous routes refuse any Authorization header.
+    if (this.auth.token && !url.pathname.startsWith("/api/v1/public/")) {
       headers.set("Authorization", `Bearer ${this.auth.token}`);
     }
     if (init.body !== undefined && !(init.body instanceof FormData)) {
@@ -412,6 +417,15 @@ function mfaChallenge(error: unknown): unknown {
   const [expiresAt] = error.details.expiresAt ?? [];
   if (!challengeToken || !expiresAt) return error;
   return new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }, error);
+}
+
+function recordScope(scope: RecordScope | undefined): RecordScope {
+  if (scope === undefined || scope === "user" || scope === "public") return scope ?? "user";
+  throw new PgBaseError(0, "invalid_record_scope");
+}
+
+function batchPath(scope: RecordScope | undefined): string {
+  return `/api/v1/${recordScope(scope)}/collections/batch`;
 }
 
 /** The server's maximum native page size; larger values are clamped to it. */
@@ -566,10 +580,14 @@ export class OAuthCallbackError extends Error {
 }
 
 export class Records<T extends RecordData> {
+  readonly scope: RecordScope;
   constructor(
     private readonly client: PgBaseClient,
     private readonly collection: string,
-  ) {}
+    scope?: RecordScope,
+  ) {
+    this.scope = recordScope(scope);
+  }
 
   list(query: Query = {}, signal?: AbortSignal): Promise<RecordPage<T>> {
     return this.client._request(this.listPath(query), {}, signal, query.requestKey);
@@ -668,6 +686,7 @@ export class Records<T extends RecordData> {
   }
 
   async *events(options: EventOptions = {}): AsyncGenerator<RecordEvent> {
+    if (this.scope !== "user") throw new PgBaseError(0, "unsupported_record_scope", { scope: ["Record event streams are user-only; use realtime.subscribe as a guest."] });
     if (options.fields) throw new PgBaseError(0, "unsupported_event_projection", { fields: ["Metadata events do not contain records; use realtime.subscribe for projected record payloads."] });
     if (options.maxReconnects !== undefined && (!Number.isInteger(options.maxReconnects) || options.maxReconnects < 0)) throw new PgBaseError(0, "invalid_reconnect_options");
     if (options.reconnectDelayMs !== undefined && (!Number.isFinite(options.reconnectDelayMs) || options.reconnectDelayMs < 0)) throw new PgBaseError(0, "invalid_reconnect_options");
@@ -753,7 +772,7 @@ export class Records<T extends RecordData> {
   }
 
   private path(id?: string, query?: RecordGetOptions): string {
-    const base = `/api/v1/user/collections/${encodeURIComponent(this.collection)}/records`;
+    const base = `/api/v1/${this.scope}/collections/${encodeURIComponent(this.collection)}/records`;
     if (id === undefined) {
       const parameters = new URLSearchParams();
       if (query?.fields !== undefined) parameters.set("fields", query.fields);

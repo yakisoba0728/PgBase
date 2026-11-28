@@ -97,7 +97,19 @@ export type OAuthStartOptions = {
 export type OAuthCompleteOptions<T extends RecordData = RecordData> = AuthCreationOptions<T> & {
     codeVerifier?: string;
 };
-export type BatchOptions = Pick<Query, "fields" | "requestKey">;
+/**
+ * Which record routes a client uses. `user` (the default) sends the signed-in
+ * user's bearer to `/api/v1/user/...`; `public` calls the anonymous
+ * `/api/v1/public/...` routes without any Authorization header, so a signed-out
+ * visitor can read or write a collection that opted in to anonymous access.
+ */
+export type RecordScope = "user" | "public";
+export type RecordsOptions = {
+    scope?: RecordScope;
+};
+export type BatchOptions = Pick<Query, "fields" | "requestKey"> & {
+    scope?: RecordScope;
+};
 export type RecordEvent = {
     /** Durable outbox event UUID, distinct from the SSE delivery cursor. */
     eventId: string;

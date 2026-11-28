@@ -70,7 +70,11 @@ final class PgBaseClient {
   }
 
   AuthRealm realm(String name) => AuthRealm(this, name);
-  Records records(String collection) => Records(this, collection);
+  /// [scope] `RecordScope.public` uses the anonymous routes without the bearer.
+  Records records(
+    String collection, {
+    RecordScope scope = RecordScope.user,
+  }) => Records(this, collection, scope: scope);
   Files files(String collection, String recordId) =>
       Files(this, collection, recordId);
 
@@ -113,8 +117,14 @@ final class PgBaseClient {
     List<BatchOperation> operations, {
     String? fields,
     CancellationToken? cancellation,
-  }) =>
-      submitBatch(this, operations, fields: fields, cancellation: cancellation);
+    RecordScope scope = RecordScope.user,
+  }) => submitBatch(
+    this,
+    operations,
+    fields: fields,
+    cancellation: cancellation,
+    scope: scope,
+  );
 
   /// Submits the HTTP-shaped batch form. Each request is an object with the
   /// server's `method`, `url`, `body`, and optional `headers` fields.
@@ -122,10 +132,11 @@ final class PgBaseClient {
     List<JsonObject> requests, {
     String? fields,
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) async {
     final response = await request(
       'POST',
-      '/api/v1/user/collections/batch',
+      recordBatchPath(scope),
       body: JsonObject({'requests': JsonArray(requests)}),
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
@@ -140,10 +151,12 @@ final class PgBaseClient {
     List<BatchHttpRequest> requests, {
     String? fields,
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) => batchRequests(
     requests.map((request) => request.value).toList(growable: false),
     fields: fields,
     cancellation: cancellation,
+    scope: scope,
   );
 
   Future<UserSession> register(
@@ -574,7 +587,7 @@ final class PgBaseClient {
         () => transport.json(
           method,
           path,
-          headers: headersFor(headers),
+          headers: _headersForPath(path, headers),
           body: body,
           query: query,
           cancellation: effectiveCancellation.token,
@@ -646,7 +659,7 @@ final class PgBaseClient {
         () => transport.json(
           method,
           path,
-          headers: headersFor(headers),
+          headers: _headersForPath(path, headers),
           body: body,
           query: query,
           cancellation: effective.token,
@@ -667,20 +680,24 @@ final class PgBaseClient {
     }
   }
 
+  /// The `requests` part is sent before the file parts, as anonymous batches
+  /// require.
   Future<JsonObject> batchMultipart(
     JsonObject requests,
     Map<String, UploadSource> files, {
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) async {
     if (files.keys.any((key) => key.isEmpty || key == 'requests'))
       throw const PgBaseProtocolError('invalid_batch_file');
+    final path = recordBatchPath(scope);
     final response = await AuthScope(auth).run(
       () => transport.multipart(
         'POST',
-        '/api/v1/user/collections/batch',
+        path,
         fields: {'requests': utf8.decode(encodeExactJson(requests))},
         files: files,
-        headers: headersFor(null),
+        headers: _headersForPath(path, null),
         cancellation: cancellation,
       ),
     );
@@ -696,6 +713,12 @@ final class PgBaseClient {
     if (auth.token != null) 'authorization': 'Bearer ${auth.token}',
     ...?extra,
   };
+
+  /// Anonymous routes refuse any authorization header.
+  Map<String, String> _headersForPath(
+    String path,
+    Map<String, String>? extra,
+  ) => path.startsWith('/api/v1/public/') ? {...?extra} : headersFor(extra);
 
   Future<UserSession> _authenticate(
     String path,
