@@ -792,11 +792,18 @@ func compileFieldComparison(left, right schema.Field, comparison filterCompariso
 	if err != nil {
 		return "", err
 	}
-	if comparison.operator == "~" {
-		return "(" + leftColumn + " LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')", nil
-	}
-	if comparison.operator == "!~" {
-		return "(" + leftColumn + " NOT LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')", nil
+	if comparison.operator == "~" || comparison.operator == "!~" {
+		contains := "(strpos(" + leftColumn + ", " + rightColumn + ") > 0)"
+		if comparison.percentWildcard {
+			// PocketBase compatibility keeps PocketBase's own field contains:
+			// the other field's value is a LIKE pattern, so its '%' and '_'
+			// stay wildcards.
+			contains = "(" + leftColumn + " LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')"
+		}
+		if comparison.operator == "!~" {
+			return "(NOT " + contains + ")", nil
+		}
+		return contains, nil
 	}
 	return "(" + leftColumn + " " + comparison.operator + " " + rightColumn + ")", nil
 }
