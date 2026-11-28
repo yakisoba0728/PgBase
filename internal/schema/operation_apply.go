@@ -216,7 +216,7 @@ func (s *Service) executeClaimedOperation(
 		return ApplyResult{}, nil, operationRow{}, fmt.Errorf("acquire schema advisory lock: %w", err)
 	}
 
-	store := NewStore(tx)
+	store := s.newStore(tx)
 	version, err := store.LockedSchemaVersion(ctx)
 	if err != nil {
 		return ApplyResult{}, nil, operationRow{}, err

@@ -14,6 +14,7 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/migrate"
 	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/publicsite"
+	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/realtime"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/recordops"
@@ -152,6 +153,7 @@ func newWithCatalogPreflight(
 		})},
 	}}
 	schemaService := schema.NewService(pool, schemaCache, metrics, normalized.TokenSecret)
+	schemaService.SetRuleSourceRewriter(query.RewriteAccessRuleSource)
 	var userMigrationRecorder *usermigrate.AutoRecorder
 	var userMigrationSources backgroundRunner
 	if normalized.UserMigrationAutoRecordDirectory != "" {

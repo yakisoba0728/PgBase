@@ -45,7 +45,7 @@ func (s *Store) renameCollectionReferences(ctx context.Context, collectionID uui
 			rows.Close()
 			return ErrCatalogInvalid
 		}
-		if renameRuleCollectionReferences(document, oldName, newName) {
+		if renameRuleCollectionReferences(document, oldName, newName, s.ruleSource) {
 			encoded, encodeErr := json.Marshal(document)
 			if encodeErr != nil {
 				rows.Close()
@@ -86,7 +86,7 @@ func (s *Store) renameCollectionReferences(ctx context.Context, collectionID uui
 			if source == nil {
 				continue
 			}
-			replaced := replaceRuleSource(*source, oldPrefix, newPrefix)
+			replaced := renameRuleSourceCollection(s.ruleSource, *source, oldPrefix, newPrefix)
 			if replaced != *source {
 				value.values[i] = &replaced
 				rowChanged = true
@@ -109,7 +109,10 @@ func (s *Store) renameCollectionReferences(ctx context.Context, collectionID uui
 	return s.refreshSQLViewDefinitionsAfterRename(ctx, collectionID, newName)
 }
 
-func renameRuleCollectionReferences(value any, oldName, newName string) bool {
+// renameRuleCollectionReferences renames @collection.<old>. paths in a stored
+// rules document: the AST keys and the human-facing source (`expression`, or
+// the historical `pocketbase` key) the admin UI and ?compat=pocketbase show.
+func renameRuleCollectionReferences(value any, oldName, newName string, source RuleSourceRewriter) bool {
 	oldPrefix := "@collection." + oldName + "."
 	newPrefix := "@collection." + newName + "."
 	changed := false
@@ -121,10 +124,10 @@ func renameRuleCollectionReferences(value any, oldName, newName string) bool {
 				if childKey == "value" {
 					continue
 				}
-				if text, ok := child.(string); ok && (childKey == "field" || childKey == "otherField" || childKey == "pocketbase") {
+				if text, ok := child.(string); ok && (childKey == "field" || childKey == "otherField" || childKey == "expression" || childKey == "pocketbase") {
 					var replaced string
-					if childKey == "pocketbase" {
-						replaced = replaceRuleSource(text, oldPrefix, newPrefix)
+					if childKey == "expression" || childKey == "pocketbase" {
+						replaced = renameRuleSourceCollection(source, text, oldPrefix, newPrefix)
 					} else {
 						replaced = strings.ReplaceAll(text, oldPrefix, newPrefix)
 					}
@@ -144,6 +147,24 @@ func renameRuleCollectionReferences(value any, oldName, newName string) bool {
 	}
 	visit(value, "")
 	return changed
+}
+
+// renameRuleSourceCollection renames the @collection.<old>. paths of a rule
+// source through the rule parser. Without one, or for a source the parser
+// does not accept, the quote-aware prefix rewrite below keeps literals intact.
+func renameRuleSourceCollection(source RuleSourceRewriter, text, oldPrefix, newPrefix string) string {
+	if source != nil {
+		replaced, _, ok := source(text, func(path string) string {
+			if rest, found := strings.CutPrefix(path, oldPrefix); found {
+				return newPrefix + rest
+			}
+			return path
+		})
+		if ok {
+			return replaced
+		}
+	}
+	return replaceRuleSource(text, oldPrefix, newPrefix)
 }
 
 func replaceRuleSource(source, oldPrefix, newPrefix string) string {

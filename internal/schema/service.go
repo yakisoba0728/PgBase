@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -50,6 +51,7 @@ type Service struct {
 	migrationRecorder   MigrationRecorder
 	authSecret          []byte
 	authPolicyValidator AuthExecutablePolicyValidator
+	ruleSource          RuleSourceRewriter
 }
 
 // AuthExecutablePolicyValidator validates executable authentication policy
@@ -65,6 +67,25 @@ type AuthExecutablePolicyValidator interface {
 
 func (s *Service) SetAuthExecutablePolicyValidator(validator AuthExecutablePolicyValidator) {
 	s.authPolicyValidator = validator
+}
+
+// RuleSourceRewriter rewrites the record paths of one stored rule expression
+// through the rule grammar (query.RewriteAccessRuleSource): rewrite maps each
+// path in its persisted AST form. It returns the new source and its re-parsed
+// AST as JSON, or ok=false when either does not parse. The schema package
+// cannot import the parser, so the application installs it.
+type RuleSourceRewriter func(source string, rewrite func(path string) string) (string, json.RawMessage, bool)
+
+// SetRuleSourceRewriter installs the parser used to keep stored rule
+// expressions in step with collection and field renames.
+func (s *Service) SetRuleSourceRewriter(rewriter RuleSourceRewriter) {
+	s.ruleSource = rewriter
+}
+
+// newStore is a Store whose catalog renames rewrite rule sources with the
+// installed parser.
+func (s *Service) newStore(db database.DBTX) *Store {
+	return &Store{db: db, ruleSource: s.ruleSource}
 }
 
 func NewService(pool *database.Pool, cache *Cache, recorder observability.Recorder, cursorSecret ...[]byte) *Service {

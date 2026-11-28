@@ -605,7 +605,7 @@ func (s *Service) ApplySchemaImport(ctx context.Context, intent SchemaImportInte
 		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", schemaAdvisoryLockKey); err != nil {
 			return err
 		}
-		store := NewStore(tx)
+		store := s.newStore(tx)
 		version, err := store.LockedSchemaVersion(ctx)
 		if err != nil {
 			return err

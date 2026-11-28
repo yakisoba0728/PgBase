@@ -14,6 +14,9 @@ import (
 
 type Store struct {
 	db database.DBTX
+	// ruleSource rewrites stored rule expressions on renames; nil falls back
+	// to the token-aware collection prefix rewrite and drops field-renamed text.
+	ruleSource RuleSourceRewriter
 }
 
 type storedIndexSpec struct {
