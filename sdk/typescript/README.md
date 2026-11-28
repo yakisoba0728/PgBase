@@ -82,7 +82,7 @@ Synchronous throws and rejected promises from event callbacks are reported with 
 
 If a status observer changes the lifecycle synchronously, remaining observers receive the new snapshot; the superseded snapshot is not delivered afterward. Resetting or stopping from a reconnect notice interrupts its pending backoff immediately, including cancellation before the wait starts.
 
-Ordinary unsubscribe/resubscribe retains the exact numeric replay cursor. When history has expired, call `await client.realtime.resetCursor()` to stop all subscriptions and discard that cursor, then reconcile current data and subscribe again. Reset does not fetch a snapshot, restore subscriptions, or recover expired events; the application owns reconciliation with concurrent writes. Observers remain registered across reset. Numeric checkpoint IDs may repeat across overlapping topic events and are never used to discard such events.
+Ordinary unsubscribe/resubscribe retains the exact numeric replay cursor. The cursor belongs to the principal that received it: a token refresh for the same user (same `auth.record.id`) keeps it, while signing in as another user, signing out to a guest, or saving a token without a user record starts the next stream without `Last-Event-ID`. When history has expired, call `await client.realtime.resetCursor()` to stop all subscriptions and discard that cursor, then reconcile current data and subscribe again. Reset does not fetch a snapshot, restore subscriptions, or recover expired events; the application owns reconciliation with concurrent writes. Observers remain registered across reset. Numeric checkpoint IDs may repeat across overlapping topic events and are never used to discard such events.
 
 ## Signup profiles
 

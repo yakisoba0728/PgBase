@@ -156,7 +156,11 @@ If an observer changes lifecycle state synchronously, the new snapshot supersede
 any older snapshot still being delivered to other observers. Reset or stop from
 a reconnect notice skips the backoff even when cancellation precedes the wait.
 
-Unsubscribe/resubscribe preserves the numeric replay cursor. After expired history,
+Unsubscribe/resubscribe preserves the numeric replay cursor. The cursor belongs to
+the principal that received it: a token refresh for the same user (same
+`auth.record.id`) keeps it, while signing in as another user, signing out to a
+guest, or saving a token without a user record starts the next stream without
+`Last-Event-ID`. After expired history,
 `await client.realtime.resetCursor()` stops all subscriptions and discards the
 cursor; reconcile current data and subscribe again explicitly. Reset does not
 fetch a snapshot or recover expired events. Reconciliation with concurrent writes

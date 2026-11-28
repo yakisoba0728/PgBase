@@ -111,6 +111,9 @@ final class RealtimeService {
   CancellationToken? _stop;
   String? _clientId;
   String? _lastEventId;
+
+  /// The principal whose session produced [_lastEventId].
+  String? _cursorOwner;
   Future<void>? _running;
   final _queued = <_QueuedSubscription>[];
   bool _draining = false;
@@ -377,6 +380,11 @@ final class RealtimeService {
 
   void _ensureRunning() {
     if (_running != null) return;
+    // A replay checkpoint belongs to the identity that received it. Token
+    // refresh for the same user keeps it; another user or a guest starts fresh.
+    final owner = _principal();
+    if (_cursorOwner != null && _cursorOwner != owner) _lastEventId = null;
+    _cursorOwner = owner;
     _newReadiness();
     final stop = _stop = CancellationToken();
     final generation = _client.auth.generation;
@@ -390,6 +398,17 @@ final class RealtimeService {
           _running = null;
           _ready = null;
         });
+  }
+
+  /// Identifies the principal a stream runs as; a token without a record
+  /// identifies itself.
+  String _principal() {
+    final token = _client.auth.token;
+    if (token == null || token.isEmpty) return 'guest';
+    final record = _client.auth.record;
+    return record == null
+        ? 'token:$token'
+        : 'user:${record.id}';
   }
 
   void _newReadiness() {

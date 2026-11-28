@@ -7,6 +7,8 @@ export declare class RealtimeService {
     private controller?;
     private clientId?;
     private lastEventId?;
+    /** The principal whose session produced lastEventId. */
+    private cursorOwner?;
     private running?;
     private readonly queued;
     private draining;

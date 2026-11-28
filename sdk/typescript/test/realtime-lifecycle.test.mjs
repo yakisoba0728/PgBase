@@ -85,3 +85,52 @@ for (const application of [false, true]) {
     } finally { stopObserving(); await client.realtime.unsubscribe(); }
   });
 }
+
+test("the replay cursor is kept for a token refresh and dropped for another principal", async () => {
+  const lastEventIds = [];
+  const connections = [];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (_url, init) => {
+    if (init.method === "POST") return new Response(null, { status: 204 });
+    lastEventIds.push(init.headers.get("Last-Event-ID"));
+    return new Response(new ReadableStream({ start(controller) {
+      const write = (frame) => controller.enqueue(new TextEncoder().encode(frame));
+      connections.push({ write });
+      init.signal.addEventListener("abort", () => { try { controller.close(); } catch {} }, { once: true });
+      write('event: PB_CONNECT\ndata: {"clientId":"session"}\n\n');
+    } }));
+  } });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const receive = async (id) => {
+    connections.at(-1).write(`id: ${id}\nevent: notes/*\ndata: {"action":"create","record":{"id":"r"}}\n\n`);
+    for (let i = 0; i < 20 && client.realtime.status.lastEventId !== String(id); i++) await tick();
+    assert.equal(client.realtime.status.lastEventId, String(id));
+  };
+  try {
+    client.auth.save("token-A1", { id: "A" });
+    await client.realtime.subscribe("notes/*", () => {});
+    await receive(5);
+    // Refreshing the same user's token keeps the checkpoint.
+    client.auth.save("token-A2", { id: "A" });
+    await client.realtime.subscribe("notes/*", () => {});
+    await receive(6);
+    // Another user starts without it.
+    client.auth.save("token-B", { id: "B" });
+    await client.realtime.subscribe("notes/*", () => {});
+    await receive(7);
+    // So does a guest, even when the stream stopped before the logout.
+    await client.realtime.unsubscribe();
+    client.auth.clear();
+    await client.realtime.subscribe("notes/*", () => {});
+    await receive(8);
+    // An unchanged guest keeps its own checkpoint across resubscribe.
+    await client.realtime.unsubscribe();
+    await client.realtime.subscribe("notes/*", () => {});
+    // A token without a user record identifies itself.
+    client.auth.save("token-C");
+    await client.realtime.subscribe("notes/*", () => {});
+    await receive(9);
+    client.auth.save("token-D");
+    await client.realtime.subscribe("notes/*", () => {});
+    assert.deepEqual(lastEventIds, [null, "5", null, null, "8", null, null]);
+  } finally { await client.realtime.unsubscribe(); }
+});

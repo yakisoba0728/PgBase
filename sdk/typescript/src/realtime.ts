@@ -9,6 +9,8 @@ export class RealtimeService {
   private controller?: AbortController;
   private clientId?: string;
   private lastEventId?: string;
+  /** The principal whose session produced lastEventId. */
+  private cursorOwner?: string;
   private running?: Promise<void>;
   private readonly queued: QueuedSubscription[] = [];
   private draining = false;
@@ -177,6 +179,11 @@ export class RealtimeService {
 
   private ensureRunning(options: RealtimeSubscriptionOptions): void {
     if (this.running) return;
+    // A replay checkpoint belongs to the identity that received it. Token
+    // refresh for the same user keeps it; another user or a guest starts fresh.
+    const owner = realtimePrincipal(this.client);
+    if (this.cursorOwner !== undefined && this.cursorOwner !== owner) this.lastEventId = undefined;
+    this.cursorOwner = owner;
     this.maxReconnects = options.maxReconnects ?? 5;
     this.reconnectDelayMs = options.reconnectDelayMs ?? 250;
     this.newReadiness();
@@ -326,6 +333,14 @@ function subscriptionRequestError({ topics, options, generation }: QueuedSubscri
   if (options.maxReconnects !== undefined && (!Number.isInteger(options.maxReconnects) || options.maxReconnects < 0)) return new PgBaseError(0, "invalid_reconnect_options");
   if (options.reconnectDelayMs !== undefined && (!Number.isFinite(options.reconnectDelayMs) || options.reconnectDelayMs < 0)) return new PgBaseError(0, "invalid_reconnect_options");
   return undefined;
+}
+
+/** Identifies the principal a stream runs as; a token without a record identifies itself. */
+function realtimePrincipal(client: PgBaseClient): string {
+  const { token, record } = client.auth;
+  if (!token) return "guest";
+  const id = record?.id;
+  return typeof id === "string" && id ? `user:${id}` : `token:${token}`;
 }
 
 function terminalRealtimeError(error: unknown): boolean {
