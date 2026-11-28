@@ -85,7 +85,7 @@ export const systemEn = {
   "system.invalid.duplicateRule": "Same route and audience as another rule.",
 
   "system.rules.title": "Rules",
-  "system.rules.hint": "A label ending in / matches every route below it.",
+  "system.rules.hint": "A label ending in / matches every route below it. When several rules match, the most specific applies regardless of order: an exact route beats a prefix, a longer prefix beats a shorter one, then a method-qualified rule and a rule for the caller's audience win ties.",
   "system.rules.label": "Route",
   "system.rules.audience": "Applies to",
   "system.rules.duration": "Window (s)",

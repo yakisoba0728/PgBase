@@ -87,7 +87,7 @@ export const systemKo: Record<keyof typeof systemEn, string> = {
   "system.invalid.duplicateRule": "경로와 대상이 다른 규칙과 같습니다.",
 
   "system.rules.title": "규칙",
-  "system.rules.hint": "/로 끝나는 경로는 그 아래 모든 경로에 적용됩니다.",
+  "system.rules.hint": "/로 끝나는 경로는 그 아래 모든 경로에 적용됩니다. 여러 규칙이 일치하면 순서와 관계없이 가장 구체적인 규칙이 적용됩니다. 정확한 경로가 접두사보다, 긴 접두사가 짧은 접두사보다 우선하며, 동률이면 메서드를 지정한 규칙과 호출자 대상에 맞는 규칙이 우선합니다.",
   "system.rules.label": "경로",
   "system.rules.audience": "대상",
   "system.rules.duration": "구간(초)",

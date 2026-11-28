@@ -95,15 +95,83 @@ func (s *Service) Admit(ctx context.Context, method, path, actor, ip string) (De
 	return Decision{Allowed: false, RetryAfter: time.Duration(math.Ceil(retry)) * time.Second}, nil
 }
 
+// find picks the most specific rule that matches one of labels, independent
+// of the order the rules are stored in, so a catch-all or short prefix listed
+// first cannot shadow a stricter rule for one route:
+//
+//  1. An exact label beats every prefix, and an exact "METHOD pattern" label
+//     beats an exact "pattern" label.
+//  2. Among prefix rules (labels ending in "/"), the longest route prefix wins;
+//     the "/" catch-all is therefore the weakest match.
+//  3. Remaining ties go to a method-qualified rule, then to a rule naming the
+//     caller's audience over one without an audience.
+//
+// labels run from the most specific ("METHOD pattern") to the catch-all "/".
 func find(rules []runtimesettings.APIRateRule, labels []string, audience string) (runtimesettings.APIRateRule, bool) {
-	for _, l := range labels {
-		for _, r := range rules {
-			if (r.Audience == "" || r.Audience == audience) && (r.Label == l || (strings.HasSuffix(r.Label, "/") && strings.HasPrefix(l+"/", r.Label))) {
-				return r, true
-			}
+	var best runtimesettings.APIRateRule
+	var bestScore ruleSpecificity
+	found := false
+	for _, r := range rules {
+		if r.Audience != "" && r.Audience != audience {
+			continue
+		}
+		score, ok := labelSpecificity(r.Label, labels)
+		if !ok {
+			continue
+		}
+		score.audience = r.Audience != ""
+		if !found || score.beats(bestScore) {
+			best, bestScore, found = r, score, true
 		}
 	}
-	return runtimesettings.APIRateRule{}, false
+	return best, found
+}
+
+type ruleSpecificity struct {
+	exact    int // 0 for a prefix match; higher for a more specific exact label
+	prefix   int // length of the matched route prefix
+	method   bool
+	audience bool
+}
+
+func (a ruleSpecificity) beats(b ruleSpecificity) bool {
+	if a.exact != b.exact {
+		return a.exact > b.exact
+	}
+	if a.prefix != b.prefix {
+		return a.prefix > b.prefix
+	}
+	if a.method != b.method {
+		return a.method
+	}
+	return a.audience && !b.audience
+}
+
+// labelSpecificity reports how specifically a rule label matches the best of
+// the request's labels. The trailing "/" label is the catch-all: a rule "/"
+// matches it as the shortest prefix, never as an exact route.
+func labelSpecificity(label string, labels []string) (ruleSpecificity, bool) {
+	var best ruleSpecificity
+	matched := false
+	for index, candidate := range labels {
+		var score ruleSpecificity
+		switch {
+		case label == candidate && candidate != "/":
+			score.exact = len(labels) - index
+		case strings.HasSuffix(label, "/") && strings.HasPrefix(candidate+"/", label):
+			_, route, qualified := strings.Cut(label, " ")
+			if !qualified {
+				route = label
+			}
+			score.prefix, score.method = len(route), qualified
+		default:
+			continue
+		}
+		if !matched || score.beats(best) {
+			best, matched = score, true
+		}
+	}
+	return best, matched
 }
 
 // NetworkBucket keeps IPv6 clients in a /64 quota bucket.

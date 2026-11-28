@@ -78,7 +78,11 @@ type RateLimits struct {
 }
 
 // APIRateRule matches a registered route pattern, optionally prefixed by an
-// uppercase method. A trailing slash matches a route-pattern prefix.
+// uppercase method. A trailing slash matches a route-pattern prefix. When
+// several rules match, the most specific one applies regardless of list order:
+// an exact label beats any prefix (a method-qualified exact label first), the
+// longest prefix beats shorter ones, and remaining ties go to a
+// method-qualified rule, then to one naming the caller's audience.
 type APIRateRule struct {
 	Label       string `json:"label"`
 	Audience    string `json:"audience"`
