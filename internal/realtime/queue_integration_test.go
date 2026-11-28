@@ -4,8 +4,10 @@ package realtime
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -129,5 +131,62 @@ func TestBatchPublicationSkipsAnExpiredLeaseAndKeepsOrder(t *testing.T) {
 	}
 	if len(delivered) != 2 || delivered[0] != claims[0].id || delivered[1] != claims[2].id {
 		t.Fatalf("batch delivered %v, want %v and %v", delivered, claims[0].id, claims[2].id)
+	}
+}
+
+// A backlog drains in back-to-back passes instead of one 100-event batch per
+// 250 ms poll: 1,000 pending events would otherwise need at least 2.25 s.
+func TestRunDrainsAPendingBacklogWithoutWaitingForPolls(t *testing.T) {
+	s, user, collection := realtimeFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const backlog = 1000
+	if err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO pgbase_meta.record_audit_events(event_id,actor_kind,actor_id,request_id,collection_id,collection_name,
+ record_id,operation,schema_version,schema_digest,new_version,new_etag,changed_fields,input_hash,compatibility,committed_at)
+ SELECT gen_random_uuid(),'user',$1,'realtime-backlog',$2,'notes',gen_random_uuid(),'create',1,
+ decode(repeat('aa',32),'hex'),1,'etag',ARRAY['title'],decode(repeat('bb',32),'hex'),'missing-idempotency-key',clock_timestamp()
+ FROM generate_series(1,$3::integer)`, user, collection, backlog); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO pgbase_meta.record_outbox(event_id,topic,collection_id,collection_name,record_id,operation,record_version,envelope,created_at,owner_user_id,record_snapshot)
+ SELECT event_id,'record.mutation.v1',collection_id,collection_name,record_id,operation,new_version,
+ jsonb_build_object('version',1,'eventId',event_id::text,'collectionId',collection_id::text,'collectionName',collection_name,
+ 'recordId',record_id::text,'operation',operation,'recordVersion',new_version,'changes',jsonb_build_object('title','backlog')),
+ committed_at,actor_id,jsonb_build_object('id',record_id::text)
+ FROM pgbase_meta.record_audit_events WHERE request_id='realtime-backlog'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending := func() int {
+		var count int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM pgbase_meta.outbox_delivery WHERE delivered_at IS NULL`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if count := pending(); count != backlog {
+		t.Fatalf("seeded %d pending deliveries, want %d", count, backlog)
+	}
+	running, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- s.Run(running) }()
+	for pending() != 0 {
+		if time.Since(start) > 1500*time.Millisecond {
+			stop()
+			<-done
+			t.Fatalf("%d of %d events still pending after %s", pending(), backlog, time.Since(start))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run shutdown error = %v", err)
+	}
+	var published int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM pgbase_meta.realtime_events`).Scan(&published); err != nil || published != backlog {
+		t.Fatalf("published=%d want %d error=%v", published, backlog, err)
 	}
 }

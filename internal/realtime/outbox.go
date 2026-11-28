@@ -15,6 +15,9 @@ const (
 	deliveryLock         int64 = 704712092
 	retentionBatchSize         = 1000
 	retentionPassTimeout       = time.Second
+	// maximumImmediatePasses bounds how many full batches run back to back
+	// before the worker waits for its next poll.
+	maximumImmediatePasses = 20
 )
 
 // Both discovery and predecessor ordering are bounded by the pending delivery
@@ -41,8 +44,25 @@ func (s *Service) Run(ctx context.Context) error {
 	maintenance := time.NewTicker(time.Minute)
 	defer maintenance.Stop()
 	prunePending := true
+	immediate := 0
 	for {
-		prunePending = s.runPass(ctx, prunePending)
+		var backlog bool
+		prunePending, backlog = s.runPass(ctx, prunePending)
+		// A full batch means more events are probably waiting: deliver them at
+		// once instead of one batch per poll, yielding to the poll after a
+		// bounded run of passes so a flood cannot monopolize the worker.
+		if backlog && immediate < maximumImmediatePasses {
+			immediate++
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-maintenance.C:
+				prunePending = true
+			default:
+			}
+			continue
+		}
+		immediate = 0
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -53,38 +73,47 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-// A backlog gets one bounded cleanup transaction per delivery poll. This keeps
+// A backlog gets one bounded cleanup transaction per delivery pass. This keeps
 // delivery moving during catch-up without limiting retention to one batch per
 // minute or creating an unbounded maintenance loop. Errors wait for the next
-// maintenance tick; a full batch continues on the next ordinary poll.
-func (s *Service) runPass(ctx context.Context, prunePending bool) bool {
-	if err := s.Deliver(ctx); err != nil && ctx.Err() == nil {
+// maintenance tick; a full batch continues on the next pass. backlog reports
+// a fully claimed and delivered batch, so more events are probably pending.
+func (s *Service) runPass(ctx context.Context, prunePending bool) (morePrune, backlog bool) {
+	claimed, err := s.deliver(ctx)
+	if err != nil && ctx.Err() == nil {
 		s.logger.WarnContext(ctx, "outbox delivery deferred")
 	}
+	backlog = err == nil && claimed >= batchSize
 	if !prunePending || ctx.Err() != nil {
-		return false
+		return false, backlog
 	}
 	deleted, err := s.pruneBatch(ctx, 24*time.Hour)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.logger.WarnContext(ctx, "realtime retention deferred")
 		}
-		return false
+		return false, backlog
 	}
-	return deleted == retentionBatchSize
+	return deleted == retentionBatchSize, backlog
 }
 
 func (s *Service) Deliver(ctx context.Context) error {
+	_, err := s.deliver(ctx)
+	return err
+}
+
+// deliver publishes one claimed batch and reports how many events it claimed.
+func (s *Service) deliver(ctx context.Context) (int, error) {
 	claims, err := s.claim(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(claims) > 1 {
 		if err := s.publishBatch(ctx, claims); err == nil {
-			return nil
+			return len(claims), nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return len(claims), ctx.Err()
 		}
 		// A bad event should retain its own retry state without blocking the rest.
 	}
@@ -92,7 +121,7 @@ func (s *Service) Deliver(ctx context.Context) error {
 	for _, item := range claims {
 		if err := s.publish(ctx, item); err != nil && !errors.Is(err, errLeaseLost) {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return len(claims), ctx.Err()
 			}
 			_, retryErr := s.pool.Exec(ctx, `UPDATE pgbase_meta.outbox_delivery SET
     lease_token=NULL, lease_until=NULL,
@@ -102,7 +131,7 @@ func (s *Service) Deliver(ctx context.Context) error {
 			result = errors.Join(result, err, retryErr)
 		}
 	}
-	return result
+	return len(claims), result
 }
 
 // claimTxOptions skips the WAL flush for a lease. Nothing leaves the database

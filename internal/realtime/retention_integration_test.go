@@ -62,7 +62,7 @@ func TestRetentionCatchesUpInBoundedPassesWhileDeliveringNewEvents(t *testing.T)
 	pending := true
 	for pass := range 3 {
 		event := seedEvent(t, s, user, collection)
-		pending = s.runPass(ctx, pending)
+		pending, _ = s.runPass(ctx, pending)
 		if pending != (pass < 2) {
 			t.Fatalf("pass %d catch-up pending=%t", pass, pending)
 		}
