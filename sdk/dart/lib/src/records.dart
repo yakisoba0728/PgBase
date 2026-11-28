@@ -100,15 +100,18 @@ final class Records {
     );
   }
 
+  /// [expand] names relations to embed under `expand`, as in [Query.expand].
   Future<JsonObject> get(
     String id, {
     String? fields,
+    String? expand,
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
   }) async => (await getWithEtag(
     id,
     fields: fields,
+    expand: expand,
     cancellation: cancellation,
     requestKey: requestKey,
     autoCancel: autoCancel,
@@ -117,13 +120,17 @@ final class Records {
   Future<RecordResult<JsonObject>> getWithEtag(
     String id, {
     String? fields,
+    String? expand,
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
   }) => _client.recordRequest(
     'GET',
     _path(id),
-    query: {if (fields != null) 'fields': fields},
+    query: {
+      if (expand != null) 'expand': expand,
+      if (fields != null) 'fields': fields,
+    },
     cancellation: cancellation,
     requestKey: requestKey,
     autoCancel: autoCancel,

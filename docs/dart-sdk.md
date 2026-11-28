@@ -66,6 +66,9 @@ queued behind an in-flight one share one subscription replacement request. If
 that shared request fails, each call is retried alone, so only the denied call
 fails.
 
+`records(name).get(id, expand: 'author')` and `getWithEtag` embed relations on a
+single-record read the same way `Query.expand` does for `list` and `iterate`.
+
 `Files.download` returns the authenticated file bytes after a caller obtains a
 download token with `mintDownloadToken`; `downloadUri` remains available for
 platform-native download handling.

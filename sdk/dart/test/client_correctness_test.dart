@@ -121,6 +121,28 @@ void main() {
     }
   });
 
+  test('single-record reads send expand with the projection', () async {
+    final urls = <Uri>[];
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient((request) async {
+        urls.add(request.url);
+        return http.Response(
+          '{"id":"note-1"}',
+          200,
+          headers: const {'content-type': 'application/json', 'etag': '"e"'},
+        );
+      }),
+    );
+    final notes = client.records('notes');
+    await notes.get('note-1', fields: 'id,title', expand: 'author');
+    await notes.getWithEtag('note-1', expand: 'author,tags');
+    await notes.get('note-1');
+    expect(urls[0].queryParameters, {'expand': 'author', 'fields': 'id,title'});
+    expect(urls[1].queryParameters, {'expand': 'author,tags'});
+    expect(urls[2].queryParameters, isEmpty);
+  });
+
   test('rejected password and email changes keep the local session', () async {
     final operations = <Future<void> Function(PgBaseClient)>[
       (client) => client.changePassword('wrong', 'replacement'),
