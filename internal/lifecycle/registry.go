@@ -97,13 +97,11 @@ func (r *Registry) Begin(ctx context.Context, event *Event) (finish func(error),
 	finish = func(operationErr error) {
 		once.Do(func() {
 			event.Err = operationErr
-			afterCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
+			// Every After callback runs with its own deadline: a slow callback
+			// must not consume a shared budget and silently skip the rest,
+			// which may also release per-event resources in their After.
 			for _, item := range list {
-				if afterCtx.Err() != nil {
-					break
-				}
-				callAfter(afterCtx, item.hook, event)
+				callAfterWithTimeout(ctx, item.hook, event)
 			}
 		})
 	}
@@ -147,6 +145,20 @@ func callBefore(ctx context.Context, hook Hook, event *Event) (err error) {
 	}()
 	return hook.Before(ctx, event)
 }
+
+// afterHookTimeout bounds each After callback separately. It is a variable
+// only so tests can shorten it.
+var afterHookTimeout = 5 * time.Second
+
+func callAfterWithTimeout(parent context.Context, hook Hook, event *Event) {
+	if hook.After == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), afterHookTimeout)
+	defer cancel()
+	callAfter(ctx, hook, event)
+}
+
 func callAfter(ctx context.Context, hook Hook, event *Event) {
 	if hook.After == nil {
 		return

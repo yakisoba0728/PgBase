@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSnapshotRemovalOrderingAndFailure(t *testing.T) {
@@ -111,5 +112,27 @@ func TestWithoutHooksSkipsCallbacksButRunsOperation(t *testing.T) {
 	}
 	if callbacks != 2 {
 		t.Fatalf("normal callbacks=%d", callbacks)
+	}
+}
+
+func TestSlowAfterHookDoesNotSkipLaterAfterHooks(t *testing.T) {
+	previous := afterHookTimeout
+	afterHookTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { afterHookTimeout = previous })
+	var registry Registry
+	_, _ = registry.On("save", Hook{Priority: 0, After: func(ctx context.Context, _ *Event) { <-ctx.Done() }})
+	var secondErr error
+	called := false
+	_, _ = registry.On("save", Hook{Priority: 10, After: func(ctx context.Context, _ *Event) {
+		called, secondErr = true, ctx.Err()
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("After callback has no deadline")
+		}
+	}})
+	if err := registry.Run(context.Background(), &Event{Kind: "save"}, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !called || secondErr != nil {
+		t.Fatalf("second After called=%t ctxErr=%v", called, secondErr)
 	}
 }
