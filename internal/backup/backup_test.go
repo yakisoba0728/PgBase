@@ -136,13 +136,19 @@ func TestCommandEnvironmentTrustsSameRootsAsServeForVerifyingModes(t *testing.T)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PGSSLROOTCERT", "")
-	for _, mode := range []string{"verify-full", "verify-ca"} {
-		if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode="+mode, "PGSSLROOTCERT"); value != "system" {
-			t.Fatalf("%s PGSSLROOTCERT = %q, want system", mode, value)
-		}
+	if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); value != "system" {
+		t.Fatalf("verify-full PGSSLROOTCERT = %q, want system", value)
 	}
-	if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full&sslrootcert=/tls/ca.pem", "PGSSLROOTCERT"); value != "/tls/ca.pem" {
-		t.Fatalf("explicit sslrootcert = %q", value)
+	// libpq 16+ rejects sslrootcert=system with any sslmode but verify-full
+	// (`weak sslmode "verify-ca" may not be used with sslrootcert=system`), so
+	// verify-ca keeps libpq's own ~/.postgresql/root.crt default.
+	if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode=verify-ca", "PGSSLROOTCERT"); found {
+		t.Fatalf("verify-ca set PGSSLROOTCERT = %q", value)
+	}
+	for _, mode := range []string{"verify-full", "verify-ca"} {
+		if value, _ := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode+"&sslrootcert=/tls/ca.pem", "PGSSLROOTCERT"); value != "/tls/ca.pem" {
+			t.Fatalf("%s explicit sslrootcert = %q", mode, value)
+		}
 	}
 	for _, mode := range []string{"disable", "require", "prefer"} {
 		if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode, "PGSSLROOTCERT"); found {
@@ -155,8 +161,10 @@ func TestCommandEnvironmentTrustsSameRootsAsServeForVerifyingModes(t *testing.T)
 
 	// pgx honors an inherited PGSSLROOTCERT, so the tools must too.
 	t.Setenv("PGSSLROOTCERT", "/etc/pgbase/ca.pem")
-	if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); value != "/etc/pgbase/ca.pem" {
-		t.Fatalf("inherited PGSSLROOTCERT = %q", value)
+	for _, mode := range []string{"verify-full", "verify-ca"} {
+		if value, _ := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode, "PGSSLROOTCERT"); value != "/etc/pgbase/ca.pem" {
+			t.Fatalf("%s inherited PGSSLROOTCERT = %q", mode, value)
+		}
 	}
 	t.Setenv("PGSSLROOTCERT", "")
 

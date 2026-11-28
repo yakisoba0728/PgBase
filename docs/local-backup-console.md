@@ -27,7 +27,7 @@ Keep `PGBASE_TOKEN_SECRET` and the remaining protected project configuration sep
 
 Backup commands require connection identity in the PostgreSQL URL authority/path. Query parameters that override host, port, user, password, database or service identity are rejected before database inspection; pool and TLS query options remain supported. This keeps the checked database and the database used by the child tool identical.
 
-`pg_dump` and `pg_restore` trust the same certificate roots as `pgbase serve`. With `sslmode=verify-full` or `verify-ca` and no `sslrootcert` in the URL, they use an inherited `PGSSLROOTCERT`, then `~/.postgresql/root.crt` when it exists, and otherwise the system trust store (`PGSSLROOTCERT=system`). The system store needs libpq 16 or later; the official image bundles 16/17/18 clients and points them at its CA bundle through `SSL_CERT_FILE`. For a private CA, add `sslrootcert=/path/to/ca.crt` to `PGBASE_DATABASE_URL`.
+`pg_dump` and `pg_restore` trust the same certificate roots as `pgbase serve`. With `sslmode=verify-full` and no `sslrootcert` in the URL, they use an inherited `PGSSLROOTCERT`, then `~/.postgresql/root.crt` when it exists, and otherwise the system trust store (`PGSSLROOTCERT=system`). The system store needs libpq 16 or later; the official image bundles 16/17/18 clients and points them at its CA bundle through `SSL_CERT_FILE`. libpq refuses the system store with `verify-ca`, so a `verify-ca` URL needs `sslrootcert=/path/to/ca.crt` (or an inherited `PGSSLROOTCERT`, or `~/.postgresql/root.crt`) for backups even though `serve` falls back to the system store. For a private CA, add `sslrootcert=/path/to/ca.crt` to `PGBASE_DATABASE_URL`.
 
 ## Administrator backup console
 
