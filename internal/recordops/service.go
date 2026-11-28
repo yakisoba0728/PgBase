@@ -230,7 +230,7 @@ func (s *Service) Create(ctx context.Context, request CreateRequest) (result Mut
 			return err
 		}
 		if err := relations.Lock(ctx, tx, recordID); err != nil {
-			return normalizeRelationError(err)
+			return normalizeRelationLockError(ctx, tx, catalog, collection, request.Principal, relations, request.RuleContext, err)
 		}
 		if err := authorizeRelationTargets(ctx, tx, catalog, collection, request.Principal, relations, request.RuleContext); err != nil {
 			return err
@@ -465,7 +465,7 @@ func (s *Service) Update(ctx context.Context, request UpdateRequest) (result Mut
 			return err
 		}
 		if err := relations.Lock(ctx, tx, request.ID); err != nil {
-			return normalizeRelationError(err)
+			return normalizeRelationLockError(ctx, tx, catalog, collection, request.Principal, relations, request.RuleContext, err)
 		}
 		if err := authorizeRelationTargets(ctx, tx, catalog, collection, request.Principal, relations, request.RuleContext); err != nil {
 			return err

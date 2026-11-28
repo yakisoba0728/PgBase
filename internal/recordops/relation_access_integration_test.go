@@ -4,7 +4,6 @@ package recordops
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/accessrule"
 	"github.com/yakisoba0728/PgBase/internal/identity"
-	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/schema"
 )
@@ -126,13 +124,35 @@ func TestPublicRelationPathsNeverRevealHiddenTargets(t *testing.T) {
 		if got := names(list("rel_targets", "rel_sources_via_target.name = 'hidden-source'", "", "")); len(got) != 0 {
 			t.Fatalf("%v reverse filter matched %v through a hidden source", principal.Kind, got)
 		}
-		// Writes cannot point at a hidden target.
-		if _, err := create(principal, "rel_sources", fmt.Sprintf(`{"name":"probe","tags":[%q]}`, hidden)); !errors.Is(err, query.ErrRecordNotFound) {
-			t.Fatalf("%v create with hidden multi target = %v", principal.Kind, err)
+		// Writes cannot point at a hidden target, and the refusal is the one a
+		// missing target gets, so a write is no existence oracle.
+		missing := uuid.New().String()
+		for _, id := range []string{hidden, missing} {
+			_, err := create(principal, "rel_sources", fmt.Sprintf(`{"name":"probe","tags":[%q]}`, id))
+			assertQueryValidation(t, err, "tags", "relation_target_invalid")
+			_, err = create(principal, "rel_sources", fmt.Sprintf(`{"name":"probe","target":%q}`, id))
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
+			_, err = f.records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "relation-update-" + uuid.NewString(), Collection: "rel_sources", ID: uuid.MustParse(s2), Input: map[string]json.RawMessage{"target": json.RawMessage(fmt.Sprintf("%q", id))}})
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
+			_, err = f.records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "relation-update-" + uuid.NewString(), Collection: "rel_sources", ID: uuid.MustParse(s2), Input: map[string]json.RawMessage{"tags+": json.RawMessage(fmt.Sprintf("[%q]", id))}})
+			assertQueryValidation(t, err, "tags", "relation_target_invalid")
 		}
-		_, err := f.records.Update(ctx, UpdateRequest{Principal: principal, RequestID: "relation-update-" + uuid.NewString(), Collection: "rel_sources", ID: uuid.MustParse(s2), Input: map[string]json.RawMessage{"target": json.RawMessage(fmt.Sprintf("%q", hidden))}})
-		if !errors.Is(err, query.ErrRecordNotFound) {
-			t.Fatalf("%v update to hidden target = %v", principal.Kind, err)
+		// With a missing target in a later field, the earlier field is named
+		// whether its own target is hidden or missing, exactly as Lock names
+		// the first field with a missing target.
+		for _, id := range []string{hidden, missing} {
+			_, err := create(principal, "rel_sources", fmt.Sprintf(`{"name":"probe","target":%q,"tags":[%q]}`, id, uuid.NewString()))
+			assertQueryValidation(t, err, "target", "relation_target_invalid")
 		}
+		_, err := create(principal, "rel_sources", fmt.Sprintf(`{"name":"probe","target":%q,"tags":[%q]}`, visible, hidden))
+		assertQueryValidation(t, err, "tags", "relation_target_invalid")
+	}
+	// A target collection the caller cannot use at all answers the same way.
+	if _, err := recordaccess.NewService(f.pool).Set(ctx, "rel_targets", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{visible, uuid.NewString()} {
+		_, err := create(f.first, "rel_sources", fmt.Sprintf(`{"name":"probe","target":%q}`, id))
+		assertQueryValidation(t, err, "target", "relation_target_invalid")
 	}
 }

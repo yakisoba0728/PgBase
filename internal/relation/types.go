@@ -43,7 +43,8 @@ var (
 	// physical relation storage.
 	ErrInvalidBinding = errors.New("invalid relation catalog binding")
 	// ErrSourceNotFound is returned only for sourceStored. Target misses always
-	// use relation_target_invalid so they do not become an existence oracle.
+	// use relation_target_invalid so they do not become an existence oracle;
+	// recordops answers a target the caller cannot view with the same code.
 	ErrSourceNotFound = errors.New("relation source not found")
 	// ErrInvalidStoredValue reports catalog/storage drift without including the
 	// physical relation object or stored record value in its text.
