@@ -70,6 +70,9 @@ type ManagerOptions struct {
 	// OnFailure observes final failed managed jobs after their receipt is
 	// updated. It receives only the safe public receipt, never operation errors.
 	OnFailure func(context.Context, Job)
+	// OnFinish observes every finished create or restore job, successful or
+	// not, after its final receipt is recorded.
+	OnFinish func(context.Context, Job)
 }
 
 type LifecycleEvent struct {
@@ -352,6 +355,9 @@ func (m *Manager) execute(parent context.Context, job Job, event *LifecycleEvent
 		m.options.LogError(ctx, err)
 	}
 	event.Job = job
+	if m.options.OnFinish != nil {
+		m.options.OnFinish(ctx, job)
+	}
 	if job.Managed && job.Status == "failed" && m.options.OnFailure != nil {
 		notifyCtx, stopNotification := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		m.options.OnFailure(notifyCtx, job)

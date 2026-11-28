@@ -6,12 +6,13 @@ import (
 
 	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/jobs"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 )
 
 // newJobService converts public option handlers into the private durable
 // runner. It registers every handler before scheduling anything, so a process
 // never claims work it cannot execute.
-func newJobService(ctx context.Context, pool *database.Pool, options Options) (*jobs.Service, error) {
+func newJobService(ctx context.Context, pool *database.Pool, options Options, recorder observability.Recorder) (*jobs.Service, error) {
 	// Managed backups own a built-in durable worker even when an embedder has
 	// not enabled arbitrary application jobs. Without it a saved backup
 	// schedule would be merely descriptive.
@@ -36,6 +37,7 @@ func newJobService(ctx context.Context, pool *database.Pool, options Options) (*
 		RunRetention:   options.Operations.JobRunRetention,
 		RunMaximumRows: options.Operations.JobRunMaximumRows,
 		CursorSecret:   options.TokenSecret,
+		Recorder:       recorder,
 	})
 	for _, configured := range options.Jobs {
 		timezone := configured.Timezone

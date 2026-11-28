@@ -49,6 +49,15 @@ func TestMetricExpositionSemanticAndByteGoldens(t *testing.T) {
 	metrics.Record(context.Background(), ReadinessEvent(ReadinessDatabase, false))
 	metrics.Record(context.Background(), ReadinessEvent(ReadinessDatabase, true))
 	metrics.Record(context.Background(), Event{})
+	metrics.Record(context.Background(), OperationEvent(OperationMailSend, OutcomeFailure, 2*time.Second))
+	metrics.Record(context.Background(), RealtimeOutboxPrunedEvent(5))
+	sampledAt := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	oldestPending := sampledAt.Add(-30 * time.Second)
+	lastBackup := time.Unix(1_790_000_000, 0)
+	metrics.background.now = func() time.Time { return sampledAt }
+	metrics.SetBackgroundSampler(func(context.Context) (BackgroundState, error) {
+		return BackgroundState{RealtimePending: 3, RealtimeDead: 1, RealtimeOldestPending: &oldestPending, JobsFailing: 2, BackupLastSuccess: &lastBackup}, nil
+	})
 	// Seed the HTTP collectors directly so their exposition is deterministic;
 	// WrapHTTP's observed duration is intentionally wall-clock based.
 	metrics.httpRequests.WithLabelValues("GET", "/health/live", "2xx").Inc()
@@ -83,6 +92,13 @@ func TestMetricExpositionSemanticAndByteGoldens(t *testing.T) {
 		counterSemantic(t, families, "pgbase_http_requests_total", map[string]string{"method": "GET", "route": "/health/live", "status": "2xx"}),
 		histogramSemantic(t, families, "pgbase_http_request_duration_seconds", map[string]string{"method": "GET", "route": "/health/live", "status": "2xx"}),
 		gaugeSemantic(t, families, "pgbase_database_pool_max_connections", nil),
+		counterSemantic(t, families, "pgbase_application_operations_total", map[string]string{"component": "mail", "operation": "mail_send", "outcome": "failure"}),
+		counterSemantic(t, families, "pgbase_realtime_outbox_pruned_total", nil),
+		gaugeSemantic(t, families, "pgbase_realtime_outbox_pending", nil),
+		gaugeSemantic(t, families, "pgbase_realtime_outbox_dead", nil),
+		gaugeSemantic(t, families, "pgbase_realtime_outbox_oldest_pending_age_seconds", nil),
+		gaugeSemantic(t, families, "pgbase_jobs_failing", nil),
+		gaugeSemantic(t, families, "pgbase_backup_last_success_timestamp_seconds", nil),
 	}
 	encoded, err := json.MarshalIndent(semantic, "", "  ")
 	if err != nil {

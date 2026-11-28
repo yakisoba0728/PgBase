@@ -3,12 +3,12 @@
     {
       "name": "pgbase_application_operation_duration_seconds",
       "type": "HISTOGRAM",
-      "metricCount": 1
+      "metricCount": 2
     },
     {
       "name": "pgbase_application_operations_total",
       "type": "COUNTER",
-      "metricCount": 1
+      "metricCount": 2
     },
     {
       "name": "pgbase_application_readiness",
@@ -19,6 +19,11 @@
       "name": "pgbase_application_readiness_transitions_total",
       "type": "COUNTER",
       "metricCount": 8
+    },
+    {
+      "name": "pgbase_backup_last_success_timestamp_seconds",
+      "type": "GAUGE",
+      "metricCount": 1
     },
     {
       "name": "pgbase_database_pool_acquire_count_total",
@@ -106,8 +111,28 @@
       "metricCount": 1
     },
     {
+      "name": "pgbase_jobs_failing",
+      "type": "GAUGE",
+      "metricCount": 1
+    },
+    {
       "name": "pgbase_observability_dropped_events_total",
       "type": "COUNTER",
+      "metricCount": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_dead",
+      "type": "GAUGE",
+      "metricCount": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_oldest_pending_age_seconds",
+      "type": "GAUGE",
+      "metricCount": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_pending",
+      "type": "GAUGE",
       "metricCount": 1
     },
     {
@@ -185,6 +210,39 @@
     {
       "name": "pgbase_database_pool_max_connections",
       "value": 20
+    },
+    {
+      "name": "pgbase_application_operations_total",
+      "labels": {
+        "component": "mail",
+        "operation": "mail_send",
+        "outcome": "failure"
+      },
+      "value": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_pruned_total",
+      "value": 5
+    },
+    {
+      "name": "pgbase_realtime_outbox_pending",
+      "value": 3
+    },
+    {
+      "name": "pgbase_realtime_outbox_dead",
+      "value": 1
+    },
+    {
+      "name": "pgbase_realtime_outbox_oldest_pending_age_seconds",
+      "value": 30
+    },
+    {
+      "name": "pgbase_jobs_failing",
+      "value": 2
+    },
+    {
+      "name": "pgbase_backup_last_success_timestamp_seconds",
+      "value": 1790000000
     }
   ]
 }

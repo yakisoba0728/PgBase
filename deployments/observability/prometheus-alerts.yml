@@ -93,3 +93,48 @@ groups:
         annotations:
           summary: pgBase rejected an invalid telemetry event
           description: A bounded telemetry enum or event shape was invalid; inspect the deployed build for an instrumentation regression.
+
+      - alert: PgBaseQueuedMailFailing
+        expr: increase(pgbase_application_operations_total{component="mail",operation="mail_send",outcome="failure"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: pgBase could not send password reset, one-time code or alert mail
+          description: Requesters still receive a normal response; look for "queued mail was not sent" in the server log, usually expired SMTP credentials or a rejected sender domain.
+
+      - alert: PgBaseScheduledJobFailing
+        expr: max by (job, instance) (pgbase_jobs_failing) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: A pgBase scheduled job keeps failing
+          description: At least one enabled scheduled job's latest run failed; inspect its run history on the administrator Jobs page.
+
+      - alert: PgBaseBackupStale
+        expr: time() - max by (job) (pgbase_backup_last_success_timestamp_seconds) > 26 * 3600
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: No pgBase backup archive was published in the last 26 hours
+          description: The newest retained backup archive is older than a daily schedule allows; check the backup job history and the backup storage destination.
+
+      - alert: PgBaseRealtimeDeadLetters
+        expr: max by (job, instance) (pgbase_realtime_outbox_dead) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: pgBase realtime events stopped retrying
+          description: Dead deliveries block later versions of the same record; inspect and retry them on the administrator Realtime page.
+
+      - alert: PgBaseRealtimeBacklog
+        expr: max by (job, instance) (pgbase_realtime_outbox_oldest_pending_age_seconds) > 300
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: pgBase realtime delivery is falling behind
+          description: The oldest pending realtime event has waited more than five minutes for delivery.

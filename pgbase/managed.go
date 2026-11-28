@@ -71,15 +71,17 @@ func RunManaged(ctx context.Context, options Options) error {
 	h.controller, h.controllerPool = controller, controllerPool
 	alerter := newBackupFailureAlerter(controllerPool, normalized)
 	h.backupAlerter = alerter
+	relay := &backupFinishRelay{}
 	manager, err := backup.NewManager(backup.ManagerOptions{Directory: normalized.Backups.Directory, Repository: controller, Retention: normalized.Backups.Retention, Lifecycle: backupLifecycle(normalized.Hooks), LogError: func(ctx context.Context, err error) {
 		normalized.Logger.ErrorContext(ctx, "backup operation failed", "error", err)
-	}, OnFailure: func(ctx context.Context, job backup.Job) { alerter.Notify(ctx, job) }, Create: h.createBackup, Restore: h.restoreBackup})
+	}, OnFailure: func(ctx context.Context, job backup.Job) { alerter.Notify(ctx, job) }, OnFinish: relay.finished, Create: h.createBackup, Restore: h.restoreBackup})
 	if err != nil {
 		controllerPool.Close()
 		return err
 	}
 	h.options.Backups.manager = manager
 	h.options.Backups.controller = controller
+	h.options.Backups.finishRelay = relay
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), normalized.ShutdownTimeout)
 		defer cancel()

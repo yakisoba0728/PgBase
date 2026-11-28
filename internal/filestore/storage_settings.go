@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/validation"
 )
 
@@ -85,6 +87,7 @@ type StorageController struct {
 	store                 ObjectStore
 	operations            chan struct{}
 	subjects              storageSubjectSlots
+	recorder              observability.Recorder
 }
 
 // BeginStorageOperation prevents a destination transition until a compound
@@ -283,9 +286,35 @@ func (c *StorageController) build(ctx context.Context, s StorageSettings, encryp
 	}
 	return NewS3Store(ctx, S3Config{Bucket: s.Bucket, Region: s.Region, Endpoint: s.Endpoint, AccessKey: s.AccessKey, SecretKey: string(secret), UsePathStyle: s.UsePathStyle})
 }
+// SetRecorder reports each object store call as a bounded storage operation.
+// Call it before the controller serves requests.
+func (c *StorageController) SetRecorder(recorder observability.Recorder) {
+	c.recorder = recorder
+}
+
+// observe records one object store call. A missing object is a normal answer
+// for reads and deletes, not a storage failure.
+func (c *StorageController) observe(ctx context.Context, operation observability.Operation, started time.Time, err error) {
+	if c.recorder == nil {
+		return
+	}
+	outcome := observability.OutcomeSuccess
+	switch {
+	case err == nil, errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, context.Canceled):
+		outcome = observability.OutcomeCanceled
+	default:
+		outcome = observability.OutcomeFailure
+	}
+	c.recorder.Record(ctx, observability.OperationEvent(operation, outcome, time.Since(started)))
+}
+
 func (c *StorageController) Put(ctx context.Context, key string, body io.Reader) error {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Put(ctx, key, body)
+		started := time.Now()
+		err := lease.store.Put(ctx, key, body)
+		c.observe(ctx, observability.OperationStoragePut, started, err)
+		return err
 	}
 	leased, release, err := c.BeginStorageOperation(ctx)
 	if err != nil {
@@ -310,7 +339,10 @@ func (c *StorageController) PutSized(ctx context.Context, key string, body io.Re
 }
 func (c *StorageController) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Open(ctx, key)
+		started := time.Now()
+		reader, err := lease.store.Open(ctx, key)
+		c.observe(ctx, observability.OperationStorageGet, started, err)
+		return reader, err
 	}
 	leased, release, err := c.beginReadOperation(ctx)
 	if err != nil {
@@ -332,7 +364,10 @@ func (c *StorageController) OpenRange(ctx context.Context, key string, requested
 		if !ok {
 			return RangeRead{}, ErrInvalid
 		}
-		return store.OpenRange(ctx, key, requested)
+		started := time.Now()
+		result, err := store.OpenRange(ctx, key, requested)
+		c.observe(ctx, observability.OperationStorageGet, started, err)
+		return result, err
 	}
 	leased, release, err := c.beginReadOperation(ctx)
 	if err != nil {
@@ -349,7 +384,10 @@ func (c *StorageController) OpenRange(ctx context.Context, key string, requested
 
 func (c *StorageController) Delete(ctx context.Context, key string) error {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Delete(ctx, key)
+		started := time.Now()
+		err := lease.store.Delete(ctx, key)
+		c.observe(ctx, observability.OperationStorageDelete, started, err)
+		return err
 	}
 	leased, release, err := c.BeginStorageOperation(ctx)
 	if err != nil {

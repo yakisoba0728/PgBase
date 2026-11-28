@@ -31,6 +31,12 @@ var operationMatrix = []struct{ operation, component string }{
 	{operation: "realtime_outbox_prune", component: "realtime"},
 	{operation: "mail_send", component: "mail"},
 	{operation: "mail_enqueue", component: "mail"},
+	{operation: "job_run", component: "jobs"},
+	{operation: "backup_create", component: "backup"},
+	{operation: "backup_restore", component: "backup"},
+	{operation: "storage_put", component: "storage"},
+	{operation: "storage_get", component: "storage"},
+	{operation: "storage_delete", component: "storage"},
 }
 
 var allOutcomes = []Outcome{

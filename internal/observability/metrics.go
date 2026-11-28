@@ -43,6 +43,9 @@ const (
 	ComponentRequestLog     Component = "request_log"
 	ComponentRealtime       Component = "realtime"
 	ComponentMail           Component = "mail"
+	ComponentJobs           Component = "jobs"
+	ComponentBackup         Component = "backup"
+	ComponentStorage        Component = "storage"
 )
 
 // Operation is a bounded application operation label.
@@ -72,6 +75,17 @@ const (
 	// OperationMailEnqueue reports mail work the in-memory queue refused
 	// (outcome unavailable) because it was full or shutting down.
 	OperationMailEnqueue Operation = "mail_enqueue"
+	// OperationJobRun is one scheduled job handler run. Job names are not a
+	// label: they are application-defined and unbounded.
+	OperationJobRun Operation = "job_run"
+	// OperationBackupCreate and OperationBackupRestore are finished backup
+	// manager operations, manual or scheduled.
+	OperationBackupCreate  Operation = "backup_create"
+	OperationBackupRestore Operation = "backup_restore"
+	// Storage operations are calls to the configured file object store.
+	OperationStoragePut    Operation = "storage_put"
+	OperationStorageGet    Operation = "storage_get"
+	OperationStorageDelete Operation = "storage_delete"
 )
 
 // Counter is a bounded application counter label.
@@ -171,6 +185,12 @@ func componentForOperation(operation Operation) Component {
 		return ComponentRealtime
 	case OperationMailSend, OperationMailEnqueue:
 		return ComponentMail
+	case OperationJobRun:
+		return ComponentJobs
+	case OperationBackupCreate, OperationBackupRestore:
+		return ComponentBackup
+	case OperationStoragePut, OperationStorageGet, OperationStorageDelete:
+		return ComponentStorage
 	default:
 		return ""
 	}
@@ -227,6 +247,7 @@ type Metrics struct {
 	readinessTransitions *prometheus.CounterVec
 	droppedEvents        prometheus.Counter
 	outboxPruned         prometheus.Counter
+	background           *backgroundCollector
 
 	readinessMu    sync.Mutex
 	readinessState map[ReadinessComponent]bool
@@ -307,6 +328,7 @@ func NewMetrics(poolStats func() database.PoolStats) *Metrics {
 			Name:      "outbox_pruned_total",
 			Help:      "Total delivered record outbox rows removed by retention.",
 		}),
+		background:     newBackgroundCollector(),
 		readinessState: make(map[ReadinessComponent]bool, 4),
 		readinessSeen:  make(map[ReadinessComponent]bool, 4),
 	}
@@ -322,6 +344,7 @@ func NewMetrics(poolStats func() database.PoolStats) *Metrics {
 		metrics.readinessTransitions,
 		metrics.droppedEvents,
 		metrics.outboxPruned,
+		metrics.background,
 		newPoolCollector(poolStats),
 	)
 	for _, component := range allReadinessComponents {

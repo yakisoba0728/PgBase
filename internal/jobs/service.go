@@ -16,6 +16,7 @@ import (
 	"github.com/robfig/cron/v3"
 	"github.com/yakisoba0728/PgBase/internal/cursor"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 )
 
 var ErrInvalidSchedule = errors.New("invalid job schedule")
@@ -220,11 +221,15 @@ func (s *Service) runOnce(ctx context.Context, names []string) (int, error) {
 		case !ok:
 			runErr = fmt.Errorf("no handler registered for %q", claim.Name)
 		case claim.Name == ManagedBackupName:
+			started := time.Now()
 			runErr = s.runManagedBackup(ctx, claim, handler)
+			s.recordRun(ctx, runErr, time.Since(started))
 		default:
 			runCtx, cancel := context.WithTimeout(ctx, s.timeout)
+			started := time.Now()
 			runErr = invoke(runCtx, handler, claim.Job)
 			cancel()
+			s.recordRun(ctx, runErr, time.Since(started))
 		}
 		errs = append(errs, s.completeDetached(ctx, claim, runErr))
 	}
@@ -239,6 +244,22 @@ func (s *Service) completeDetached(ctx context.Context, claim claimedJob, runErr
 	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return s.complete(completeCtx, claim, runErr)
+}
+
+// recordRun reports one handler run. A run cut short by shutdown is canceled,
+// not failed; a handler deadline is a failure.
+func (s *Service) recordRun(ctx context.Context, err error, duration time.Duration) {
+	if s.history.Recorder == nil {
+		return
+	}
+	outcome := observability.OutcomeSuccess
+	if err != nil {
+		outcome = observability.OutcomeFailure
+		if ctx.Err() != nil {
+			outcome = observability.OutcomeCanceled
+		}
+	}
+	s.history.Recorder.Record(ctx, observability.OperationEvent(observability.OperationJobRun, outcome, duration))
 }
 
 func (s *Service) runManagedBackup(ctx context.Context, claim claimedJob, handler Handler) error {

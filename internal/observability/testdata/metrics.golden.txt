@@ -1,5 +1,24 @@
 # HELP pgbase_application_operation_duration_seconds Bounded application operation duration in seconds.
 # TYPE pgbase_application_operation_duration_seconds histogram
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.005"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.01"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.025"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.05"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.1"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.25"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="0.5"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="1"} 0
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="2.5"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="5"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="10"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="30"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="60"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="120"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="300"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="600"} 1
+pgbase_application_operation_duration_seconds_bucket{component="mail",operation="mail_send",outcome="failure",le="+Inf"} 1
+pgbase_application_operation_duration_seconds_sum{component="mail",operation="mail_send",outcome="failure"} 2
+pgbase_application_operation_duration_seconds_count{component="mail",operation="mail_send",outcome="failure"} 1
 pgbase_application_operation_duration_seconds_bucket{component="schema",operation="schema_create",outcome="success",le="0.005"} 0
 pgbase_application_operation_duration_seconds_bucket{component="schema",operation="schema_create",outcome="success",le="0.01"} 0
 pgbase_application_operation_duration_seconds_bucket{component="schema",operation="schema_create",outcome="success",le="0.025"} 0
@@ -21,6 +40,7 @@ pgbase_application_operation_duration_seconds_sum{component="schema",operation="
 pgbase_application_operation_duration_seconds_count{component="schema",operation="schema_create",outcome="success"} 1
 # HELP pgbase_application_operations_total Total bounded application operations by component, operation, and outcome.
 # TYPE pgbase_application_operations_total counter
+pgbase_application_operations_total{component="mail",operation="mail_send",outcome="failure"} 1
 pgbase_application_operations_total{component="schema",operation="schema_create",outcome="success"} 1
 # HELP pgbase_application_readiness Most recently observed readiness state of each bounded dependency (1 ready, 0 not ready).
 # TYPE pgbase_application_readiness gauge
@@ -38,6 +58,9 @@ pgbase_application_readiness_transitions_total{component="migrations",ready="fal
 pgbase_application_readiness_transitions_total{component="migrations",ready="true"} 0
 pgbase_application_readiness_transitions_total{component="schema_listener",ready="false"} 0
 pgbase_application_readiness_transitions_total{component="schema_listener",ready="true"} 0
+# HELP pgbase_backup_last_success_timestamp_seconds Unix time the newest retained backup archive was published.
+# TYPE pgbase_backup_last_success_timestamp_seconds gauge
+pgbase_backup_last_success_timestamp_seconds 1.79e+09
 # HELP pgbase_database_pool_acquire_count_total Total successful connection acquisitions.
 # TYPE pgbase_database_pool_acquire_count_total counter
 pgbase_database_pool_acquire_count_total 11
@@ -104,9 +127,21 @@ pgbase_http_requests_in_flight{method="GET",route="/health/live"} 0
 # HELP pgbase_http_requests_total Total HTTP requests handled by route template, method, and status class.
 # TYPE pgbase_http_requests_total counter
 pgbase_http_requests_total{method="GET",route="/health/live",status="2xx"} 1
+# HELP pgbase_jobs_failing Enabled scheduled jobs whose most recent run failed.
+# TYPE pgbase_jobs_failing gauge
+pgbase_jobs_failing 2
 # HELP pgbase_observability_dropped_events_total Total invalid telemetry events dropped before labels were created.
 # TYPE pgbase_observability_dropped_events_total counter
 pgbase_observability_dropped_events_total 1
+# HELP pgbase_realtime_outbox_dead Record mutation events whose realtime delivery stopped retrying (dead letters).
+# TYPE pgbase_realtime_outbox_dead gauge
+pgbase_realtime_outbox_dead 1
+# HELP pgbase_realtime_outbox_oldest_pending_age_seconds Age of the oldest pending realtime delivery in seconds; 0 when none is pending.
+# TYPE pgbase_realtime_outbox_oldest_pending_age_seconds gauge
+pgbase_realtime_outbox_oldest_pending_age_seconds 30
+# HELP pgbase_realtime_outbox_pending Record mutation events waiting for realtime delivery.
+# TYPE pgbase_realtime_outbox_pending gauge
+pgbase_realtime_outbox_pending 3
 # HELP pgbase_realtime_outbox_pruned_total Total delivered record outbox rows removed by retention.
 # TYPE pgbase_realtime_outbox_pruned_total counter
-pgbase_realtime_outbox_pruned_total 0
+pgbase_realtime_outbox_pruned_total 5

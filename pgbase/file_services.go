@@ -94,6 +94,7 @@ func withFileServices(ctx context.Context, dependencies api.Dependencies, pool *
 	if err != nil {
 		return api.Dependencies{}, nil, nil, err
 	}
+	objects.SetRecorder(optionalRecorder(dependencies.Metrics))
 	dependencies.StorageAdministration = objects
 	if options.Hooks != nil {
 		dependencies.StorageAdministration = hookedStorageAdministration{service: objects, registry: options.Hooks}

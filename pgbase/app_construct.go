@@ -218,12 +218,14 @@ func newWithCatalogPreflight(
 	systemStatus := newSystemStatusSampler(pool, runner, schemaCache, schemaListener)
 	schemaHealth := newSchemaHealthSampler(pool, runner)
 	recordService.SetHooks(applicationMutationHooks(normalized))
-	jobService, err := newJobService(ctx, pool, normalized)
+	jobService, err := newJobService(ctx, pool, normalized, optionalRecorder(metrics))
 	if err != nil {
 		return nil, err
 	}
 	realtimeService := realtime.NewService(pool, normalized.Logger, schemaService)
-	realtimeService.SetRecorder(metrics)
+	realtimeService.SetRecorder(optionalRecorder(metrics))
+	metrics.SetBackgroundSampler(backgroundSampler(pool, realtimeService))
+	normalized.Backups.finishRelay.set(optionalRecorder(metrics))
 	if err := realtimeService.SetOutboxRetention(normalized.Operations.RealtimeOutboxRetention); err != nil {
 		return nil, fmt.Errorf("configure realtime outbox retention: %w", err)
 	}

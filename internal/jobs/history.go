@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 )
 
 var (
@@ -35,6 +36,9 @@ type Options struct {
 	// CursorSecret signs run-history continuations. Every instance serving the
 	// same console must share it; empty selects a per-process random secret.
 	CursorSecret []byte
+	// Recorder receives one job_run operation per handler run. Nil records
+	// nothing.
+	Recorder observability.Recorder
 }
 
 func (o Options) normalized() Options {
