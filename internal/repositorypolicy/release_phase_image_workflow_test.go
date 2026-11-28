@@ -40,7 +40,7 @@ func TestReleasePhaseImageWorkflowSelectsOneImmutableArtifactAndGatesItsDigest(t
 		"--provenance=mode=max",
 		"--sbom=true",
 		"candidate_image=$candidate_image",
-		"sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532",
+		"sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab",
 		"cosign-release: v3.1.2",
 		`scripts/support/create-release-provenance.sh "$RUNNER_TEMP/release-provenance.json" "$EXPECTED_VERSION" "${{ needs.resolve.outputs.source_commit }}"`,
 		"commit: $sourceCommit",
