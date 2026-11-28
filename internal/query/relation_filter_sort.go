@@ -587,7 +587,11 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 			}
 			return "NOT (" + mismatch + ")", nil
 		}
-		return renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
+		// compat=pocketbase: a non-? operator on a multi-valued path matches
+		// every related record, as the access-rule compiler renders it
+		// (NOT EXISTS ... WHERE NOT COALESCE(match,false)); an empty set passes.
+		allMatch := comparison.pocketBaseAllMatch()
+		exists, err := renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
 			column := qualified(alias, comparison.path.terminal.ColumnName)
 			if comparison.path.identityCollectionID != uuid.Nil {
 				column = recordIdentityExpression(comparison.path.identityCollectionID, qualified(alias, systemFieldID))
@@ -603,8 +607,16 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 			if input.modifier == "each" && comparison.path.terminalIsRelation {
 				input.modifier = ""
 			}
-			return compileQualifiedComparison(field, input, column, renderer.builder)
+			match, err := compileQualifiedComparison(field, input, column, renderer.builder)
+			if err != nil || !allMatch {
+				return match, err
+			}
+			return "NOT COALESCE(" + match + ", false)", nil
 		})
+		if err != nil || !allMatch {
+			return exists, err
+		}
+		return "NOT (" + exists + ")", nil
 	}
 	parts := make([]string, 0, len(node.children))
 	for _, child := range node.children {
@@ -631,6 +643,23 @@ func identityRelationKeyHop(comparison *plannedRelationComparison) (plannedRelat
 		return plannedRelationHop{}, false
 	}
 	return hop, true
+}
+
+// pocketBaseAllMatch reports whether a compat=pocketbase comparison must hold
+// for every record reached through its relation path. PocketBase gives a
+// multi-valued operand (a multiple relation or a back-relation on the path)
+// all-match semantics unless the operator has the ? prefix; native filters
+// stay any-match and use :each for all-match.
+func (c *plannedRelationComparison) pocketBaseAllMatch() bool {
+	if c == nil || c.path == nil || !c.input.pocketBase || c.input.modifier == "each" || strings.HasPrefix(c.input.operator, "?") {
+		return false
+	}
+	for _, hop := range c.path.hops {
+		if hop.reverse || hop.field.Relation != nil && hop.field.Relation.Cardinality == schema.RelationMultiple {
+			return true
+		}
+	}
+	return false
 }
 
 func invertFilterOperator(op string) (string, bool) {

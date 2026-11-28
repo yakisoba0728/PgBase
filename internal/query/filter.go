@@ -31,7 +31,11 @@ type filterComparison struct {
 	value           filterLiteral
 	literalLeft     bool
 	percentWildcard bool
-	function        *filterFunction
+	// pocketBase marks a compat=pocketbase comparison: a path through a
+	// multi-valued relation then matches every related record unless the
+	// operator carries the ? (any-match) prefix.
+	pocketBase bool
+	function   *filterFunction
 }
 
 type filterFunction struct {

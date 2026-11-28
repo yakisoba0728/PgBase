@@ -23,6 +23,9 @@ type cursorV5FilterComparison struct {
 	Value           json.RawMessage `json:"value"`
 	LiteralLeft     bool            `json:"literalLeft,omitempty"`
 	PercentWildcard bool            `json:"pocketBaseLike,omitempty"`
+	// AllMatch is set only for a compat=pocketbase comparison rendered as
+	// all-match, so its cursor never resumes the any-match native query.
+	AllMatch bool `json:"pocketBaseAllMatch,omitempty"`
 }
 
 type cursorV5FilterGroup struct {
@@ -83,6 +86,7 @@ func encodeCursorV5Filter(filter *plannedRelationFilter) (json.RawMessage, error
 			Modifier: comparison.input.modifier, Operator: comparison.input.operator, Value: value,
 			LiteralLeft:     contains && comparison.input.literalLeft,
 			PercentWildcard: contains && !comparison.input.literalLeft && comparison.input.percentWildcard,
+			AllMatch:        comparison.pocketBaseAllMatch(),
 		})
 	}
 	kind := "and"
