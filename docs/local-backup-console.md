@@ -25,6 +25,8 @@ Keep `PGBASE_TOKEN_SECRET` and the remaining protected project configuration sep
 
 Backup commands require connection identity in the PostgreSQL URL authority/path. Query parameters that override host, port, user, password, database or service identity are rejected before database inspection; pool and TLS query options remain supported. This keeps the checked database and the database used by the child tool identical.
 
+`pg_dump` and `pg_restore` trust the same certificate roots as `pgbase serve`. With `sslmode=verify-full` or `verify-ca` and no `sslrootcert` in the URL, they use an inherited `PGSSLROOTCERT`, then `~/.postgresql/root.crt` when it exists, and otherwise the system trust store (`PGSSLROOTCERT=system`). The system store needs libpq 16 or later; the official image bundles 16/17/18 clients and points them at its CA bundle through `SSL_CERT_FILE`. For a private CA, add `sslrootcert=/path/to/ca.crt` to `PGBASE_DATABASE_URL`.
+
 ## Administrator backup console
 
 Web restore activation requires exclusive access by PgBase applications to the source database. Stop the other instances, including older builds, before restoring. Before starting any of them again, point all instances at the activated database and restored file store. Each instance starts with its own configured target or its own activation receipt.

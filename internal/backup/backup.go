@@ -191,6 +191,11 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 			}
 		}
 	}
+	if mode := replacements["PGSSLMODE"]; (mode == "verify-ca" || mode == "verify-full") && replacements["PGSSLROOTCERT"] == "" {
+		if root := defaultSSLRootCert(); root != "" {
+			replacements["PGSSLROOTCERT"] = root
+		}
+	}
 	env := make([]string, 0, len(os.Environ())+len(replacements))
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
@@ -202,6 +207,23 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 		env = append(env, key+"="+value)
 	}
 	return postgresCommand{env: env, cleanup: cleanup}, nil
+}
+
+// defaultSSLRootCert mirrors pgx's trust-root resolution for a verifying
+// sslmode without sslrootcert, so pg_dump/pg_restore trust the same roots as
+// serve: an inherited PGSSLROOTCERT, then ~/.postgresql/root.crt (left for
+// libpq to find itself), then the system store. libpq 16+ understands
+// "system"; the runtime image points it at the Go TLS bundle via SSL_CERT_FILE.
+func defaultSSLRootCert() string {
+	if inherited := os.Getenv("PGSSLROOTCERT"); inherited != "" {
+		return inherited
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if _, err := os.Stat(filepath.Join(home, ".postgresql", "root.crt")); err == nil {
+			return ""
+		}
+	}
+	return "system"
 }
 
 // The stock image bundles exact-major clients outside native PostgreSQL paths.

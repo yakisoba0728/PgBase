@@ -116,7 +116,7 @@ The production binary reads configuration from environment variables:
 
 | Variable | Requirement and behavior |
 | --- | --- |
-| `PGBASE_DATABASE_URL` | Required `postgres://` or `postgresql://` URL. Every remote primary and fallback target must use encrypted certificate and hostname verification (`sslmode=verify-full`). Local loopback and Unix-socket targets may use plaintext. |
+| `PGBASE_DATABASE_URL` | Required `postgres://` or `postgresql://` URL. Every remote primary and fallback target must use encrypted certificate and hostname verification (`sslmode=verify-full`). Without `sslrootcert`, the server and the backup clients verify against the system trust store; add `sslrootcert=/path/to/ca.crt` for a private CA. Local loopback and Unix-socket targets may use plaintext. |
 | `PGBASE_ALLOW_INSECURE_DATABASE` | Boolean; default `false`. Explicit development-only escape hatch for a non-loopback database without verified TLS. The bundled Compose profile sets it only for PostgreSQL on its private development network; never enable it for a production or otherwise untrusted network. |
 | `PGBASE_TOKEN_SECRET` | Required base64 text decoding to at least 32 bytes. All instances must share it. |
 | `PGBASE_RUNTIME_SETTINGS_ENCRYPTION_KEY` | Optional base64 key of at least 32 bytes for the persisted runtime-settings document. When omitted, PgBase derives that encryption key from `PGBASE_TOKEN_SECRET`. |
