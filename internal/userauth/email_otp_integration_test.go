@@ -223,11 +223,12 @@ func TestEmailOTPConcurrentResendAndDisableRedemption(t *testing.T) {
 	if succeeded == 0 {
 		t.Fatal("no concurrent OTP request succeeded")
 	}
+	// The mail queue stores the code, so wait for it before counting.
+	latestCode := otpFromMessage(t, sender)
 	var active int
 	if err := service.pool.QueryRow(ctx, `select count(*) from pgbase_meta.user_email_otps where user_id=$1 and consumed_at is null`, registered.User.ID).Scan(&active); err != nil || active != 1 {
 		t.Fatalf("active concurrent OTPs=%d %v", active, err)
 	}
-	latestCode := otpFromMessage(t, sender)
 	var activeID string
 	if err := service.pool.QueryRow(ctx, `select id::text from pgbase_meta.user_email_otps where user_id=$1 and consumed_at is null`, registered.User.ID).Scan(&activeID); err != nil {
 		t.Fatal(err)
