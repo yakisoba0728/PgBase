@@ -28,6 +28,7 @@ type S3RepositoryOptions struct {
 type backupS3Client interface {
 	PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 	GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
 	ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 }
@@ -143,6 +144,24 @@ func (r *S3Repository) openArchive(ctx context.Context, id string, requireOwners
 	}
 	return out.Body, nil
 }
+
+// archiveMetadata reads an archive's existence and ownership metadata with a
+// HEAD request, so callers that do not need the body never start streaming a
+// multi-gigabyte object only to abort it.
+func (r *S3Repository) archiveMetadata(ctx context.Context, id string) (map[string]string, error) {
+	if !validID(id) {
+		return nil, ErrNotFound
+	}
+	out, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(r.key(id, ".tar.gz"))})
+	if s3Missing(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out.Metadata, nil
+}
+
 func (r *S3Repository) Get(ctx context.Context, id string) (Entry, error) {
 	if !validID(id) {
 		return Entry{}, ErrNotFound
@@ -200,15 +219,11 @@ func (r *S3Repository) List(ctx context.Context) ([]Entry, error) {
 				}
 				return nil, getErr
 			}
-			archive, openErr := r.Open(ctx, id)
-			if openErr != nil {
-				if errors.Is(openErr, ErrNotFound) {
+			if _, headErr := r.archiveMetadata(ctx, id); headErr != nil {
+				if errors.Is(headErr, ErrNotFound) {
 					continue
 				}
-				return nil, openErr
-			}
-			if closeErr := archive.Close(); closeErr != nil {
-				return nil, closeErr
+				return nil, headErr
 			}
 			entries = append(entries, entry)
 		}
@@ -234,8 +249,8 @@ func (r *S3Repository) Discard(ctx context.Context, id string) error {
 	if !validID(id) {
 		return ErrNotFound
 	}
-	archive, err := r.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(r.key(id, ".tar.gz"))})
-	if s3Missing(err) {
+	metadata, err := r.archiveMetadata(ctx, id)
+	if errors.Is(err, ErrNotFound) {
 		// With no archive there is no ownership proof for a same-name metadata
 		// object. Leave it untouched and only let the caller clear its DB fence.
 		return nil
@@ -243,8 +258,7 @@ func (r *S3Repository) Discard(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	_ = archive.Body.Close()
-	if archive.Metadata["pgbase-format"] != s3StorageFormat || archive.Metadata["pgbase-id"] != id {
+	if metadata["pgbase-format"] != s3StorageFormat || metadata["pgbase-id"] != id {
 		return ErrStorageConflict
 	}
 	_, receiptErr := r.Get(ctx, id)
