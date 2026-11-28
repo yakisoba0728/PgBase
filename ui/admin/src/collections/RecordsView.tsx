@@ -34,6 +34,7 @@ import { ColumnSettings } from "./ColumnSettings";
 import { useColumnPrefs } from "./columns";
 import { collectionsQuery, countText, recordsListQuery, removeFromLists } from "./queries";
 import { RecordEditor } from "./RecordEditor";
+import { RecordImport } from "./RecordImport";
 import { RecordsTable } from "./RecordsTable";
 import { idsFilter } from "./relation";
 import { buildFilter, useRecordsUrl } from "./useRecordsUrl";
@@ -424,6 +425,7 @@ export function RecordsView({ collection }: { collection: Collection }) {
         <DropdownItem onSelect={() => exportRows(items, "loaded")}>{t("records.exportLoaded", { count: items.length })}</DropdownItem>
         <DropdownItem onSelect={() => !running && void runExport()}>{t("records.exportAll")}</DropdownItem>
       </Dropdown>
+      {!readOnly && <RecordImport collection={collection} disabled={running} />}
     </div>
   );
 

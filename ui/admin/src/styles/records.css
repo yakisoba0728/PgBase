@@ -498,3 +498,23 @@ progress.pane-progress {
 .record-history-head time {
   margin-left: auto;
 }
+
+/* Import JSON: preview, problems and the refused-batch report inside the task dialog. */
+.record-import > * + * {
+  margin-top: var(--sp-12);
+}
+
+.record-import-list {
+  margin: 0;
+  padding-left: 1.25em;
+  overflow-wrap: anywhere;
+}
+
+.record-import-heading {
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+
+.record-import .job-progress {
+  margin: 0;
+}
