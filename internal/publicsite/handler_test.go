@@ -51,7 +51,8 @@ func TestImmutableAssetRecognizesOnlyContentHashes(t *testing.T) {
 	for name, want := range map[string]bool{
 		"assets/app-01234567.js":          true,
 		"assets/index-BxQ3k9aZ.css":       true,
-		"assets/index-B-x3_k9a.js":        true,
+		"assets/index-B-x3_k9a.js":        false,
+		"assets/index-Bx3_k9aZ.js":        true,
 		"assets/app.a1b2c3d4.js":          true,
 		"assets/vendor-react-9f8e7d6c.js": true,
 		"terms-of-service.html":           false,
@@ -66,6 +67,14 @@ func TestImmutableAssetRecognizesOnlyContentHashes(t *testing.T) {
 		"jquery-3.7.1.min.js":             false,
 		"index.html":                      false,
 		"app-01234567":                    false,
+		"hero-image-v2.webp":              false,
+		"team-photo-2024.jpg":             false,
+		"banner-summer-2025.jpg":          false,
+		"report-2024-final.pdf":           false,
+		"android-chrome-192x192.png":      false,
+		"apple-touch-icon-180x180.png":    false,
+		"photos/summer-2025-beach.jpg":    false,
+		"01234567.js":                     false,
 	} {
 		if got := immutableAsset(name); got != want {
 			t.Fatalf("immutableAsset(%q) = %t, want %t", name, got, want)
@@ -75,15 +84,20 @@ func TestImmutableAssetRecognizesOnlyContentHashes(t *testing.T) {
 
 func TestHandlerRevalidatesHyphenatedPages(t *testing.T) {
 	root := t.TempDir()
-	writeSiteFile(t, root, "terms-of-service.html", "terms")
+	names := []string{"terms-of-service.html", "hero-image-v2.webp", "team-photo-2024.jpg", "android-chrome-192x192.png"}
+	for _, name := range names {
+		writeSiteFile(t, root, name, "content")
+	}
 	h, err := New(root, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := httptest.NewRecorder()
-	h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/terms-of-service.html", nil))
-	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("status=%d cache=%q", response.Code, response.Header().Get("Cache-Control"))
+	for _, name := range names {
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/"+name, nil))
+		if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatalf("%s: status=%d cache=%q", name, response.Code, response.Header().Get("Cache-Control"))
+		}
 	}
 }
 

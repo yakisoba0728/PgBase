@@ -20,9 +20,14 @@ var documentExtensions = map[string]bool{
 
 // immutableAsset reports whether name carries a bundler content hash
 // (app-01234567.js, index-BxQ3k9aZ.css, app.a1b2c3d4.js) and may therefore be
-// cached for a year. Hyphenated words such as terms-of-service.html or
-// apple-touch-icon.png are not hashes: a hash run must contain a digit or a
-// lowercase-to-uppercase transition that ordinary words do not have.
+// cached for a year. Bundlers append the hash as the last '-' or '.' segment
+// of the stem, so only that segment is examined. Hyphenated words such as
+// terms-of-service.html or apple-touch-icon.png are not hashes: the segment
+// must be at least eight characters and contain a digit or a
+// lowercase-to-uppercase transition that ordinary words do not have. Names
+// such as hero-image-v2.webp, team-photo-2024.jpg or
+// android-chrome-192x192.png therefore revalidate. A hash that itself contains
+// '-' is not recognized and falls back to revalidation, which is safe.
 func immutableAsset(name string) bool {
 	base := path.Base(name)
 	extension := path.Ext(base)
@@ -30,12 +35,11 @@ func immutableAsset(name string) bool {
 		return false
 	}
 	stem := strings.TrimSuffix(base, extension)
-	for index := 0; index < len(stem); index++ {
-		if (stem[index] == '-' || stem[index] == '.') && contentHash(stem[index+1:]) {
-			return true
-		}
+	separator := strings.LastIndexAny(stem, "-.")
+	if separator <= 0 {
+		return false
 	}
-	return false
+	return contentHash(stem[separator+1:])
 }
 
 func contentHash(run string) bool {
@@ -52,7 +56,7 @@ func contentHash(run string) bool {
 			if index > 0 && (run[index-1] >= 'a' && run[index-1] <= 'z' || run[index-1] >= '0' && run[index-1] <= '9') {
 				hashLike = true
 			}
-		case character >= 'a' && character <= 'z', character == '_', character == '-':
+		case character >= 'a' && character <= 'z', character == '_':
 		default:
 			return false
 		}
