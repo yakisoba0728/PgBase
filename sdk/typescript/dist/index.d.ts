@@ -104,6 +104,8 @@ export declare class PgBaseClient {
     send<T>(path: string, init?: RequestInit, options?: RequestOptions): Promise<T>;
     _response<T>(path: string, init?: RequestInit, signal?: AbortSignal, requestKey?: string | null): Promise<ResponseWithMetadata<T>>;
     _responseText(path: string, init?: RequestInit, signal?: AbortSignal, requestKey?: string | null): Promise<ResponseWithMetadata<string>>;
+    /** Reads a binary body (file downloads) under the same auth and error handling as JSON. */
+    _blob(path: string, init?: RequestInit, signal?: AbortSignal, requestKey?: string | null): Promise<Blob>;
     private readResponse;
     _eventStream(path: string, lastEventId: string | undefined, signal?: AbortSignal): Promise<Response>;
     private authenticate;
@@ -196,6 +198,17 @@ export declare class Files {
     mintDownloadToken(fileID: string, variant?: string, signal?: AbortSignal): Promise<{
         token: string;
     }>;
+    /**
+     * Fetches a protected file's bytes with the current bearer and a token from
+     * `mintDownloadToken`. Show it with `URL.createObjectURL(blob)`. Each call is
+     * independent: identical downloads do not cancel each other.
+     */
+    download(fileID: string, token: string, variant?: string, signal?: AbortSignal): Promise<Blob>;
+    /**
+     * The download URL still needs the `Authorization` bearer: it works with
+     * `fetch` but not as a plain `<img src>`, `<a href>` or `window.open`
+     * target. Use `download` for those, or `FileInfo.publicUrl` for public files.
+     */
     downloadURL(fileID: string, token: string, variant?: string): string;
     private fieldPath;
     private filePath;

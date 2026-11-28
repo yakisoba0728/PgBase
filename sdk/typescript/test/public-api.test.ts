@@ -18,6 +18,8 @@ void client.realm("members").oauthStart("github", "https://app.test/callback", {
 void client.realm("members").oauthStart("github", "https://app.test/callback", new AbortController().signal);
 void client.realm("members").oauthComplete("github", "state", "code", { codeVerifier: "verifier" });
 void client.disableTOTP("password", "123456", new AbortController().signal);
+const fileBytes: Promise<Blob> = client.files("notes", "one").download("file", "token", "thumbnail", new AbortController().signal);
+void fileBytes;
 declare const adminClient: PgBaseAdminClient;
 const administratorPage: Promise<AdministratorAccountPage> = adminClient.administratorAccounts({ limit: 25, after: "id" });
 const schemaImportReceipt: Promise<SchemaImportResult> = adminClient.schemaImportOperation("id");

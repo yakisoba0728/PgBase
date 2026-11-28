@@ -291,7 +291,12 @@ export class PgBaseClient {
     return this.readResponse(path, init, signal, requestKey, (response) => response.text());
   }
 
-  private async readResponse<T>(path: string, init: RequestInit, signal: AbortSignal | undefined, requestKey: string | null | undefined, read: (response: Response) => Promise<T>): Promise<ResponseWithMetadata<T>> {
+  /** Reads a binary body (file downloads) under the same auth and error handling as JSON. */
+  _blob(path: string, init: RequestInit = {}, signal?: AbortSignal, requestKey?: string | null): Promise<Blob> {
+    return inAuthScope(this.auth, async () => (await this.readResponse(path, init, signal, requestKey, (response) => response.blob(), "*/*")).body);
+  }
+
+  private async readResponse<T>(path: string, init: RequestInit, signal: AbortSignal | undefined, requestKey: string | null | undefined, read: (response: Response) => Promise<T>, accept = "application/json"): Promise<ResponseWithMetadata<T>> {
     const generation = this.auth.generation;
     const method = (init.method ?? "GET").toUpperCase();
     const key = requestKey === undefined && (method === "GET" || method === "HEAD") ? `${method} ${path}` : requestKey;
@@ -300,7 +305,7 @@ export class PgBaseClient {
     const keyed = this.keyedSignal(key, signal, init.signal);
     try {
       assertAuthGeneration(this.auth, generation);
-      const response = await this.fetchResponse(path, init, keyed.signal);
+      const response = await this.fetchResponse(path, init, keyed.signal, accept);
       assertAuthGeneration(this.auth, generation);
       const body = await read(response);
       assertAuthGeneration(this.auth, generation);
@@ -351,12 +356,12 @@ export class PgBaseClient {
     return inAuthScope(this.auth, async () => (await this._response<T>(path, init, signal, requestKey)).body);
   }
 
-  private async fetchResponse(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<Response> {
+  private async fetchResponse(path: string, init: RequestInit = {}, signal?: AbortSignal, accept = "application/json"): Promise<Response> {
     const base = new URL(this.baseURL);
     const url = new URL(path, base);
     if (url.origin !== base.origin) throw new PgBaseError(0, "invalid_path");
     const headers = new Headers(init.headers);
-    headers.set("Accept", "application/json");
+    headers.set("Accept", accept);
     if (this.auth.token) {
       headers.set("Authorization", `Bearer ${this.auth.token}`);
     }
@@ -849,6 +854,21 @@ export class Files {
     return this.client._request(`${this.filePath(fileID)}/token`, { method: "POST", body: JSON.stringify({ variant }) }, signal);
   }
 
+  /**
+   * Fetches a protected file's bytes with the current bearer and a token from
+   * `mintDownloadToken`. Show it with `URL.createObjectURL(blob)`. Each call is
+   * independent: identical downloads do not cancel each other.
+   */
+  download(fileID: string, token: string, variant = "original", signal?: AbortSignal): Promise<Blob> {
+    const url = new URL(this.downloadURL(fileID, token, variant));
+    return this.client._blob(`${url.pathname}${url.search}`, {}, signal, null);
+  }
+
+  /**
+   * The download URL still needs the `Authorization` bearer: it works with
+   * `fetch` but not as a plain `<img src>`, `<a href>` or `window.open`
+   * target. Use `download` for those, or `FileInfo.publicUrl` for public files.
+   */
   downloadURL(fileID: string, token: string, variant = "original"): string {
     const url = new URL(this.filePath(fileID), this.client.baseURL);
     url.searchParams.set("token", token);

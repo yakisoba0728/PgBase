@@ -345,6 +345,39 @@ test("MFA challenges keep the response metadata", async () => {
   }
 });
 
+test("file downloads send the bearer and return the bytes", async () => {
+  const calls = [];
+  let busy = false;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    calls.push({ url: new URL(url), headers: init.headers });
+    if (busy) return Response.json({ error: { code: "file_busy", requestId: "busy" } }, { status: 503, headers: { "Retry-After": "2" } });
+    return new Response(new Uint8Array([1, 2, 255]), { headers: { "Content-Type": "image/png" } });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const files = client.files("notes", "note-1");
+  const original = await files.download("file/1", "download-token");
+  assert.equal(original.type, "image/png");
+  assert.deepEqual([...new Uint8Array(await original.arrayBuffer())], [1, 2, 255]);
+  assert.equal(calls[0].url.pathname, "/api/v1/user/files/file%2F1");
+  assert.equal(calls[0].url.searchParams.get("token"), "download-token");
+  assert.equal(calls[0].url.searchParams.has("variant"), false);
+  assert.equal(calls[0].headers.get("Authorization"), "Bearer user-token");
+  // Identical concurrent downloads stay independent.
+  const both = await Promise.all([files.download("file/1", "t", "thumb"), files.download("file/1", "t", "thumb")]);
+  assert.equal(both.length, 2);
+  assert.equal(calls[1].url.searchParams.get("variant"), "thumb");
+  busy = true;
+  await assert.rejects(files.download("file/1", "t"), (error) => error instanceof PgBaseError && error.status === 503 && error.code === "file_busy" && error.retryAfter === "2" && error.requestId === "busy");
+
+  let release;
+  const held = new PgBaseClient("http://pgbase.test", { fetch: () => new Promise((resolve) => { release = () => resolve(new Response(new Uint8Array([1]))); }) });
+  held.auth.save("old", { id: "old" });
+  const pending = held.files("notes", "note-1").download("file", "t");
+  held.auth.save("new", { id: "new" });
+  release();
+  await assert.rejects(pending, { status: 403, code: "session_changed" });
+});
+
 test("rejected password and email changes keep the local session", async () => {
   const actions = [
     (client) => client.changePassword("wrong", "new"),

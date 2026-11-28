@@ -28,6 +28,10 @@ TOTP enrollment is completed with `beginTOTPEnrollment` and `confirmTOTPEnrollme
 
 Refresh tokens are single-use. The SDK saves a replacement only after it validates the complete response. If the refresh request may have reached the server but its response was lost, the old token might already be invalid and the replacement cannot be recovered; clear local auth and have the user sign in again rather than retrying with the old token.
 
+## Protected file downloads
+
+`files(collection, recordID).mintDownloadToken(fileID)` returns a short-lived token, and `download(fileID, token, variant?, signal?)` fetches the bytes as a `Blob` with the current bearer. The download URL from `downloadURL` still needs that bearer, so it works with `fetch` but not as a plain `<img src>`, `<a href>` or `window.open` target; for display use `URL.createObjectURL(await files.download(fileID, token))`, and for files of a public field use `FileInfo.publicUrl`. Errors map like other requests, including `503 file_busy` with `retryAfter`, and a download that finishes after an auth change rejects with `session_changed`. Identical concurrent downloads do not cancel each other.
+
 ## Request cancellation
 
 Public-client GET/HEAD requests automatically cancel an older pending request with the same method and exact request path, including collection, record ID and serialized query/projection. The registration lasts through response body consumption. Different query strings remain independent; parameters are not reordered to canonicalize equivalent queries. Mutations participate only when given an explicit `requestKey`; cancellation cannot prove that a write was rolled back.
