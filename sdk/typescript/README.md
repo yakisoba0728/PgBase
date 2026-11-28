@@ -140,6 +140,27 @@ if (created.etag) {
 
 The JSON methods accept the same query/projection options and `AbortSignal` argument forms as their parsed counterparts. They use the same bearer authentication and `PgBaseError` status/details/ETag handling. A failed or interrupted response body rejects instead of returning partial JSON. Requests are not automatically retried. After an uncertain create response, explicitly retry the **same JSON body and idempotency key**. Updates use `If-Match`; after an uncertain update response, read the record again and reconcile its current ETag before retrying. Cancellation does not prove a mutation was rolled back. Batch, auth profile, and realtime methods retain their existing native JSON behavior.
 
+## Typed collections
+
+Generate record types from your schema and pass the `Collections` map to the client:
+
+```sh
+pgbase schema types --lang ts --out src/pgbase-types.ts
+```
+
+```ts
+import { PgBaseClient } from "@pgbase/sdk";
+import type { AuthRealms, Collections } from "./pgbase-types";
+
+const client = new PgBaseClient<Collections>("https://api.example.com");
+const posts = client.records("posts");        // Records<PostsRecord, PostsCreate & RecordModifiers>
+const post = await posts.get(id);              // post.price is an exact decimal string
+await posts.create({ title: "Hello", price: "9.99" }, "create-post-0001"); // checked against PostsCreate
+const profile = await client.realm("members").profile<AuthRealms["members"]["profile"]>();
+```
+
+`records(name)` infers the record type for every name in the map, and `create` takes the generated create input (plus the `field+`/`+field`/`field-` modifiers). Views map to `create: never`, so a create call on a view does not compile. Names outside the map, explicit `records<T>(name)` calls and a client constructed without the type parameter keep the untyped `RecordData` API, so existing code compiles unchanged. Regenerate the file whenever the schema changes, for example in CI from an exported document with `--schema pgbase-schema.json`; the server's wire types are documented in `docs/schema-import-export.md`. Administrator tools can download the same file with `adminClient.schemaTypes("ts")`.
+
 ## Text record identities
 
 Record IDs default to UUIDs. Set a `recordId` policy when creating a collection to use exact, case-sensitive text IDs:

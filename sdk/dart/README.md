@@ -167,6 +167,26 @@ fetch a snapshot or recover expired events. Reconciliation with concurrent write
 belongs to the application. Observers stay registered across reset. Repeated
 checkpoint IDs never suppress overlapping topic deliveries.
 
+## Generated record classes
+
+`pgbase schema types --lang dart --out lib/pgbase_types.dart` writes one class per collection, view and auth realm profile from the live schema (or from an exported document with `--schema FILE`). Record classes decode the exact JSON the SDK returns, and create classes encode their values with the server's wire types:
+
+```dart
+import 'pgbase_types.dart';
+
+final posts = client.records(PostsRecord.collection);
+final post = PostsRecord.fromJson(await posts.get(id));
+print(post.price.value); // ExactDecimal, never a double
+await posts.create(
+  PostsCreate(title: 'Hello', price: ExactDecimal('9.99')).toJson(),
+  'create-post-0001',
+);
+final profile = MembersProfile.fromJson(
+  await client.realm(MembersProfile.realm).profile());
+```
+
+`bigint` values are `BigInt`, `numeric` values `ExactDecimal`, timestamps `DateTime` and relations record IDs. Fields that are not required, and hidden fields, are nullable. A value of the wrong shape throws `PgBaseProtocolError`, and `raw` keeps the complete response, including `expand`. Optional create values left null are omitted from the request body. The generated file imports `package:pgbase/pgbase.dart` with the `pgb` prefix, so its helper names never clash with yours.
+
 ## Signup profiles
 
 ```dart
