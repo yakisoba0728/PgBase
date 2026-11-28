@@ -2452,7 +2452,7 @@
           }
         },
         "security": [],
-        "x-pgbase-maximum-request-bytes": 16384
+        "x-pgbase-maximum-request-bytes": 131072
       }
     },
     "/api/v1/auth/avatar": {

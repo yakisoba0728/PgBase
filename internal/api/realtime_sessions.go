@@ -125,6 +125,12 @@ func (h *realtimeHub) authorizeApplicationMessage(ctx context.Context, clientID 
 	return err == nil && allowed
 }
 
+// maximumRealtimeSubscriptionRequestBytes caps one subscription replacement.
+// It fits the 1000 topics a replacement accepts at about 128 bytes each,
+// enough for record topics with a short filter; the 16 KiB credential cap it
+// replaced held only about 650 bare record topics.
+const maximumRealtimeSubscriptionRequestBytes = 128 << 10
+
 func realtimeSessionRoutes(dependencies Dependencies) []route {
 	if dependencies.Realtime == nil {
 		return nil
@@ -133,7 +139,7 @@ func realtimeSessionRoutes(dependencies Dependencies) []route {
 	handler := http.HandlerFunc(hub.serve)
 	return []route{
 		{method: http.MethodGet, pattern: "/api/realtime", access: accessOptionalRealtime, response: passthrough(), deadline: deadlineDefault, handler: handler},
-		{method: http.MethodPost, pattern: "/api/realtime", access: accessOptionalRealtime, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCredentialRequestBytes, handler: handler},
+		{method: http.MethodPost, pattern: "/api/realtime", access: accessOptionalRealtime, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumRealtimeSubscriptionRequestBytes, handler: handler},
 	}
 }
 

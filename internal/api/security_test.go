@@ -94,16 +94,18 @@ func TestSecurityStrictJSONBoundaries(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name string
-		body string
+		name    string
+		body    string
+		tooLong bool
 	}{
 		{
 			name: "unknown field",
 			body: `{"email":"admin@example.test","password":"correct horse battery staple","role":"security-unknown-field-7f31"}`,
 		},
 		{
-			name: "oversized body",
-			body: `{"email":"admin@example.test","password":"security-oversized-body-7f31` + strings.Repeat("x", maxJSONBodyBytes) + `"}`,
+			name:    "oversized body",
+			body:    `{"email":"admin@example.test","password":"security-oversized-body-7f31` + strings.Repeat("x", maxJSONBodyBytes) + `"}`,
+			tooLong: true,
 		},
 		{
 			name: "duplicate key",
@@ -126,7 +128,11 @@ func TestSecurityStrictJSONBoundaries(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 
-			assertSecurityError(t, response, http.StatusBadRequest, "invalid_request", "security-", "7f31")
+			status, code := http.StatusBadRequest, "invalid_request"
+			if test.tooLong {
+				status, code = http.StatusRequestEntityTooLarge, "request_too_large"
+			}
+			assertSecurityError(t, response, status, code, "security-", "7f31")
 			assertSecuritySecretsAbsent(t, logs.String(), "security-", "7f31")
 			if auth.loginCalls != 0 {
 				t.Fatalf("Login() calls = %d, want 0", auth.loginCalls)
@@ -164,7 +170,7 @@ func TestSecurityOversizedBodyIsRejectedForEveryContentTypeSpelling(t *testing.T
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 
-			assertSecurityError(t, response, http.StatusBadRequest, "invalid_request", "security-", "7f31")
+			assertSecurityError(t, response, http.StatusRequestEntityTooLarge, "request_too_large", "security-", "7f31")
 			assertSecuritySecretsAbsent(t, logs.String(), "security-", "7f31")
 			if auth.loginCalls != 0 {
 				t.Fatalf("Login() calls = %d, want 0", auth.loginCalls)
@@ -204,7 +210,7 @@ func TestSecurityCredentialRoutesReadNoMoreThanTheSmallBodyBudget(t *testing.T) 
 				response := httptest.NewRecorder()
 				handler.ServeHTTP(response, request)
 
-				assertSecurityError(t, response, http.StatusBadRequest, "invalid_request")
+				assertSecurityError(t, response, http.StatusRequestEntityTooLarge, "request_too_large")
 				if auth.setupCalls != 0 || auth.loginCalls != 0 {
 					t.Fatalf("credential service calls setup=%d login=%d", auth.setupCalls, auth.loginCalls)
 				}

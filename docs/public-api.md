@@ -162,7 +162,7 @@ Admin service-token issuance takes `{name,ttlSeconds,scopes:[{collectionId,actio
 
 This document describes the current source. For the latest published server release, see the [project status in the README](../README.md). The locally packable SDK is `0.1.0-local` and is private. Pin the SDK source to a compatible server version and ignore unknown response fields. Removing a supported public route or changing its semantics requires an explicit documented release change, compatibility tests and a migration path.
 
-Errors use `{error:{code,message,details?},requestId?...}` according to the common HTTP envelope. Validation generally returns 400, invalid credentials 401, denied collection admission 403, hidden/missing records 404, mutation conflicts 409/412, oversized bodies 413, rate/connection limits 429 and unavailable dependencies 503. Inspect the error code rather than matching message prose. Complete path/admission coverage is checked against [the generated OpenAPI route contract](openapi.routes.json); that artifact intentionally does not replace dynamic record schemas.
+Errors use `{error:{code,message,details?},requestId?...}` according to the common HTTP envelope. Validation generally returns 400, invalid credentials 401, denied collection admission 403, hidden/missing records 404, mutation conflicts 409/412, oversized bodies 413 (`request_too_large`, or `file_too_large` for a file upload), rate/connection limits 429 and unavailable dependencies 503. Inspect the error code rather than matching message prose. Complete path/admission coverage is checked against [the generated OpenAPI route contract](openapi.routes.json); that artifact intentionally does not replace dynamic record schemas.
 
 ## Local validation boundary
 

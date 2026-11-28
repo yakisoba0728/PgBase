@@ -118,9 +118,9 @@ func (e recordEndpoints) batch(w http.ResponseWriter, r *http.Request) {
 	}
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	limit := batchRequestLimit(media, settings.MaxBodyBytes, e.settings != nil)
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	r = limitRequestBody(w, r, limit)
 	if r.ContentLength > limit {
-		writeInvalidRecordRequest(w, r)
+		writeAPIError(w, r, requestTooLargeError)
 		return
 	}
 	principal, ok := recordPrincipal(w, r)
@@ -496,6 +496,9 @@ func (e recordEndpoints) decodeBatch(r *http.Request, principal identity.Subject
 		if name == "requests" {
 			data, readErr := io.ReadAll(io.LimitReader(part, maximumBatchRequestBytes+1))
 			closeErr := part.Close()
+			if len(data) > maximumBatchRequestBytes {
+				markRequestTooLarge(r)
+			}
 			if readErr != nil || closeErr != nil || len(data) > maximumBatchRequestBytes || part.FileName() != "" || decodeStrictJSONBytes(data, &input) != nil {
 				return batchInput{}, staged, errors.New("invalid requests")
 			}
@@ -523,6 +526,9 @@ func (e recordEndpoints) decodeBatch(r *http.Request, principal identity.Subject
 		size, copyErr := io.Copy(io.MultiWriter(temporary, hash), io.LimitReader(part, (100<<20)+1))
 		copyErr = errors.Join(copyErr, part.Close())
 		if copyErr != nil || size > 100<<20 {
+			if size > 100<<20 {
+				markRequestTooLarge(r)
+			}
 			_ = temporary.Close()
 			_ = os.Remove(temporaryName)
 			return batchInput{}, staged, errors.Join(errors.New("part too large"), copyErr)

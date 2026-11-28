@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"io"
+	"sync/atomic"
+
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/apiratelimit"
 	"github.com/yakisoba0728/PgBase/internal/identity"
@@ -376,11 +379,54 @@ func requestRoute(request *http.Request) string {
 // separate bounded streaming cap.
 func requestBodyLimitMiddleware(maximumBytes int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, maximumBytes)
-		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, limitRequestBody(w, r, maximumBytes))
 	})
+}
+
+type requestTooLargeKey struct{}
+
+// limitRequestBody caps r's body at maximumBytes. The returned request carries
+// a marker that records when a read reaches the cap, so writeAPIError can
+// report the refusal as 413 request_too_large whichever handler-specific
+// writer answers it; the dozens of JSON decoders keep their own error paths.
+func limitRequestBody(w http.ResponseWriter, r *http.Request, maximumBytes int64) *http.Request {
+	if r.Body == nil {
+		return r
+	}
+	marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool)
+	if !ok {
+		marker = new(atomic.Bool)
+		r = r.WithContext(context.WithValue(r.Context(), requestTooLargeKey{}, marker))
+	}
+	r.Body = &limitedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, maximumBytes), exceeded: marker}
+	return r
+}
+
+// markRequestTooLarge records that a handler refused part of the body for its
+// size, such as a multipart part above its own cap.
+func markRequestTooLarge(r *http.Request) {
+	if marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool); ok {
+		marker.Store(true)
+	}
+}
+
+func requestTooLarge(r *http.Request) bool {
+	marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool)
+	return ok && marker.Load()
+}
+
+type limitedRequestBody struct {
+	io.ReadCloser
+	exceeded *atomic.Bool
+}
+
+func (b *limitedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		b.exceeded.Store(true)
+	}
+	return n, err
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {

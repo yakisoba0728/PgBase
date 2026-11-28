@@ -9,7 +9,15 @@ type APIError struct {
 	Details map[string][]string
 }
 
+// requestTooLargeError is the documented answer to a body over its route's
+// cap. Handlers report an unreadable body as their own 400, so writeAPIError
+// turns that 400 into this error when the body was cut off at the cap.
+var requestTooLargeError = APIError{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large", Message: "Request body is too large"}
+
 func writeAPIError(w http.ResponseWriter, r *http.Request, apiError APIError) {
+	if apiError.Status == http.StatusBadRequest && requestTooLarge(r) {
+		apiError = requestTooLargeError
+	}
 	if apiError.Details == nil {
 		apiError.Details = map[string][]string{}
 	}
