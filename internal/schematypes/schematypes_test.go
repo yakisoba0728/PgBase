@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -102,7 +103,7 @@ func TestGenerateMapsWireTypes(t *testing.T) {
 		"  place: PgBaseGeoPoint;\n",                            // geoPoint
 		"  author: string;\n",                                   // single relation
 		"  editors: string[];\n",                                // multiple relation: never null
-		"  editors?: string[] | null;\n",                        // optional on create
+		"  editors?: string[];\n",                               // optional on create, null rejected
 		"  status: \"draft\" | \"published\" | \"it's $5\";\n",  // select literals
 		"  status?: \"draft\" | \"published\" | \"it's $5\";\n", // a default makes it optional on create
 		"  tags: Array<\"news\" | \"tech\"> | null;\n",          // multi-select
@@ -141,6 +142,70 @@ func TestGenerateMapsWireTypes(t *testing.T) {
 	profile = profile[:strings.Index(profile, "};")]
 	if strings.Contains(profile, "pin") {
 		t.Error("password profile attributes are never returned")
+	}
+}
+
+// TestGenerateInputNullMatchesCodec pins create-input nullability to what
+// decodeFieldValueMode in internal/query/codec.go accepts: null clears a
+// non-required scalar, text, select, date, UUID, password or single relation,
+// but editor, geoPoint, multi-select jsonb and multiple relation values (and a
+// single relation with minSelect) reject null with 422.
+func TestGenerateInputNullMatchesCodec(t *testing.T) {
+	one := 1
+	optional := func(name string, kind schema.FieldType) schema.FieldInput {
+		return schema.FieldInput{Name: name, Type: kind}
+	}
+	relation := func(name string, cardinality schema.RelationCardinality, minSelect *int) schema.FieldInput {
+		field := optional(name, schema.TypeRelation)
+		field.Relation = &schema.RelationInput{TargetCollection: "c", Cardinality: cardinality, MinSelect: minSelect}
+		return field
+	}
+	selection := func(name string, kind schema.FieldType) schema.FieldInput {
+		field := optional(name, kind)
+		field.Options = &schema.FieldOptions{AllowedValues: []string{"a", "b"}}
+		return field
+	}
+	document := schema.SchemaDocument{Format: schema.SchemaDocumentFormat, Collections: []schema.SchemaDocumentCollection{{
+		Name: "c",
+		Fields: []schema.FieldInput{
+			optional("f_boolean", schema.TypeBoolean),
+			optional("f_integer", schema.TypeInteger),
+			optional("f_bigint", schema.TypeBigInt),
+			optional("f_numeric", schema.TypeNumeric),
+			optional("f_text", schema.TypeText),
+			selection("f_select", schema.TypeText),
+			optional("f_password", schema.TypePassword),
+			optional("f_uuid", schema.TypeUUID),
+			optional("f_timestamptz", schema.TypeTimestampTZ),
+			relation("f_single", schema.RelationSingle, nil),
+			optional("f_editor", schema.TypeEditor),
+			optional("f_geo", schema.TypeGeoPoint),
+			selection("f_multi", schema.TypeJSONB),
+			relation("f_multiple", schema.RelationMultiple, nil),
+			relation("f_single_min", schema.RelationSingle, &one),
+		},
+	}}}
+	output, err := Generate(document, TypeScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(output)
+	create := text[strings.Index(text, "export type CCreate = {"):]
+	create = create[:strings.Index(create, "};")]
+	for _, nullable := range []string{"f_boolean", "f_integer", "f_bigint", "f_numeric", "f_text", "f_select", "f_password", "f_uuid", "f_timestamptz", "f_single"} {
+		if !regexp.MustCompile(`(?m)^  ` + nullable + `\?: .* \| null;$`).MatchString(create) {
+			t.Errorf("%s: create input should accept null:\n%s", nullable, create)
+		}
+	}
+	for _, rejected := range []string{"f_editor", "f_geo", "f_multi", "f_multiple", "f_single_min"} {
+		line := regexp.MustCompile(`(?m)^  ` + rejected + `(\?)?: (.*);$`).FindStringSubmatch(create)
+		if line == nil {
+			t.Errorf("%s: missing from create input:\n%s", rejected, create)
+			continue
+		}
+		if line[1] != "?" || strings.Contains(line[2], "null") {
+			t.Errorf("%s: want an optional non-null create member, got %q", rejected, line[0])
+		}
 	}
 }
 

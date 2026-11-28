@@ -180,6 +180,7 @@ final class PostsRecord {
     this.externalId,
     this.meta,
     required this.place,
+    this.venue,
     required this.author,
     required this.editors,
     this.secret,
@@ -206,6 +207,7 @@ final class PostsRecord {
         externalId: _pgbOptional(json, 'external_id', _pgbString),
         meta: _pgbOptional(json, 'meta', _pgbJson),
         place: _pgbRequired(json, 'place', _pgbGeoPoint),
+        venue: _pgbOptional(json, 'venue', _pgbGeoPoint),
         author: _pgbRequired(json, 'author', _pgbString),
         editors: _pgbRequired(json, 'editors', _pgbStrings),
         secret: _pgbOptional(json, 'secret', _pgbString),
@@ -251,6 +253,8 @@ final class PostsRecord {
   final pgb.JsonValue? meta;
   /// geoPoint.
   final PgBaseGeoPoint place;
+  /// geoPoint.
+  final PgBaseGeoPoint? venue;
   /// relation to `users`.
   final String author;
   /// relation to `users` (multiple).
@@ -282,6 +286,7 @@ final class PostsCreate {
     this.externalId,
     this.meta,
     required this.place,
+    this.venue,
     required this.author,
     this.editors,
     this.secret,
@@ -317,6 +322,8 @@ final class PostsCreate {
   final pgb.JsonValue? meta;
   /// geoPoint.
   final PgBaseGeoPoint place;
+  /// geoPoint.
+  final PgBaseGeoPoint? venue;
   /// relation to `users`.
   final String author;
   /// relation to `users` (multiple).
@@ -342,6 +349,7 @@ final class PostsCreate {
         if (externalId != null) 'external_id': pgb.JsonString(externalId!),
         if (meta != null) 'meta': meta!,
         'place': place.toJson(),
+        if (venue != null) 'venue': venue!.toJson(),
         'author': pgb.JsonString(author),
         if (editors != null) 'editors': _pgbEncodeStrings(editors!),
         if (secret != null) 'secret': pgb.JsonString(secret!),

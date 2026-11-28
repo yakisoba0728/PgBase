@@ -46,7 +46,18 @@ export async function typedRecords(): Promise<void> {
   void wrongPrice;
 
   await posts.create({ title: "Hello", price: "9.99", place: { lon: 1, lat: 2 }, author: "author-id" }, "typed-create-0001");
-  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", body: null, "views+": 1 }, "typed-create-0002");
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", big_count: null, featured: null, published_at: null, "views+": 1 }, "typed-create-0002");
+  // Non-required editor, geoPoint, multi-select and multiple relation fields may
+  // be omitted, but the server rejects null for them with 422.
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", body: "<p>x</p>", venue: { lon: 1, lat: 1 }, tags: ["news"], editors: [] }, "typed-create-0009");
+  // @ts-expect-error editor input rejects null (type_mismatch).
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", body: null }, "typed-create-0010");
+  // @ts-expect-error geoPoint input rejects null (type_mismatch).
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", venue: null }, "typed-create-0011");
+  // @ts-expect-error multi-select jsonb input rejects null (select_invalid_value).
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", tags: null }, "typed-create-0012");
+  // @ts-expect-error multiple relation input rejects null (relation_invalid_value).
+  await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", editors: null }, "typed-create-0013");
   // @ts-expect-error price is required on create.
   await posts.create({ title: "Hello", place: { lon: 1, lat: 2 }, author: "author-id" }, "typed-create-0003");
   // @ts-expect-error bigint input is a decimal string.

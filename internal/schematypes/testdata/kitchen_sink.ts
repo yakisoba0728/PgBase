@@ -113,6 +113,8 @@ export type PostsRecord = {
   meta: unknown;
   /** geoPoint. */
   place: PgBaseGeoPoint;
+  /** geoPoint. */
+  venue: PgBaseGeoPoint | null;
   /** relation to `users`: record ID. */
   author: string;
   /** relation to `users` (multiple): record IDs. */
@@ -134,11 +136,11 @@ export type PostsCreate = {
   /** text. */
   slug?: string;
   /** editor. */
-  body?: string | null;
+  body?: string;
   /** text limited to the allowed values. */
   status?: "draft" | "published" | "it's $5";
   /** jsonb selection of the allowed values. */
-  tags?: Array<"news" | "tech"> | null;
+  tags?: Array<"news" | "tech">;
   /** integer. */
   views?: number;
   /** bigint as a decimal string. */
@@ -155,10 +157,12 @@ export type PostsCreate = {
   meta?: unknown;
   /** geoPoint. */
   place: PgBaseGeoPoint;
+  /** geoPoint. */
+  venue?: PgBaseGeoPoint;
   /** relation to `users`: record ID. */
   author: string;
   /** relation to `users` (multiple): record IDs. */
-  editors?: string[] | null;
+  editors?: string[];
   /** password. Hidden: only administrators receive it. */
   secret?: string | null;
   /** text. */

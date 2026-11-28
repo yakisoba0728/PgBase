@@ -19,6 +19,7 @@
         {"name": "external_id", "type": "uuid", "required": false, "unique": false, "indexed": false},
         {"name": "meta", "type": "jsonb", "required": false, "unique": false, "indexed": false},
         {"name": "place", "type": "geoPoint", "required": true, "unique": false, "indexed": false},
+        {"name": "venue", "type": "geoPoint", "required": false, "unique": false, "indexed": false},
         {"name": "author", "type": "relation", "required": true, "unique": false, "indexed": false, "relation": {"targetCollection": "users", "cardinality": "single", "onDelete": "restrict"}},
         {"name": "editors", "type": "relation", "required": false, "unique": false, "indexed": false, "relation": {"targetCollection": "users", "cardinality": "multiple", "maxSelect": 5}},
         {"name": "secret", "type": "password", "required": false, "unique": false, "indexed": false, "hidden": true},
