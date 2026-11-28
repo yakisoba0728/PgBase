@@ -349,7 +349,7 @@ func (s *Service) readNativeListInTx(
 		}
 		result := listResult{
 			page: root.page, byteLimited: root.byteLimited, ordered: !rootPlan.order().random(),
-			plan: rootPlan, traversal: traversal,
+			plan: root.plan, traversal: traversal,
 		}
 		if request.projectWire != nil {
 			result.wirePage = &wirePage{anchors: root.candidates, assembler: pageAssembler{
@@ -389,7 +389,7 @@ func (s *Service) readNativeListInTx(
 	result := listResult{
 		page:     projection.applyPage(RecordPage{Items: items, NextCursor: cursor}),
 		expanded: expanded[:keep], querySteps: usage.querySteps, byteLimited: root.byteLimited || keep < len(expanded),
-		ordered: !rootPlan.order().random(), plan: rootPlan, traversal: traversal,
+		ordered: !rootPlan.order().random(), plan: root.plan, traversal: traversal,
 	}
 	if request.projectWire != nil {
 		result.wirePage = &wirePage{anchors: candidates[:keep], assembler: assembler}

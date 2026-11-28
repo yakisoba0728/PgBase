@@ -28,6 +28,9 @@ type rootPageReadRequest struct {
 }
 
 type rootPageReadResult struct {
+	// plan is the request plan with filter time macros bound to the
+	// traversal's reference time; a total counted beside the page uses it.
+	plan             rootPlan
 	page             RecordPage
 	candidates       []pageCandidate
 	order            orderSpec
@@ -72,6 +75,9 @@ func (s *Service) readRootPageInTx(
 		if decoded.Version != cursor.Version5 || (order.privateCursor() && !decoded.PrivateValues) {
 			return rootPageReadResult{}, invalidCursor()
 		}
+		// The traversal's first page issued this expiry from its operation
+		// time; its filter time macros resolve against that same instant.
+		plan = plan.atMacroTime(decoded.ExpiresAt.Add(-cursorTTL))
 		membership, err := s.bindCursorV5(decoded, plan, request.traversal)
 		if err != nil {
 			return rootPageReadResult{}, err
@@ -97,6 +103,7 @@ func (s *Service) readRootPageInTx(
 		}
 		after = &pageBoundary{Values: decoded.Values, membership: membership}
 	} else {
+		plan = plan.atMacroTime(request.operationTime)
 		descriptor, err := s.newCursorV5Descriptor(plan, request.traversal)
 		if err != nil {
 			return rootPageReadResult{}, err
@@ -106,6 +113,7 @@ func (s *Service) readRootPageInTx(
 			after = &pageBoundary{membership: &descriptor.HighWater, membershipOnly: true}
 		}
 	}
+	request.plan, result.plan = plan, plan
 	assembler := pageAssembler{
 		cursors: s.cursors, order: order, expiresAt: result.expiresAt, maximumBytes: maximumRecordPageBytes,
 		cursorV5: result.cursorV5,
