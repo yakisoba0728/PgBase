@@ -179,8 +179,17 @@ func (s *Service) run(ctx context.Context, names func() []string) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if _, err := s.runOnce(ctx, names()); err != nil && ctx.Err() == nil {
+		claimed, err := s.runOnce(ctx, names())
+		if err != nil && ctx.Err() == nil {
 			s.logger.WarnContext(ctx, "scheduled job pass deferred")
+		}
+		// A pass that ran a job looks again at once, so due jobs run back to
+		// back instead of one per tick. An idle or failed pass waits.
+		if err == nil && claimed > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
 		}
 		select {
 		case <-ctx.Done():

@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -352,5 +353,44 @@ func TestHandlerErrorWithUnstorableBytesIsRecorded(t *testing.T) {
 	}
 	if !released || status != "failed" || lastError != "upstream: badbytes�" || runError != lastError {
 		t.Fatalf("released=%t status=%s last_error=%q run error=%q", released, status, lastError, runError)
+	}
+}
+
+// Due jobs run back to back rather than one per one-second tick.
+func TestRunnerDrainsDueJobsWithoutWaitingForTicks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := jobsTestPool(t)
+	registry := NewRegistry()
+	const count = 5
+	ran := make(chan struct{}, count)
+	for index := range count {
+		name := fmt.Sprintf("due-%d", index)
+		insertJob(t, pool, name, "@every 1h")
+		if err := registry.Register(name, func(context.Context, Job) error {
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopping, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- NewService(pool, registry, nil).Run(stopping) }()
+	for range count {
+		select {
+		case <-ran:
+		case <-ctx.Done():
+			t.Fatal("due jobs did not run")
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("%d due jobs took %s; they waited for ticks", count, elapsed)
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run shutdown error = %v", err)
 	}
 }
