@@ -557,20 +557,36 @@ func (s *Service) SetUserVerified(ctx context.Context, id uuid.UUID, verified bo
 func (s *Service) AdminRequestVerification(ctx context.Context, id uuid.UUID) error {
 	return s.requestVerification(ctx, id, false)
 }
+
+// AdminRequestPasswordReset sends a reset link for an administrator or an
+// extension. It does not go through the public request limits: those are
+// keyed by the requester's network and the requested address, and charging
+// them here would let administrators exhaust one shared bucket and spend the
+// user's own forgot-password budget. The mailbox owner stays protected by the
+// per-recipient delivery budget and resend cooldown, which are checked when
+// the link is issued, so a refusal is reported to the caller.
 func (s *Service) AdminRequestPasswordReset(ctx context.Context, id uuid.UUID) error {
-	u, _, err := userPasswordByIDDB(ctx, s.pool, id, false)
-	if err != nil {
+	if err := s.emailReady(); err != nil {
+		return err
+	}
+	if id == uuid.Nil {
 		return ErrNotFound
 	}
-	return s.RequestPasswordResetInCollection(ctx, u.AuthCollectionID, u.Email, "admin-local")
-}
-
-func (s *Service) AdminRequestEmailOTP(ctx context.Context, collectionID, id uuid.UUID) (EmailOTPRequest, error) {
-	u, _, err := userPasswordByIDDB(ctx, s.pool, id, false)
-	if err != nil || u.AuthCollectionID != collectionID {
-		return EmailOTPRequest{}, ErrNotFound
+	u, passwordHash, err := userPasswordByIDDB(ctx, s.pool, id, false)
+	if err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return s.RequestEmailOTPInCollection(ctx, collectionID, u.Email, "admin-local")
+	if !u.Active {
+		return ErrNotFound
+	}
+	raw, err := s.issueEmailActionWithDeliveryBudget(ctx, u.ID, "password_reset", nil, passwordHash, u.Email)
+	if err != nil {
+		return err
+	}
+	return s.sendAction(ctx, u.ID, u.Email, "Reset your password", "reset", raw)
 }
 func (s *Service) authPolicy(ctx context.Context, collectionID uuid.UUID) (AuthPolicy, error) {
 	var p AuthPolicy
