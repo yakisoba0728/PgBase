@@ -648,3 +648,13 @@ UI를 다시 만들며 서버 응답과 코드에서 관찰한 사항이다. `fr
 - **배포**: Dokploy `compose.deploy` deployment `uLGyq2Dr0esFKInD2Vd1T`, 02:37:35Z 생성 → 02:38:32Z done, commit `f34fb961`. migrate exit 0, 앱 healthy. 중단 약 1분 10초.
 - **사후 검증**: 배포 commit `f34fb961`, 72/72·dirty=false, doctor `ok:true`와 `database_role_superuser` 경고 1건(#193부터 표시, compose의 DB 계정이 superuser), PostgreSQL 17.12, 관리자·사용자·파일·레코드 건수와 파일 checksum·`PGBASE_*` 환경 보존(새 compose가 추가한 `PGBASE_FILES_MIGRATION_SCRATCH_DIRECTORY`와 `migration-scratch` volume만 추가), 배포 binary가 후보 image binary와 일치(SHA-256 `9b7cebcc…f858`). 외부에서 `/health/live`·`/health/ready`·`/admin/` 200, 세션 없는 `/api/admin/session` 401, 미등록 경로 404.
 - **남은 것**: 백업은 같은 서버 안에만 있다. 로그인 후 화면·CRUD·realtime·jobs·파일 동작은 확인하지 않았다. TOTP가 켜진 관리자는 첫 로그인 뒤 다음 로그인에서 새 인증 코드를 기다려야 할 수 있다. 이전 image는 schema 72를 거부하므로 롤백은 이 백업과 함께 복원해야 한다. Dokploy API key는 아직 교체하지 않았다.
+
+## 22. 2026-11-29 schema 73(PR #199)과 통합 PR #207(schema 74), Dependabot 통합
+
+기록일: 2026-11-29 KST. 로컬 main을 원격 `95c0a03a`로 맞춘 뒤 정리했다.
+
+- **[PR #199](https://github.com/yakisoba0728/PgBase/pull/199)**(2026-11-24 병합, main `95c0a03a`): migration `000073`(schema 72 → 73). pending 업로드 partial index와 분리 count(450k행 EXPLAIN 약 18,000 → 11 buffer), `record_audit_events_resource_idx`·`record_audit_events_actor_idx`·`record_outbox_created_idx` 제거, 캐시된 변형 hit를 읽기 전용 query 하나로, 다운로드 coordination session 재사용, `pool_max_conns` 기본값 `2 x GOMAXPROCS + 8`(최대 64)와 doctor `database_pool_small`. main push Backend 통과.
+- **[PR #207](https://github.com/yakisoba0728/PgBase/pull/207)**(rebase 병합): #198, #200–#206의 commit을 그대로 쌓았다(§TODO 2026-11-29 항목). #205의 migration `000074` `scheduled_job_runs`로 schema 74. 원래 PR #198·#200–#206은 #207 병합 뒤 닫는다.
+- **Dependabot**: #209–#221을 #207에 실어 함께 검사했고 #208은 #198이 대신한다. 관리자 UI `dist`는 새 의존성으로 다시 build했다.
+- **CI**: #207 첫 실행의 `Go unit` 실패는 `TestGenerateSnapshotSourceIsDeterministicAndBuilds`가 `sum.golang.org` tile을 읽다 `INTERNAL_ERROR`를 받은 일시적 네트워크 오류였다. 병합 여부는 필수 검사 5개 결과로 판단한다.
+- **운영**: schema 72 그대로이고 소유자가 잠시 종료해 두었다(`https://pgbase.yaki.kr`이 Cloudflare 530/1033). 배포·릴리스는 하지 않았다. 72 → 74는 되돌릴 수 없는 stop–migrate–start라 배포 전 백업이 필요하다.
