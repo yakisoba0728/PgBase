@@ -86,6 +86,40 @@ it("selects every record matching the filter and deletes them all, not only the 
   expect(list).toHaveBeenCalledWith("posts", expect.objectContaining({ fields: "id" }));
 });
 
+it("marks other screens stale after a bulk delete, keeping this list's own update fresh", async () => {
+  vi.spyOn(records, "listRecords").mockResolvedValue({ items: [{ id: "r1" }, { id: "r2" }, { id: "r3" }] } as records.RecordPage);
+  vi.spyOn(records, "deleteRecord").mockResolvedValue();
+  // A cascade target and the Users list, both cached and fresh.
+  client.setQueryData(["records", "comments", "list"], { pages: [{ items: [{ id: "c1" }] }], pageParams: [undefined] });
+  client.setQueryData(["auth", "users"], { items: [] });
+  show();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select r1" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select r2" }));
+  await confirmDelete();
+  await waitFor(() => expect(client.getQueryState(["records", "comments", "list"])?.isInvalidated).toBe(true));
+  expect(client.getQueryState(["auth", "users"])?.isInvalidated).toBe(true);
+  const own = client.getQueryCache().findAll({ queryKey: ["records", "posts", "list"] });
+  expect(own.length).toBeGreaterThan(0);
+  for (const query of own) {
+    expect(query.state.isInvalidated).toBe(false);
+    expect((query.state.data as { pages: records.RecordPage[] }).pages.flatMap((page) => page.items.map((item) => item.id))).toEqual(["r3"]);
+  }
+});
+
+it("marks other screens stale after deleting every matching record", async () => {
+  const all = ["r1", "r2", "r3"].map((id) => ({ id }));
+  vi.spyOn(records, "listRecords").mockImplementation(async (_collection, options = {}) =>
+    options.fields === "id" ? { items: all } : { items: all.slice(0, 2), nextCursor: "next", totalItems: 3 },
+  );
+  vi.spyOn(records, "deleteRecord").mockResolvedValue();
+  client.setQueryData(["records", "comments", "list"], { pages: [{ items: [{ id: "c1" }] }], pageParams: [undefined] });
+  show();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select all loaded records" }));
+  fireEvent.click(screen.getByRole("button", { name: "Select all 3 matching" }));
+  await confirmDelete();
+  await waitFor(() => expect(client.getQueryState(["records", "comments", "list"])?.isInvalidated).toBe(true));
+});
+
 it("keeps the original filter on batch deletes, fallbacks and retries", async () => {
   const filter = "id != 'unknown'";
   const rows = [{ id: "r1" }, { id: "r2" }];

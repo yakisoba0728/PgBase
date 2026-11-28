@@ -14,7 +14,7 @@ import {
 import type { Collection } from "../api/collections";
 import { ApiError, captureSessionScope } from "../api/http";
 import { deleteRecord, deleteRecordsBatch, listRecords, type RecordData, type RecordPage } from "../api/records";
-import { errorText, windowOpen, windowShifted } from "../app/queries";
+import { errorText, markStale, windowOpen, windowShifted } from "../app/queries";
 import { Button, IconButton, RefreshButton } from "../components/Button";
 import { ConfirmDialog } from "../components/Dialog";
 import { Dropdown, DropdownItem } from "../components/Popover";
@@ -199,6 +199,9 @@ export function RecordsView({ collection }: { collection: Collection }) {
     });
     // An old run must not edit a replacement session's list cache or navigate it.
     try { scope.check(); } catch { setTask(null); return; }
+    // The safety net a useMutation gets from the MutationCache: cascades and set_null in other collections, views and the
+    // Users list changed too. First, so this collection's own list update below stays fresh.
+    if (outcome.deleted.length) void markStale(queryClient);
     // One list update for the whole run.
     if (Array.isArray(source)) removeFromLists(queryClient, collection.name, outcome.deleted);
     else void queryClient.resetQueries({ queryKey: listKey(collection.name) });
