@@ -41,6 +41,13 @@ still-current self-adopted identity keeps its original error. Once a Future has
 completed, later auth changes cannot retract its value or stop a delayed consumer
 callback. Applications must clear their own caches/subscriptions on auth change.
 
+`changePassword` and `confirmEmailChange` clear the local session only when the
+server confirms the change (it revokes every session then) or when the outcome is
+unknown: a 5xx or a transport failure, where the change may have committed. A
+definite 4xx rejection, such as a wrong current password, a password that fails
+policy or an expired email-change link, keeps the local session. `logout` still
+clears it on every outcome.
+
 Migration: discard `session_changed`, clear session-specific caches, and issue a
 fresh read when appropriate. Never automatically retry a write: it may already
 have committed under the original identity. The guard does not cancel remote

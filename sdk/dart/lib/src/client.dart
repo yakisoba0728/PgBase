@@ -771,12 +771,22 @@ final class PgBaseClient {
     JsonObject body,
     CancellationToken? cancellation,
   ) async {
+    // The server revokes sessions only when the change commits. A definite
+    // 4xx rejection keeps the local session; success, a 5xx or a transport
+    // failure (where the change may have committed) clears it.
     final generation = auth.generation;
     try {
       await request('POST', path, body: body, cancellation: cancellation);
-    } finally {
+    } on PgBaseError catch (error) {
+      if ((error.status < 400 || error.status >= 500) &&
+          generation == auth.generation)
+        await auth.clear();
+      rethrow;
+    } catch (_) {
       if (generation == auth.generation) await auth.clear();
+      rethrow;
     }
+    if (generation == auth.generation) await auth.clear();
   }
 
   Future<JsonObject> _objectRequest(

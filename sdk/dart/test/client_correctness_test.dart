@@ -121,6 +121,36 @@ void main() {
     }
   });
 
+  test('rejected password and email changes keep the local session', () async {
+    final operations = <Future<void> Function(PgBaseClient)>[
+      (client) => client.changePassword('wrong', 'replacement'),
+      (client) => client.confirmEmailChange('expired'),
+    ];
+    for (final operation in operations) {
+      for (final status in [400, 401, 403, 409, 429, 503]) {
+        final client = PgBaseClient(
+          Uri.parse('http://pgbase.test'),
+          httpClient: MockClient(
+            (_) async => http.Response(
+              '{"error":{"code":"rejected"}}',
+              status,
+              headers: const {'content-type': 'application/json'},
+            ),
+          ),
+          auth: AuthStore(initialToken: 'kept'),
+        );
+        await expectLater(
+          operation(client),
+          throwsA(
+            isA<PgBaseError>().having((error) => error.status, 'status', status),
+          ),
+        );
+        // A 5xx leaves the outcome unknown, so the session is dropped.
+        expect(client.auth.token, status >= 500 ? isNull : 'kept');
+      }
+    }
+  });
+
   test(
     'record reads cancel duplicates through body consumption, including query',
     () async {

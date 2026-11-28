@@ -108,20 +108,13 @@ export class PgBaseClient {
     return operation;
   }
 
-  async changePassword(
+  /** Clears the local session once the server confirms the change or the outcome is unknown. */
+  changePassword(
     currentPassword: string,
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    const generation = this.auth.generation;
-    try {
-      await this.request<void>("/api/v1/auth/change-password", {
-        method: "POST",
-        body: JSON.stringify({ currentPassword, newPassword }),
-      }, signal);
-    } finally {
-      if (generation === this.auth.generation) this.auth.clear();
-    }
+    return this.clearAfter("/api/v1/auth/change-password", JSON.stringify({ currentPassword, newPassword }), signal);
   }
 
   requestPasswordReset(email: string, signal?: AbortSignal): Promise<void> {
@@ -172,16 +165,26 @@ export class PgBaseClient {
     }, signal);
   }
 
-  async confirmEmailChange(token: string, signal?: AbortSignal): Promise<void> {
+  /** Clears the local session once the server confirms the change or the outcome is unknown. */
+  confirmEmailChange(token: string, signal?: AbortSignal): Promise<void> {
+    return this.clearAfter("/api/v1/auth/confirm-email-change", JSON.stringify({ token }), signal);
+  }
+
+  /**
+   * The server revokes sessions only when the change commits. A definite
+   * 4xx rejection keeps the local session; success, a 5xx or a transport
+   * failure (where the change may have committed) clears it.
+   */
+  private async clearAfter(path: string, body: string, signal?: AbortSignal): Promise<void> {
     const generation = this.auth.generation;
     try {
-      await this.request<void>("/api/v1/auth/confirm-email-change", {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      }, signal);
-    } finally {
-      if (generation === this.auth.generation) this.auth.clear();
+      await this.request<void>(path, { method: "POST", body }, signal);
+    } catch (error) {
+      const rejected = error instanceof PgBaseError && error.status >= 400 && error.status < 500;
+      if (!rejected && generation === this.auth.generation) this.auth.clear();
+      throw error;
     }
+    if (generation === this.auth.generation) this.auth.clear();
   }
 
   records<T extends RecordData = RecordData>(collection: string): Records<T> {

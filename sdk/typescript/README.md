@@ -46,6 +46,8 @@ A current login or refresh can still adopt its own replacement token after its g
 
 Authentication completion checks the generation again immediately before adoption and after its own save. Concurrent completions that already read their bodies cannot both return conflicting sessions: one adoption invalidates the other. Reentrant persistence/listener changes also invalidate the old result; a persistence failure under the still-current self-adopted session keeps its original error. SDK response mapping and upload helpers check through their final asynchronous work. Once a Promise has fulfilled, later auth changes cannot retract that value or prevent a delayed consumer callback; applications must clear their own caches/subscriptions on auth change.
 
+`changePassword` and `confirmEmailChange` clear the local session only when the server confirms the change (it revokes every session then) or when the outcome is unknown: a 5xx or a transport failure, where the change may have committed. A definite 4xx rejection, such as a wrong current password (401 `invalid_credentials`), a password that fails policy (400) or an expired email-change link, keeps the local session. `logout` still clears it on every outcome.
+
 Migration: handle `session_changed` as an obsolete result, discard session-specific UI/cache state, and issue a fresh read if appropriate. No mutation is retried automatically: it may already have committed under the original identity. This check does not cancel server-side work, revoke previously returned download URLs, or control requests the application sends directly with `fetch`.
 
 ## Administrator session lifetime

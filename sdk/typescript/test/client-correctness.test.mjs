@@ -318,6 +318,34 @@ test("stale auth revocation responses preserve a newer saved session", async () 
   }
 });
 
+test("rejected password and email changes keep the local session", async () => {
+  const actions = [
+    (client) => client.changePassword("wrong", "new"),
+    (client) => client.confirmEmailChange("expired"),
+  ];
+  for (const action of actions) {
+    for (const status of [400, 401, 403, 409, 429]) {
+      const client = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "rejected" } }, { status }) });
+      client.auth.save("kept", { id: "user" });
+      await assert.rejects(action(client), { status, code: "rejected" });
+      assert.equal(client.auth.token, "kept");
+      assert.deepEqual(client.auth.record, { id: "user" });
+    }
+    for (const failure of [() => Response.json({ error: { code: "failed" } }, { status: 503 }), () => { throw new TypeError("network"); }]) {
+      const client = new PgBaseClient("http://pgbase.test", { fetch: async () => failure() });
+      client.auth.save("uncertain", { id: "user" });
+      await assert.rejects(action(client));
+      assert.equal(client.auth.token, null);
+    }
+  }
+  for (const status of [400, 401]) {
+    const client = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "rejected" } }, { status }) });
+    client.auth.save("stale", { id: "user" });
+    await assert.rejects(client.logout(), { status });
+    assert.equal(client.auth.token, null);
+  }
+});
+
 test("OAuth cancelled while opening never starts the callback adapter", async () => {
   const controller = new AbortController();
   let callbacks = 0;

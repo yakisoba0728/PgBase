@@ -38,6 +38,7 @@ export declare class PgBaseClient {
     /** Internal session rotation/logout ordering shared by public and realm auth. */
     _refresh(path: string, signal?: AbortSignal): Promise<UserSession>;
     _logout(path: string, signal?: AbortSignal): Promise<void>;
+    /** Clears the local session once the server confirms the change or the outcome is unknown. */
     changePassword(currentPassword: string, newPassword: string, signal?: AbortSignal): Promise<void>;
     requestPasswordReset(email: string, signal?: AbortSignal): Promise<void>;
     requestOTP(email: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<Partial<{
@@ -49,7 +50,14 @@ export declare class PgBaseClient {
     requestVerification(signal?: AbortSignal): Promise<void>;
     confirmVerification(token: string, signal?: AbortSignal): Promise<void>;
     requestEmailChange(currentPassword: string, newEmail: string, signal?: AbortSignal): Promise<void>;
+    /** Clears the local session once the server confirms the change or the outcome is unknown. */
     confirmEmailChange(token: string, signal?: AbortSignal): Promise<void>;
+    /**
+     * The server revokes sessions only when the change commits. A definite
+     * 4xx rejection keeps the local session; success, a 5xx or a transport
+     * failure (where the change may have committed) clears it.
+     */
+    private clearAfter;
     records<T extends RecordData = RecordData>(collection: string): Records<T>;
     /**
      * Constructs a pgBase filter expression without interpolating values.
