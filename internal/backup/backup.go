@@ -414,7 +414,7 @@ var syncFile = func(file *os.File) error { return file.Sync() }
 var syncPath = syncDirectory
 
 func syncExistingFile(path string) error {
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	file, err := os.OpenFile(path, syncOpenFlag, 0)
 	if err != nil {
 		return err
 	}

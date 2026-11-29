@@ -18,6 +18,10 @@ func DurableRename(source, destination string) error {
 	return syncDirectory(filepath.Dir(destination))
 }
 
+// syncOpenFlag opens an existing file only to fsync it. POSIX fsync needs no
+// write access, and a tool such as pg_dump may leave its output read-only.
+const syncOpenFlag = os.O_RDONLY
+
 // syncDirectory persists the entries of an existing directory.
 func syncDirectory(path string) error {
 	directory, err := os.Open(path)
