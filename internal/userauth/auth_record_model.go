@@ -1,6 +1,7 @@
 package userauth
 
 import (
+	"context"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -241,12 +242,15 @@ func validAuthFieldValue(field schema.FieldInput, value any, storedPasswords boo
 
 // prepareAuthPasswordFields hashes only explicitly supplied custom password
 // attributes. Empty values during an update retain the existing hash, matching
-// PocketBase's unchanged-password patch behavior.
-func prepareAuthPasswordFields(fields []schema.FieldInput, attributes map[string]any, create bool) (map[string]any, bool) {
+// PocketBase's unchanged-password patch behavior. Every supplied value is
+// validated before the first hash, so an invalid request costs no KDF run.
+// It returns ErrValidation for an invalid value and hash's error otherwise.
+func prepareAuthPasswordFields(fields []schema.FieldInput, attributes map[string]any, create bool, hash func(string) (string, error)) (map[string]any, error) {
 	result := make(map[string]any, len(attributes))
 	for name, value := range attributes {
 		result[name] = value
 	}
+	pending := map[string]string{}
 	for _, field := range fields {
 		if field.Type != schema.TypePassword {
 			continue
@@ -257,26 +261,47 @@ func prepareAuthPasswordFields(fields []schema.FieldInput, attributes map[string
 		}
 		plaintext, ok := value.(string)
 		if !ok {
-			return nil, false
+			return nil, ErrValidation
 		}
 		if !create && plaintext == "" {
 			delete(result, field.Name)
 			continue
 		}
 		if !validAuthFieldValue(field, plaintext, false) || create && field.Required && plaintext == "" {
-			return nil, false
+			return nil, ErrValidation
 		}
 		if plaintext == "" {
 			delete(result, field.Name)
 			continue
 		}
-		hash, err := passwordfield.Hash(plaintext)
-		if err != nil {
-			return nil, false
-		}
-		result[field.Name] = hash
+		pending[field.Name] = plaintext
 	}
-	return result, true
+	for name, plaintext := range pending {
+		encoded, err := hash(plaintext)
+		if err != nil {
+			return nil, err
+		}
+		result[name] = encoded
+	}
+	return result, nil
+}
+
+// customPasswordHasher hashes custom password field values through the same
+// fail-fast KDF admission as account passwords: when every slot is busy the
+// request is refused with ErrRateLimited instead of running another 64 MiB
+// Argon2id computation.
+func (s *Service) customPasswordHasher(ctx context.Context) func(string) (string, error) {
+	return func(plaintext string) (string, error) {
+		release, err := admit(s.passwordSlots)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return passwordfield.Hash(plaintext)
+	}
 }
 
 func publicAuthFields(attributes map[string]any, fields []schema.FieldInput) map[string]any {

@@ -422,6 +422,33 @@ func TestBackupDocumentationCoversEverySystemSchema(t *testing.T) {
 	}
 }
 
+// CodeQL results never reach the code-scanning API by design, so the SARIF
+// artifacts are the only record; keep them long enough for a security review
+// and keep the recheck path documented next to that design choice.
+func TestSourceSecurityEvidenceOutlivesASecurityReview(t *testing.T) {
+	contents, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "source-security.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := string(contents)
+	if !strings.Contains(workflow, "upload: never") {
+		t.Fatal("source-security analysis started uploading; revisit the artifact-only evidence contract")
+	}
+	retention := regexp.MustCompile(`(?m)^\s+retention-days: (\d+)$`).FindAllStringSubmatch(workflow, -1)
+	if len(retention) != 1 || retention[0][1] != "90" {
+		t.Fatalf("source-security artifact retention = %q, want one 90-day upload", retention)
+	}
+	security, err := os.ReadFile(filepath.Join("..", "..", "SECURITY.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"no analysis found", "source-security-go-<sha>", "scripts/summarize-codeql.py"} {
+		if !strings.Contains(string(security), marker) {
+			t.Errorf("SECURITY.md does not explain the CodeQL recheck path: missing %q", marker)
+		}
+	}
+}
+
 func readDrillSources(t *testing.T) string {
 	t.Helper()
 	sources, err := filepath.Glob(filepath.Join("..", "..", "tests", "restore", "*.go"))

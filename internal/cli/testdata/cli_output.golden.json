@@ -4,19 +4,19 @@
       "name": "ordinary help",
       "exit": 2,
       "stdout": "",
-      "stderr": "usage: pgbase <serve, migrate, migration, admin, doctor, schema-index, membership, backup, js, version, update> [arguments]\n"
+      "stderr": "usage: pgbase <serve, migrate, migration, admin, doctor, schema, schema-index, membership, backup, js, version, update> [arguments]\n"
     },
     {
       "name": "unknown command",
       "exit": 2,
       "stdout": "",
-      "stderr": "pgbase: unknown command \"unknown\"\nusage: pgbase <serve, migrate, migration, admin, doctor, schema-index, membership, backup, js, version, update> [arguments]\n"
+      "stderr": "pgbase: unknown command \"unknown\"\nusage: pgbase <serve, migrate, migration, admin, doctor, schema, schema-index, membership, backup, js, version, update> [arguments]\n"
     },
     {
       "name": "invalid configuration",
       "exit": 2,
       "stdout": "",
-      "stderr": "pgbase: invalid configuration\n"
+      "stderr": "pgbase: invalid configuration: PGBASE_DATABASE_URL: is required\n"
     },
     {
       "name": "successful command streams",

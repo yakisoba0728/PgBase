@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/yakisoba0728/PgBase/internal/identity"
 	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordidentity"
 	"github.com/yakisoba0728/PgBase/internal/schema"
@@ -112,9 +113,26 @@ func cloneRecordData(source map[string]any) map[string]any {
 	return clone
 }
 
-func (s *Service) resolveRelationIdentities(ctx context.Context, tx recordidentity.DB, catalog schema.Catalog, collection schema.Collection, input map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+// resolveRelationIdentities replaces the public relation target IDs of input
+// with internal ones. An administrator or service caller that names a text ID
+// no record holds gets not-found, as before. A user or anonymous caller does
+// not: the ID becomes an internal ID no record has, so relation.Write.Lock
+// answers it with relation_target_invalid on its field exactly as it answers a
+// missing UUID target, and the field-order rule of normalizeRelationLockError
+// applies to it. A hidden text target already reaches that same answer through
+// authorizeRelationTargets, so a write cannot tell a hidden text ID from a
+// missing one either. The same text ID maps to the same stand-in within one
+// request, so a repeated missing ID is a duplicate exactly like a repeated
+// hidden one.
+func (s *Service) resolveRelationIdentities(ctx context.Context, tx recordidentity.DB, catalog schema.Catalog, collection schema.Collection, principal Principal, input map[string]json.RawMessage) (map[string]json.RawMessage, error) {
 	result := cloneRawInput(input)
 	collections := catalogCollectionsByID(catalog)
+	uniformMissing := principal.Kind == PrincipalUser || principal.Kind == identity.Anonymous
+	type missingTarget struct {
+		collection uuid.UUID
+		public     string
+	}
+	standIns := map[missingTarget]uuid.UUID{}
 	for _, field := range collection.Fields {
 		if field.Relation == nil {
 			continue
@@ -137,9 +155,27 @@ func (s *Service) resolveRelationIdentities(ctx context.Context, tx recordidenti
 		} else if json.Unmarshal(raw, &public) != nil || public == nil {
 			return nil, &Error{Code: CodeInvalidRecordID}
 		}
-		ids, err := s.identities.ResolveMany(ctx, tx, target, public)
+		var ids []uuid.UUID
+		var err error
+		if uniformMissing {
+			ids, err = s.identities.LookupMany(ctx, tx, target, public)
+		} else {
+			ids, err = s.identities.ResolveMany(ctx, tx, target, public)
+		}
 		if err != nil {
 			return nil, normalizeIdentityMutationError(err)
+		}
+		for i := range ids {
+			if ids[i] != uuid.Nil {
+				continue
+			}
+			key := missingTarget{collection: target.ID, public: public[i]}
+			standIn, ok := standIns[key]
+			if !ok {
+				standIn = uuid.New()
+				standIns[key] = standIn
+			}
+			ids[i] = standIn
 		}
 		var encoded []byte
 		if field.Relation.Cardinality == schema.RelationSingle {

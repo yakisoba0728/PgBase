@@ -38,7 +38,7 @@ Editor fields support ordinary text comparisons, including `:lower`.
 
 A geo point is exactly `{"lon": number, "lat": number}`. Both members are required, extra members and non-finite or nonnumeric values are rejected, longitude must be between -180 and 180, and latitude between -90 and 90. Omission uses `{lon:0,lat:0}`. Explicit `null` is rejected. An optional field accepts the zero point; a required field rejects it while accepting a point where either coordinate alone is nonzero.
 
-Geo point columns are non-null `jsonb` with the zero-point default. They cannot be unique or have a custom default. An indexed field supports numeric filter and sort paths `field.lon` and `field.lat`, including paths through bounded single relations. Other JSON properties and deeper paths are rejected. Cursor identity binds the field and coordinate, so `lat` and `lon` cursors cannot be interchanged.
+Geo point columns are non-null `jsonb` with the zero-point default. They cannot be unique or have a custom default. An indexed field supports numeric filter and sort paths `field.lon` and `field.lat`, including paths through bounded single relations. Other JSON properties and deeper paths are rejected. Cursor identity binds the field and coordinate, so `lat` and `lon` cursors cannot be interchanged. The field index does not serve a coordinate expression, so a coordinate sort sorts the collection on every page and is refused with `sort=relation_sort_budget_exceeded` above 100,000 rows; a root coordinate sort issues ordinary value cursors, so a change to the last row of a page does not invalidate the next page.
 
 Typed record rules accept the same `field.lon` and `field.lat` paths. PocketBase permits general JSON-property traversal after a geoPoint field; PgBase deliberately limits this to the two defined coordinates.
 
@@ -64,7 +64,9 @@ All four logical types and their options round-trip through catalog responses an
 
 Numeric fields accept `field+` and `field-` mutation keys. Select and relation
 fields accept `field+` (append), `+field` (prepend), and `field-` (remove).
-Bigint/numeric operands retain their exact decimal-string transport; relation
+Removing the current value of a single select or single relation clears the
+field to `null`, as an explicit `null` would; a required field then reports
+`required`. Bigint/numeric operands retain their exact decimal-string transport; relation
 writes retain duplicate rejection and target authorization. File modifiers use
 the multipart batch attachment lifecycle rather than direct JSON file values.
 PgBase does not accept a text `:autogenerate` write key; absent-on-create is the

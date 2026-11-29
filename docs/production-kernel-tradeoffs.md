@@ -27,8 +27,8 @@
 | JSON과 numeric을 lossless하게 처리하고 UTF-8을 엄격 검증 | 큰 정수·극단 지수·Unicode의 조용한 손상 방지 | 일반 JSON decoder보다 구현과 UI 의존성이 복잡 | 공개 SDK도 동일한 정밀도 계약을 구현할 때 |
 | 동적 table 대신 `pgbase_meta` sidecar에 record revision 저장 | 1,597개 사용자 필드 + 시스템 열 3개의 PostgreSQL 1,600열 상한을 깨지 않고 optimistic concurrency 제공 | 지원 writer를 우회한 직접 SQL은 revision/audit/outbox와 relation delete/lock invariants를 갱신하지 않음 | 별도 CDC/direct-SQL capture 계약을 승인할 때 |
 | `/api/v1` missing guard header는 compatibility로 명시하고 UI는 즉시 strict header 사용 | 기존 pre-v0.1 client body/status를 보존하면서 안전한 경로를 기본 UX로 만듦 | 외부 legacy client는 여전히 non-idempotent create/last-write-wins를 선택할 수 있음 | versioned public API에서 key/If-Match를 400/428로 강제할 때 |
-| 성공 mutation과 revision/audit/outbox/idempotency 결과를 한 transaction에서 기록 | 응답 유실 replay, stale-write 방지와 향후 durable delivery 원본을 하나의 commit으로 보장 | 매 write의 metadata/JSONB 비용과 지속 증가하는 outbox | delivery retention, partitioning과 archival 용량 근거가 생길 때 |
-| audit에는 actor/action/resource/hash만, outbox에는 versioned delta만 저장 | record 값의 장기 audit 복제와 대형 full-snapshot write amplification 방지 | audit만으로 과거 record 전체 복원 불가, future policy projection은 새 payload version 필요 | 규제형 full history 또는 public-rule snapshot 요구가 승인될 때 |
+| 성공 mutation과 revision/audit/outbox/idempotency 결과를 한 transaction에서 기록 | 응답 유실 replay, stale-write 방지와 향후 durable delivery 원본을 하나의 commit으로 보장 | 매 write의 metadata/JSONB 비용. 배달된 outbox row는 outbox retention(기본 7일)이 지나면 삭제되고 audit event만 남음 | partitioning과 archival 용량 근거가 생길 때 |
+| audit에는 actor/action/resource/hash만 저장. outbox는 realtime 권한 평가를 위해 public record와 owner snapshot을 함께 저장 | record 값의 장기 audit 복제 방지. outbox의 full-snapshot 비용은 retention으로 기간을 제한 | audit만으로 과거 record 전체 복원 불가, outbox retention 기간 동안은 삭제된 값도 outbox에 남음 | 규제형 full history 또는 public-rule snapshot 요구가 승인될 때 |
 
 ## 3. 인증과 보안 경계
 

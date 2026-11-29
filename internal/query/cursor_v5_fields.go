@@ -19,6 +19,9 @@ type cursorV5FieldComparison struct {
 	Left     cursorV5FieldOperand `json:"left"`
 	Right    cursorV5FieldOperand `json:"right"`
 	Operator string               `json:"operator"`
+	// PercentWildcard marks a PocketBase-compatible contains, whose other
+	// field is a LIKE pattern rather than a literal substring.
+	PercentWildcard bool `json:"pocketBaseLike,omitempty"`
 }
 
 // Field comparisons cannot share a literal descriptor: the old descriptor
@@ -33,7 +36,11 @@ func encodeCursorV5FieldComparison(comparison *plannedRelationComparison) (json.
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(cursorV5FieldComparison{Kind: "field-comparison", Left: left, Right: right, Operator: comparison.input.operator})
+	contains := comparison.input.operator == "~" || comparison.input.operator == "!~"
+	return json.Marshal(cursorV5FieldComparison{
+		Kind: "field-comparison", Left: left, Right: right, Operator: comparison.input.operator,
+		PercentWildcard: contains && comparison.input.percentWildcard,
+	})
 }
 
 func cursorV5ComparisonOperand(field *schema.Field, modifier string, identityCollection uuid.UUID) (cursorV5FieldOperand, error) {

@@ -2,6 +2,15 @@ export type User = { id: string; email: string; createdAt: string; verified?: bo
 export type UserSession = { token?: string; user: User; expiresAt: string; impersonated?: boolean; impersonatingAdministratorId?: string };
 export type GeoPoint = { lon: number; lat: number };
 export type RecordData = Record<string, unknown>;
+/** One collection of a generated `Collections` map: its record and create input types. A view's create is `never`. */
+export type CollectionTypes = { record: RecordData; create: RecordData };
+/**
+ * Collection name to types, as `pgbase schema types --lang ts` generates it.
+ * Pass it as `new PgBaseClient<Collections>(url)` so `records("posts")` infers the record type.
+ */
+export type CollectionTypeMap = { [collection: string]: CollectionTypes };
+/** The create input a typed collection accepts: its generated create type plus mutation modifiers. */
+export type CollectionCreateInput<E extends CollectionTypes> = E["create"] & RecordModifiers;
 /** Values accepted by [PgBaseClient.filter] placeholder substitution. */
 export type FilterParams = Record<string, unknown>;
 
@@ -45,7 +54,15 @@ export type AuthCreationOptions<T extends RecordData = RecordData> = RecordWrite
 export type OAuthStartOptions = { requireCodeVerifier?: boolean };
 /** `codeVerifier` is the value returned by start/link; it must match whenever sent. */
 export type OAuthCompleteOptions<T extends RecordData = RecordData> = AuthCreationOptions<T> & { codeVerifier?: string };
-export type BatchOptions = Pick<Query, "fields" | "requestKey">;
+/**
+ * Which record routes a client uses. `user` (the default) sends the signed-in
+ * user's bearer to `/api/v1/user/...`; `public` calls the anonymous
+ * `/api/v1/public/...` routes without any Authorization header, so a signed-out
+ * visitor can read or write a collection that opted in to anonymous access.
+ */
+export type RecordScope = "user" | "public";
+export type RecordsOptions = { scope?: RecordScope };
+export type BatchOptions = Pick<Query, "fields" | "requestKey"> & { scope?: RecordScope };
 export type RecordEvent = {
   /** Durable outbox event UUID, distinct from the SSE delivery cursor. */
   eventId: string;
@@ -121,6 +138,8 @@ export class PgBaseError extends Error {
     readonly details: Record<string, string[]> = {},
     readonly etag?: string,
     readonly retryAfter?: string,
+    /** The server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    readonly requestId?: string,
   ) {
     super(code);
     this.name = "PgBaseError";
@@ -128,8 +147,8 @@ export class PgBaseError extends Error {
 }
 
 export class MFAChallengeError extends PgBaseError {
-  constructor(status: number, code: string, details: Record<string, string[]>, readonly challenge: MFAChallenge) {
-    super(status, code, details);
+  constructor(status: number, code: string, details: Record<string, string[]>, readonly challenge: MFAChallenge, metadata: Pick<PgBaseError, "etag" | "retryAfter" | "requestId"> = {}) {
+    super(status, code, details, metadata.etag, metadata.retryAfter, metadata.requestId);
     this.name = "MFAChallengeError";
   }
 }

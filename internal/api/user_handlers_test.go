@@ -191,6 +191,32 @@ func TestUserAuthFailuresAreRedactedAndClassified(t *testing.T) {
 	}
 }
 
+// An administrator action refused by a userauth limit (for example a reset
+// mail inside the recipient's resend cooldown) answers 429 with Retry-After,
+// not 503.
+func TestAuthAdministrationErrorReportsRateLimits(t *testing.T) {
+	for _, tc := range []struct {
+		err              error
+		status           int
+		code, retryAfter string
+	}{
+		{&userauth.RateLimitedError{RetryAfter: 41*time.Second + time.Millisecond}, 429, "rate_limited", "42"},
+		{userauth.ErrRateLimited, 429, "rate_limited", "60"},
+		{errors.New("database failed with secret-sentinel"), 503, "auth_administration_unavailable", ""},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/api/admin/users/x/send-password-reset", nil)
+		writeAuthAdministrationError(w, r, tc.err)
+		if w.Code != tc.status {
+			t.Fatalf("status=%d want=%d", w.Code, tc.status)
+		}
+		assertErrorCode(t, w.Body.Bytes(), tc.code)
+		if w.Header().Get("Retry-After") != tc.retryAfter {
+			t.Fatalf("rate-limit retry header=%q", w.Header().Get("Retry-After"))
+		}
+	}
+}
+
 func TestPublicRoutesPreserveAdmissionAndBudgetContracts(t *testing.T) {
 	d := completeDependencies(Dependencies{UserAuth: &stubUserAuth{}, RecordAccess: stubRecordAccess{}, AdminUI: http.NewServeMux(), MetricsExposition: http.NewServeMux()})
 	routes := declareRoutes(d, true)

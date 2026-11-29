@@ -100,6 +100,60 @@ void main() {
   }
 
   test(
+    'the replay cursor is kept for a token refresh and dropped for another principal',
+    () async {
+      final transport = _RealtimeTransport();
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test'),
+        httpClient: transport,
+      );
+      User user(String id) =>
+          User(id: id, email: '$id@example.test', createdAt: '');
+      Future<void> receive(int id) async {
+        transport.connections.last.write(
+          'id: $id\nevent: notes/*\ndata: {"action":"create","record":{"id":"r"}}\n\n',
+        );
+        for (
+          var i = 0;
+          i < 20 && client.realtime.status.lastEventId != '$id';
+          i++
+        ) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        expect(client.realtime.status.lastEventId, '$id');
+      }
+
+      String? lastEventId(int connection) =>
+          transport.connections[connection].request.headers['last-event-id'];
+      try {
+        await client.auth.save('token-A1', record: user('A'));
+        await client.realtime.subscribe('notes/*', (_) {});
+        await receive(5);
+        // Refreshing the same user's token keeps the checkpoint.
+        await client.auth.save('token-A2', record: user('A'));
+        await client.realtime.subscribe('notes/*', (_) {});
+        expect(lastEventId(1), '5');
+        await receive(6);
+        // Another user starts without it.
+        await client.auth.save('token-B', record: user('B'));
+        await client.realtime.subscribe('notes/*', (_) {});
+        expect(lastEventId(2), isNull);
+        await receive(7);
+        // So does a guest, even when the stream stopped before the logout.
+        await client.realtime.unsubscribe();
+        await client.auth.clear();
+        await client.realtime.subscribe('notes/*', (_) {});
+        expect(lastEventId(3), isNull);
+      } finally {
+        await client.realtime.unsubscribe();
+        for (final connection in transport.connections) {
+          await connection.close();
+        }
+      }
+    },
+  );
+
+  test(
     'closing a client disposes its stream without closing a borrowed transport',
     () async {
       final transport = _RealtimeTransport(holdFirstAbort: true);

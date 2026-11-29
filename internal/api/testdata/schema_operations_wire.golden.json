@@ -1336,6 +1336,12 @@
           ]
         },
         {
+          "name": "Access-Control-Max-Age",
+          "values": [
+            "7200"
+          ]
+        },
+        {
           "name": "Cache-Control",
           "values": [
             "no-store"

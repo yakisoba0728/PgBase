@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,5 +286,111 @@ func insertJob(t *testing.T, pool *database.Pool, name, schedule string) {
 	if _, err := pool.Exec(context.Background(), `INSERT INTO pgbase_meta.scheduled_jobs(id,name,schedule,next_run_at)
  VALUES($1,$2,$3,clock_timestamp()-interval '1 second')`, uuid.New(), name, schedule); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A graceful stop usually ends the handler through its context. Its
+// completion must still release the lease and record the failed run with
+// backoff instead of leaving the job leased until expiry.
+func TestShutdownCompletesTheInterruptedOrdinaryJob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := jobsTestPool(t)
+	insertJob(t, pool, "interrupted", "@every 1h")
+	registry := NewRegistry()
+	started := make(chan struct{})
+	if err := registry.Register("interrupted", func(ctx context.Context, _ Job) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewService(pool, registry, nil)
+	stopping, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(stopping) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("handler did not start")
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run shutdown error = %v", err)
+	}
+	var released, failed, backedOff bool
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT j.lease_token IS NULL AND j.lease_until IS NULL,j.last_error IS NOT NULL,j.next_run_at>clock_timestamp(),r.status
+ FROM pgbase_meta.scheduled_jobs j JOIN pgbase_meta.scheduled_job_runs r ON r.job_id=j.id WHERE j.name='interrupted'`).Scan(&released, &failed, &backedOff, &status); err != nil {
+		t.Fatal(err)
+	}
+	if !released || !failed || !backedOff || status != "failed" {
+		t.Fatalf("interrupted job released=%t failed=%t backedOff=%t run=%s", released, failed, backedOff, status)
+	}
+}
+
+// PostgreSQL text rejects NUL and invalid UTF-8. A handler error carrying
+// such bytes must still be recorded and must release the lease.
+func TestHandlerErrorWithUnstorableBytesIsRecorded(t *testing.T) {
+	ctx := t.Context()
+	pool := jobsTestPool(t)
+	insertJob(t, pool, "raw-error", "@every 1h")
+	registry := NewRegistry()
+	if err := registry.Register("raw-error", func(context.Context, Job) error {
+		return errors.New("upstream: bad\x00bytes\xff")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewService(pool, registry, nil).RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var released bool
+	var lastError, runError, status string
+	if err := pool.QueryRow(ctx, `SELECT j.lease_token IS NULL,j.last_error,r.error,r.status
+ FROM pgbase_meta.scheduled_jobs j JOIN pgbase_meta.scheduled_job_runs r ON r.job_id=j.id WHERE j.name='raw-error'`).Scan(&released, &lastError, &runError, &status); err != nil {
+		t.Fatal(err)
+	}
+	if !released || status != "failed" || lastError != "upstream: badbytes�" || runError != lastError {
+		t.Fatalf("released=%t status=%s last_error=%q run error=%q", released, status, lastError, runError)
+	}
+}
+
+// Due jobs run back to back rather than one per one-second tick.
+func TestRunnerDrainsDueJobsWithoutWaitingForTicks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := jobsTestPool(t)
+	registry := NewRegistry()
+	const count = 5
+	ran := make(chan struct{}, count)
+	for index := range count {
+		name := fmt.Sprintf("due-%d", index)
+		insertJob(t, pool, name, "@every 1h")
+		if err := registry.Register(name, func(context.Context, Job) error {
+			ran <- struct{}{}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopping, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- NewService(pool, registry, nil).Run(stopping) }()
+	for range count {
+		select {
+		case <-ran:
+		case <-ctx.Done():
+			t.Fatal("due jobs did not run")
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("%d due jobs took %s; they waited for ticks", count, elapsed)
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run shutdown error = %v", err)
 	}
 }

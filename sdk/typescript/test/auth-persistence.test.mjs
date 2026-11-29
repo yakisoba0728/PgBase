@@ -61,3 +61,112 @@ test("storage failures still notify active auth consumers while propagating pers
     assert.deepEqual(generations, [1, 2]);
   }
 });
+
+function sharedStorage() {
+  const entries = new Map();
+  return { getItem: (key) => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value), removeItem: (key) => entries.delete(key) };
+}
+function storageEvent(storageArea, key) {
+  return Object.assign(new Event("storage"), { storageArea, key });
+}
+
+test("browser auth storage adopts a session another tab saved", async () => {
+  const storage = sharedStorage();
+  const tabA = new EventTarget();
+  const tabB = new EventTarget();
+  const a = new sdk.AuthStore(sdk.browserAuthStorage(storage, undefined, tabA));
+  a.save("T1", { id: "user" });
+  let release;
+  const b = new sdk.AuthStore(sdk.browserAuthStorage(storage, undefined, tabB));
+  const client = new sdk.PgBaseClient("http://pgbase.test", { auth: b, fetch: () => new Promise((resolve) => { release = () => resolve(Response.json({ items: [] })); }) });
+  const generations = [];
+  b._onChange((generation) => generations.push(generation));
+  const pending = client.records("notes").list();
+  // Tab A rotates the single-use token; the browser tells tab B.
+  a.save("T2", { id: "user", email: "rotated@example.test" });
+  tabB.dispatchEvent(storageEvent(storage, "pgbase.user.auth"));
+  assert.equal(b.token, "T2");
+  assert.deepEqual(b.record, { id: "user", email: "rotated@example.test" });
+  assert.deepEqual(generations, [1]);
+  release();
+  await assert.rejects(pending, { status: 403, code: "session_changed" });
+  // Repeated or unrelated events change nothing.
+  tabB.dispatchEvent(storageEvent(storage, "pgbase.user.auth"));
+  tabB.dispatchEvent(storageEvent(storage, "other.key"));
+  tabB.dispatchEvent(storageEvent(sharedStorage(), "pgbase.user.auth"));
+  assert.deepEqual(generations, [1]);
+  // A logout in tab A signs tab B out too.
+  a.clear();
+  tabB.dispatchEvent(storageEvent(storage, null));
+  assert.equal(b.token, null);
+  assert.deepEqual(generations, [1, 2]);
+  b.dispose();
+  a.save("T3", { id: "user" });
+  tabB.dispatchEvent(storageEvent(storage, "pgbase.user.auth"));
+  assert.equal(b.token, null);
+});
+
+test("a stale tab's logout does not remove a newer session another tab stored", () => {
+  for (const [make, key] of [[sdk.browserAuthStorage, "pgbase.user.auth"], [sdk.browserTokenStorage, "pgbase.user.token"]]) {
+    const storage = sharedStorage();
+    const a = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    a.save("T1", { id: "user" });
+    const b = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    a.save("T2", { id: "user" });
+    // Tab B has not seen the storage event yet when it signs out.
+    b.clear();
+    assert.equal(b.token, null);
+    assert.notEqual(storage.getItem(key), null, `${key} keeps tab A's session`);
+    assert.equal(new sdk.AuthStore(make(storage, undefined, new EventTarget())).token, "T2");
+    // Its own session is still removed.
+    a.clear();
+    assert.equal(storage.getItem(key), null);
+  }
+});
+
+test("logout removes a stored session this tab replaced without writing it", () => {
+  for (const [make, key] of [[sdk.browserAuthStorage, "pgbase.user.auth"], [sdk.browserTokenStorage, "pgbase.user.token"]]) {
+    const storage = sharedStorage();
+    const auth = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    auth.save("T_old", { id: "A" });
+    // A cookie-loaded session never reaches storage.
+    const source = new sdk.AuthStore();
+    source.save("T_new", { id: "B" });
+    auth.loadFromCookie(source.exportToCookie());
+    assert.equal(auth.token, "T_new");
+    auth.clear();
+    assert.equal(storage.getItem(key), null, `${key} drops the replaced session`);
+    assert.equal(new sdk.AuthStore(make(storage, undefined, new EventTarget())).token, null);
+  }
+});
+
+test("logout removes the stored session a failed write left behind", () => {
+  for (const [make, key] of [[sdk.browserAuthStorage, "pgbase.user.auth"], [sdk.browserTokenStorage, "pgbase.user.token"]]) {
+    const base = sharedStorage();
+    const failure = new Error("quota exceeded");
+    let failing = false;
+    const storage = { ...base, setItem: (k, v) => { if (failing) throw failure; base.setItem(k, v); } };
+    const auth = new sdk.AuthStore(make(storage, undefined, new EventTarget()));
+    auth.save("T1", { id: "user" });
+    failing = true;
+    assert.throws(() => auth.save("T2", { id: "user" }), (error) => error === failure);
+    failing = false;
+    assert.notEqual(storage.getItem(key), null);
+    auth.clear();
+    assert.equal(storage.getItem(key), null, `${key} drops the stale session`);
+    assert.equal(new sdk.AuthStore(make(storage, undefined, new EventTarget())).token, null);
+  }
+});
+
+test("browser token storage adopts another tab's token and ignores events outside a browser", () => {
+  const storage = sharedStorage();
+  const events = new EventTarget();
+  const a = new sdk.AuthStore(sdk.browserTokenStorage(storage, undefined, new EventTarget()));
+  const b = new sdk.AuthStore(sdk.browserTokenStorage(storage, undefined, events));
+  a.save("T1");
+  events.dispatchEvent(storageEvent(storage, "pgbase.user.token"));
+  assert.equal(b.token, "T1");
+  // Node has no window: the default event source is a no-op.
+  const headless = new sdk.AuthStore(sdk.browserAuthStorage(storage));
+  headless.dispose();
+});

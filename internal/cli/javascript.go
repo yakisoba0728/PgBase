@@ -50,7 +50,7 @@ func runJavaScript(ctx context.Context, args []string, env environment, streams 
 		}
 		options, err := config.LoadJavaScriptEnv(javaScriptEnvironment(env, *directory))
 		if err != nil {
-			return configurationError{err: err}
+			return invalidConfiguration(err)
 		}
 		if options == nil {
 			options = &pgbase.JavaScriptOptions{}

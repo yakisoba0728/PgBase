@@ -1,5 +1,12 @@
 import type { RecordEvent } from "./types.js";
 export declare function canonicalDeliveryCursor(value: string | number): string;
+/**
+ * A stream that stayed established at least this long ended normally (the
+ * server closes every stream after its 30-minute lifetime), so its close does
+ * not consume the reconnect budget. A server that keeps accepting and
+ * dropping connections still exhausts it.
+ */
+export declare const healthyStreamMs = 30000;
 export type SSEMessage = {
     event?: string;
     id?: string;

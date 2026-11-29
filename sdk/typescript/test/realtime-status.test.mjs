@@ -147,3 +147,32 @@ test("repeated empty sessions exhaust the reconnect budget despite successful ha
     assert.equal(client.realtime.status.attempt, 2);
   } finally { await client.realtime.unsubscribe(); }
 });
+
+test("sessions that stay connected for their normal lifetime keep the reconnect budget", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const { client, connections } = streamClient();
+  const statuses = [];
+  client.realtime.onStatus((status) => statuses.push(status));
+  const connected = async (count) => {
+    for (let i = 0; i < 50 && !(connections.length === count && client.realtime.status.state === "connected"); i++) await tick();
+    assert.equal(connections.length, count);
+    assert.equal(client.realtime.status.state, "connected");
+  };
+  try {
+    await client.realtime.subscribe("notes/*", () => {}, { maxReconnects: 2, reconnectDelayMs: 0 });
+    await connected(1);
+    for (let session = 1; session <= 5; session++) {
+      now += 30 * 60_000;
+      connections.at(-1).end();
+      await connected(session + 1);
+    }
+    assert.deepEqual(statuses.filter((status) => status.state === "reconnecting").map((status) => status.attempt), [1, 1, 1, 1, 1]);
+    // Sessions that end right after their handshake still use up the budget.
+    connections.at(-1).end();
+    await connected(7);
+    connections.at(-1).end();
+    for (let i = 0; i < 50 && client.realtime.status.state !== "stopped"; i++) await tick();
+    assert.equal(client.realtime.status.reason, "exhausted");
+  } finally { await client.realtime.unsubscribe(); }
+});

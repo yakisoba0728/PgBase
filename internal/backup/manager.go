@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,7 +29,22 @@ type Entry struct {
 	PostgreSQLMajor int       `json:"postgresqlMajor"`
 	SHA256          string    `json:"sha256,omitempty"`
 	StorageFormat   string    `json:"storageFormat,omitempty"`
+	// ImportedAt is when an uploaded archive was published to this
+	// repository. CreatedAt keeps the archive's original backup time, so
+	// retention orders an import by ImportedAt instead and an old archive is
+	// not the first one pruned right after an administrator uploads it.
+	ImportedAt time.Time `json:"importedAt,omitzero"`
 }
+
+// retentionTime is the instant count-based retention orders an entry by:
+// when it entered this repository.
+func (e Entry) retentionTime() time.Time {
+	if !e.ImportedAt.IsZero() {
+		return e.ImportedAt
+	}
+	return e.CreatedAt
+}
+
 type Job struct {
 	ID        string    `json:"id"`
 	Operation string    `json:"operation"`
@@ -53,6 +70,9 @@ type ManagerOptions struct {
 	// OnFailure observes final failed managed jobs after their receipt is
 	// updated. It receives only the safe public receipt, never operation errors.
 	OnFailure func(context.Context, Job)
+	// OnFinish observes every finished create or restore job, successful or
+	// not, after its final receipt is recorded.
+	OnFinish func(context.Context, Job)
 }
 
 type LifecycleEvent struct {
@@ -335,6 +355,9 @@ func (m *Manager) execute(parent context.Context, job Job, event *LifecycleEvent
 		m.options.LogError(ctx, err)
 	}
 	event.Job = job
+	if m.options.OnFinish != nil {
+		m.options.OnFinish(ctx, job)
+	}
 	if job.Managed && job.Status == "failed" && m.options.OnFailure != nil {
 		notifyCtx, stopNotification := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		m.options.OnFailure(notifyCtx, job)
@@ -366,7 +389,7 @@ func (m *Manager) executeOperation(ctx context.Context, job Job) error {
 		if err = Progress(ctx, "packing_archive"); err != nil {
 			return err
 		}
-		_, err = m.publish(ctx, directory, job.BackupID)
+		_, err = m.publish(ctx, directory, job.BackupID, time.Time{})
 		return err
 	}
 	file, err := m.options.Repository.Open(ctx, job.BackupID)
@@ -390,7 +413,10 @@ func (m *Manager) executeOperation(ctx context.Context, job Job) error {
 	}
 	return m.options.Restore(ctx, directory)
 }
-func (m *Manager) publish(ctx context.Context, directory, id string) (Entry, error) {
+
+// publish stores a verified backup directory. A non-zero importedAt marks an
+// uploaded archive and orders it for retention by its upload time.
+func (m *Manager) publish(ctx context.Context, directory, id string, importedAt time.Time) (Entry, error) {
 	file, err := os.CreateTemp(m.options.Directory, ".archive-")
 	if err != nil {
 		return Entry{}, err
@@ -410,7 +436,7 @@ func (m *Manager) publish(ctx context.Context, directory, id string) (Entry, err
 	if info.Size() > MaximumArchiveBytes {
 		return Entry{}, errors.New("backup archive exceeds limit")
 	}
-	entry := Entry{ID: id, CreatedAt: manifest.CreatedAt, Size: info.Size(), PostgreSQLMajor: manifest.PostgreSQLMajor, SHA256: hex.EncodeToString(digest.Sum(nil)), StorageFormat: s3StorageFormat}
+	entry := Entry{ID: id, CreatedAt: manifest.CreatedAt, Size: info.Size(), PostgreSQLMajor: manifest.PostgreSQLMajor, SHA256: hex.EncodeToString(digest.Sum(nil)), StorageFormat: s3StorageFormat, ImportedAt: importedAt}
 	archive, err := os.Open(name)
 	if err != nil {
 		return Entry{}, err
@@ -468,6 +494,10 @@ func (m *Manager) prune(ctx context.Context, currentID string) error {
 	if len(entries) <= retention {
 		return nil
 	}
+	// Repositories list newest backup first by CreatedAt. Retention instead
+	// keeps the entries that most recently entered the repository.
+	entries = slices.Clone(entries)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].retentionTime().After(entries[j].retentionTime()) })
 	remove := len(entries) - retention
 	for index := len(entries) - 1; index >= 0 && remove > 0; index-- {
 		entry := entries[index]
@@ -506,7 +536,7 @@ func (m *Manager) Upload(ctx context.Context, source io.Reader) (Entry, error) {
 	if err = Unpack(ctx, source, directory); err != nil {
 		return Entry{}, err
 	}
-	return m.publish(ctx, directory, uuid.NewString())
+	return m.publish(ctx, directory, uuid.NewString(), time.Now().UTC())
 }
 func (m *Manager) Open(ctx context.Context, id string) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {

@@ -76,14 +76,14 @@ func fileRoutes(dependencies Dependencies) []route {
 		file := endpoint.prefix + "/files/{fileId}"
 		routes = append(routes,
 			route{method: "GET", pattern: base, access: endpoint.accessRead, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, handler: withRuleRequestContext(endpoint.handler.list)},
-			route{method: "POST", pattern: base, access: endpoint.accessWrite, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: dependencies.MaximumFileUploadBytes, streamedUpload: true, handler: withRuleRequestContext(endpoint.handler.upload)},
-			route{method: "GET", pattern: file, access: endpoint.accessRead, response: passthrough(), deadline: deadlineDefault, handler: withRuleRequestContext(endpoint.handler.download)},
+			route{method: "POST", pattern: base, access: endpoint.accessWrite, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineTransfer, maximumRequestBytes: dependencies.MaximumFileUploadBytes, streamedUpload: true, handler: withRuleRequestContext(endpoint.handler.upload)},
+			route{method: "GET", pattern: file, access: endpoint.accessRead, response: passthrough(), deadline: deadlineTransfer, handler: withRuleRequestContext(endpoint.handler.download)},
 			route{method: "DELETE", pattern: file, access: endpoint.accessWrite, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, handler: withRuleRequestContext(endpoint.handler.delete)},
 			route{method: "POST", pattern: file + "/token", access: endpoint.accessWrite, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCredentialRequestBytes, handler: withRuleRequestContext(endpoint.handler.token)},
 		)
 	}
 	if _, ok := dependencies.Files.(publicFileService); ok {
-		routes = append(routes, route{method: "GET", pattern: "/api/files/{fileId}", access: accessPublic, response: passthrough(), deadline: deadlineDefault, handler: http.HandlerFunc(user.publicDownload)})
+		routes = append(routes, route{method: "GET", pattern: "/api/files/{fileId}", access: accessPublic, response: passthrough(), deadline: deadlineTransfer, handler: http.HandlerFunc(user.publicDownload)})
 	}
 	return routes
 }

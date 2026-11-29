@@ -20,6 +20,8 @@ type BackupOptions struct {
 	Activate   func(context.Context, RestoreTarget) error
 	manager    *backup.Manager
 	controller *backup.StorageController
+	// finishRelay forwards RunManaged's backup jobs to the serving app's metrics.
+	finishRelay *backupFinishRelay
 }
 type BackupS3Options struct {
 	Bucket, Prefix, Region, Endpoint, AccessKey, SecretKey string
@@ -70,6 +72,9 @@ func withBackupServices(ctx context.Context, dependencies api.Dependencies, file
 		},
 		OnFailure: func(ctx context.Context, job backup.Job) {
 			alerter.Notify(ctx, job)
+		},
+		OnFinish: func(ctx context.Context, job backup.Job) {
+			recordBackupJob(ctx, optionalRecorder(dependencies.Metrics), job)
 		},
 		Create: func(ctx context.Context, destination string) error {
 			return backup.CreateOnline(ctx, destination, options.DatabaseURL, objects)

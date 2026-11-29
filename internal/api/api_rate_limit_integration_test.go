@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,5 +62,49 @@ func TestAPIRateLimitHTTPRejectsAndHonorsTrustedForwardedClient(t *testing.T) {
 	}
 	if w := request("2001:db8:13::3"); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("second non-excluded request in the same IPv6 /64 returned %d", w.Code)
+	}
+}
+
+// Realtime authenticates during route admission, so its requests are limited
+// in the caller's own @auth bucket rather than the per-address @guest bucket.
+func TestAPIRateLimitAppliesAuthRulesToAuthenticatedRealtime(t *testing.T) {
+	ctx := context.Background()
+	pool, err := database.Open(ctx, testutil.NewDatabase(t), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err = migrate.New(pool, nil).Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := runtimesettings.Default()
+	s.RateLimits.Enabled = true
+	s.RateLimits.Rules = []runtimesettings.APIRateRule{
+		{Label: "/api/realtime", Audience: "@guest", Duration: 60, MaxRequests: 1},
+		{Label: "/api/realtime", Audience: "@auth", Duration: 60, MaxRequests: 100},
+	}
+	limiter := apiratelimit.New(pool, []byte("01234567890123456789012345678901"), s)
+	h := mustRouter(t, Dependencies{APIRateLimits: limiter, Realtime: &sessionRealtimeStub{}, UserAuth: &stubUserAuth{}, RecordAccess: stubRecordAccess{}})
+	request := func(authorization string) int {
+		r := httptest.NewRequest(http.MethodPost, "/api/realtime", strings.NewReader(`{"clientId":"missing","subscriptions":[]}`))
+		r.RemoteAddr = "203.0.113.9:1234"
+		r.Header.Set("Content-Type", "application/json")
+		if authorization != "" {
+			r.Header.Set("Authorization", authorization)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for index := range 3 {
+		if status := request("Bearer user-token"); status == http.StatusTooManyRequests {
+			t.Fatalf("authenticated realtime request %d was limited by the guest rule", index)
+		}
+	}
+	if status := request(""); status == http.StatusTooManyRequests {
+		t.Fatalf("first anonymous realtime request was limited")
+	}
+	if status := request(""); status != http.StatusTooManyRequests {
+		t.Fatalf("second anonymous realtime request = %d, want 429", status)
 	}
 }

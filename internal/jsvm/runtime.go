@@ -76,11 +76,17 @@ type Invocation struct {
 	Input        json.RawMessage
 	Host         Host
 	Timeout      time.Duration
+	// AdmissionTimeout, when set, replaces the runtime's admission wait for
+	// this root invocation, up to five seconds. Background work uses it so a
+	// burst of HTTP routes does not fail a job after the short route wait.
+	AdmissionTimeout time.Duration
 	// OnSkipSuccessActivityLog is invoked after a route handler has been
 	// resolved and is marked by $apis.skipSuccessActivityLog. The callback is
 	// supplied by the HTTP transport, never by script input.
 	OnSkipSuccessActivityLog func()
 }
+
+const maximumAdmissionTimeout = 5 * time.Second
 
 type Limits struct {
 	Concurrency        int
@@ -127,7 +133,7 @@ func (limits Limits) normalized() (Limits, error) {
 		limits.MaximumCallStack = 256
 	}
 	if limits.Concurrency < 1 || limits.Concurrency > 64 || limits.Queue < 1 || limits.Queue > 1024 ||
-		limits.AdmissionTimeout <= 0 || limits.AdmissionTimeout > 5*time.Second || limits.DefaultTimeout <= 0 ||
+		limits.AdmissionTimeout <= 0 || limits.AdmissionTimeout > maximumAdmissionTimeout || limits.DefaultTimeout <= 0 ||
 		limits.MaximumTimeout < limits.DefaultTimeout || limits.MaximumTimeout > 5*time.Minute ||
 		limits.MaximumHostCalls < 1 || limits.MaximumHostCalls > 4096 || limits.MaximumInputBytes < 1 ||
 		limits.MaximumInputBytes > 4<<20 || limits.MaximumOutputBytes < 1 || limits.MaximumOutputBytes > 16<<20 ||
@@ -250,7 +256,7 @@ func (r *Runtime) Invoke(ctx context.Context, invocation Invocation) (output jso
 		chain = &executionChain{runtime: r, depth: chain.depth + 1, hostCalls: chain.hostCalls}
 		ctx = context.WithValue(ctx, executionChainKey{}, chain)
 	} else {
-		if err := r.acquire(ctx); err != nil {
+		if err := r.acquire(ctx, invocation.AdmissionTimeout); err != nil {
 			return nil, err
 		}
 		admitted = true
@@ -306,7 +312,11 @@ func (r *Runtime) Close(ctx context.Context) error {
 	}
 }
 
-func (r *Runtime) acquire(ctx context.Context) error {
+func (r *Runtime) acquire(ctx context.Context, admissionTimeout time.Duration) error {
+	if admissionTimeout <= 0 {
+		admissionTimeout = r.limits.AdmissionTimeout
+	}
+	admissionTimeout = min(admissionTimeout, maximumAdmissionTimeout)
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -325,7 +335,7 @@ func (r *Runtime) acquire(ctx context.Context) error {
 	}
 	r.waiting++
 	r.mu.Unlock()
-	timer := time.NewTimer(r.limits.AdmissionTimeout)
+	timer := time.NewTimer(admissionTimeout)
 	defer timer.Stop()
 	var acquireErr error
 	select {

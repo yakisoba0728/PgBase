@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -70,13 +71,18 @@ final class PgBaseClient {
   }
 
   AuthRealm realm(String name) => AuthRealm(this, name);
-  Records records(String collection) => Records(this, collection);
+  /// [scope] `RecordScope.public` uses the anonymous routes without the bearer.
+  Records records(
+    String collection, {
+    RecordScope scope = RecordScope.user,
+  }) => Records(this, collection, scope: scope);
   Files files(String collection, String recordId) =>
       Files(this, collection, recordId);
 
   /// Constructs a pgBase filter expression with safe placeholder values.
   ///
-  /// Placeholders use `{:name}`. Strings, dates, lists, and maps are quoted
+  /// Placeholders use `{:name}`. Strings, dates (as UTC RFC 3339, for example
+  /// `"2026-01-02T03:04:05.000Z"`), lists, and maps are quoted
   /// filter literals, while bool, num, and null remain literal values. A
   /// placeholder absent from [params] is left unchanged so server validation
   /// can report the incomplete expression.
@@ -88,9 +94,9 @@ final class PgBaseClient {
         return value.toString();
       }
       if (value is DateTime) {
-        return jsonEncode(
-          value.toUtc().toIso8601String().replaceFirst('T', ' '),
-        );
+        // RFC 3339 with the "T" separator: the server's timestamp filter
+        // literals require it and reject the space-separated form.
+        return jsonEncode(value.toUtc().toIso8601String());
       }
       if (value is String) return jsonEncode(value);
 
@@ -112,8 +118,14 @@ final class PgBaseClient {
     List<BatchOperation> operations, {
     String? fields,
     CancellationToken? cancellation,
-  }) =>
-      submitBatch(this, operations, fields: fields, cancellation: cancellation);
+    RecordScope scope = RecordScope.user,
+  }) => submitBatch(
+    this,
+    operations,
+    fields: fields,
+    cancellation: cancellation,
+    scope: scope,
+  );
 
   /// Submits the HTTP-shaped batch form. Each request is an object with the
   /// server's `method`, `url`, `body`, and optional `headers` fields.
@@ -121,10 +133,11 @@ final class PgBaseClient {
     List<JsonObject> requests, {
     String? fields,
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) async {
     final response = await request(
       'POST',
-      '/api/v1/user/collections/batch',
+      recordBatchPath(scope),
       body: JsonObject({'requests': JsonArray(requests)}),
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
@@ -139,10 +152,12 @@ final class PgBaseClient {
     List<BatchHttpRequest> requests, {
     String? fields,
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) => batchRequests(
     requests.map((request) => request.value).toList(growable: false),
     fields: fields,
     cancellation: cancellation,
+    scope: scope,
   );
 
   Future<UserSession> register(
@@ -492,6 +507,30 @@ final class PgBaseClient {
     cancellation,
   );
 
+  /// Removes the signed-in user's link to an OAuth provider.
+  Future<void> oauthUnlink(
+    String provider, {
+    CancellationToken? cancellation,
+  }) async => request(
+    'DELETE',
+    '/api/v1/auth/oauth/providers/${Uri.encodeComponent(provider)}',
+    cancellation: cancellation,
+  );
+
+  /// The signed-in user's stored OAuth avatar bytes.
+  Future<Uint8List> avatar({CancellationToken? cancellation}) async {
+    final response = await AuthScope(auth).run(
+      () => transport.download(
+        '/api/v1/auth/avatar',
+        headers: headersFor(null),
+        cancellation: cancellation,
+      ),
+    );
+    if (response.status < 200 || response.status >= 300)
+      throw pgBaseError(response);
+    return response.bytes;
+  }
+
   /// [codeVerifier] is the value returned by start/link; it must match when sent.
   Future<UserSession> oauthComplete(
     String provider,
@@ -573,7 +612,7 @@ final class PgBaseClient {
         () => transport.json(
           method,
           path,
-          headers: headersFor(headers),
+          headers: _headersForPath(path, headers),
           body: body,
           query: query,
           cancellation: effectiveCancellation.token,
@@ -645,7 +684,7 @@ final class PgBaseClient {
         () => transport.json(
           method,
           path,
-          headers: headersFor(headers),
+          headers: _headersForPath(path, headers),
           body: body,
           query: query,
           cancellation: effective.token,
@@ -666,20 +705,24 @@ final class PgBaseClient {
     }
   }
 
+  /// The `requests` part is sent before the file parts, as anonymous batches
+  /// require.
   Future<JsonObject> batchMultipart(
     JsonObject requests,
     Map<String, UploadSource> files, {
     CancellationToken? cancellation,
+    RecordScope scope = RecordScope.user,
   }) async {
     if (files.keys.any((key) => key.isEmpty || key == 'requests'))
       throw const PgBaseProtocolError('invalid_batch_file');
+    final path = recordBatchPath(scope);
     final response = await AuthScope(auth).run(
       () => transport.multipart(
         'POST',
-        '/api/v1/user/collections/batch',
+        path,
         fields: {'requests': utf8.decode(encodeExactJson(requests))},
         files: files,
-        headers: headersFor(null),
+        headers: _headersForPath(path, null),
         cancellation: cancellation,
       ),
     );
@@ -695,6 +738,14 @@ final class PgBaseClient {
     if (auth.token != null) 'authorization': 'Bearer ${auth.token}',
     ...?extra,
   };
+
+  /// Anonymous routes refuse any authorization header.
+  Map<String, String> _headersForPath(
+    String path,
+    Map<String, String>? extra,
+  ) => path.startsWith('/api/v1/public/')
+      ? <String, String>{...?extra}
+      : headersFor(extra);
 
   Future<UserSession> _authenticate(
     String path,
@@ -770,12 +821,22 @@ final class PgBaseClient {
     JsonObject body,
     CancellationToken? cancellation,
   ) async {
+    // The server revokes sessions only when the change commits. A definite
+    // 4xx rejection keeps the local session; success, a 5xx or a transport
+    // failure (where the change may have committed) clears it.
     final generation = auth.generation;
     try {
       await request('POST', path, body: body, cancellation: cancellation);
-    } finally {
+    } on PgBaseError catch (error) {
+      if ((error.status < 400 || error.status >= 500) &&
+          generation == auth.generation)
+        await auth.clear();
+      rethrow;
+    } catch (_) {
       if (generation == auth.generation) await auth.clear();
+      rethrow;
     }
+    if (generation == auth.generation) await auth.clear();
   }
 
   Future<JsonObject> _objectRequest(

@@ -123,7 +123,7 @@ export const authKo: Record<keyof typeof authEn, string> = {
   "auth.tokens.newVersion": "새 버전",
   "auth.tokens.default": "기본값",
   "auth.tokens.partial": "실패 전에 저장된 행: {purposes}.",
-  "auth.tokens.hint": "유효 시간은 60–86400초입니다. 키를 교체하려면 새 키(32바이트 이상)와 새 버전을 함께 입력하세요. 이전 키로 서명한 토큰은 더 이상 쓸 수 없습니다.",
+  "auth.tokens.hint": "유효 시간은 60–86400초입니다. 키를 교체하려면 새 키(32바이트 이상)와 새 버전을 함께 입력하세요. 키를 저장하면 이 컬렉션에서 그 용도로 발급된 모든 자격 증명이 끝납니다. 키를 설정하기 전에 발급된 것도 포함되므로 사용자는 다시 로그인해야 하고, 대기 중인 링크와 코드는 더 이상 쓸 수 없습니다. 유효 시간만 바꾸면 유지됩니다.",
 
   "auth.mail.views": "메일",
   "auth.mail.purpose.verify": "이메일 인증",
@@ -195,6 +195,9 @@ export const authKo: Record<keyof typeof authEn, string> = {
   "auth.user.enabled": "사용자를 활성화했습니다.",
   "auth.user.markVerified": "인증됨으로 표시",
   "auth.user.markUnverified": "미인증으로 표시",
+  "auth.user.unverifyTitle": "{email}을(를) 미인증으로 표시할까요?",
+  "auth.user.unverifyText": "기존 세션은 쓸 수 없게 되며, 다시 인증됨으로 표시해도 복구되지 않습니다.",
+  "auth.user.unverifiedToast": "미인증으로 표시했습니다. 기존 세션은 로그아웃되었습니다.",
   "auth.user.sendVerification": "인증 메일 보내기",
   "auth.user.sendVerificationTitle": "{email}에 인증 메일을 보낼까요?",
   "auth.user.sendReset": "비밀번호 재설정 메일",

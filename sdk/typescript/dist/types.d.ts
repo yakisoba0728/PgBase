@@ -19,6 +19,20 @@ export type GeoPoint = {
     lat: number;
 };
 export type RecordData = Record<string, unknown>;
+/** One collection of a generated `Collections` map: its record and create input types. A view's create is `never`. */
+export type CollectionTypes = {
+    record: RecordData;
+    create: RecordData;
+};
+/**
+ * Collection name to types, as `pgbase schema types --lang ts` generates it.
+ * Pass it as `new PgBaseClient<Collections>(url)` so `records("posts")` infers the record type.
+ */
+export type CollectionTypeMap = {
+    [collection: string]: CollectionTypes;
+};
+/** The create input a typed collection accepts: its generated create type plus mutation modifiers. */
+export type CollectionCreateInput<E extends CollectionTypes> = E["create"] & RecordModifiers;
 /** Values accepted by [PgBaseClient.filter] placeholder substitution. */
 export type FilterParams = Record<string, unknown>;
 /** `totalItems` is present only when the list asked for `total`; it stops at 10,000 with `totalCapped`. */
@@ -97,7 +111,19 @@ export type OAuthStartOptions = {
 export type OAuthCompleteOptions<T extends RecordData = RecordData> = AuthCreationOptions<T> & {
     codeVerifier?: string;
 };
-export type BatchOptions = Pick<Query, "fields" | "requestKey">;
+/**
+ * Which record routes a client uses. `user` (the default) sends the signed-in
+ * user's bearer to `/api/v1/user/...`; `public` calls the anonymous
+ * `/api/v1/public/...` routes without any Authorization header, so a signed-out
+ * visitor can read or write a collection that opted in to anonymous access.
+ */
+export type RecordScope = "user" | "public";
+export type RecordsOptions = {
+    scope?: RecordScope;
+};
+export type BatchOptions = Pick<Query, "fields" | "requestKey"> & {
+    scope?: RecordScope;
+};
 export type RecordEvent = {
     /** Durable outbox event UUID, distinct from the SSE delivery cursor. */
     eventId: string;
@@ -243,9 +269,13 @@ export declare class PgBaseError extends Error {
     readonly details: Record<string, string[]>;
     readonly etag?: string | undefined;
     readonly retryAfter?: string | undefined;
-    constructor(status: number, code: string, details?: Record<string, string[]>, etag?: string | undefined, retryAfter?: string | undefined);
+    /** The server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    readonly requestId?: string | undefined;
+    constructor(status: number, code: string, details?: Record<string, string[]>, etag?: string | undefined, retryAfter?: string | undefined, 
+    /** The server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    requestId?: string | undefined);
 }
 export declare class MFAChallengeError extends PgBaseError {
     readonly challenge: MFAChallenge;
-    constructor(status: number, code: string, details: Record<string, string[]>, challenge: MFAChallenge);
+    constructor(status: number, code: string, details: Record<string, string[]>, challenge: MFAChallenge, metadata?: Pick<PgBaseError, "etag" | "retryAfter" | "requestId">);
 }

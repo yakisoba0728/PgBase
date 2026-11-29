@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -432,5 +433,86 @@ func TestBackendWorkflowRunsTheDarwinTerminalTestsOnMacOS(t *testing.T) {
 	}
 	if darwinTests == 0 {
 		t.Error("found no darwin-tagged tests in internal/cli; this gate is watching nothing")
+	}
+}
+
+// PRs run only a PostgreSQL smoke set, so the unit job must compile every
+// tagged test on every event; otherwise an integration-only build break
+// passes the required checks and turns main red after merge (#162/#163).
+func TestBackendWorkflowCompilesEveryTaggedTestOnPullRequests(t *testing.T) {
+	root := filepath.Join("..", "..")
+	workflow, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "backend.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(workflow)
+	start := strings.Index(text, "\n  unit:\n")
+	end := strings.Index(text, "\n  darwin-terminal:\n")
+	if start < 0 || end < start {
+		t.Fatal("backend workflow has no unit job before darwin-terminal")
+	}
+	unit := text[start:end]
+	step := strings.Index(unit, "- name: Vet tagged test builds\n")
+	if step < 0 {
+		t.Fatal("unit job does not vet tagged test builds")
+	}
+	body := unit[step:]
+	if next := strings.Index(body, "\n      - name:"); next >= 0 {
+		body = body[:next+1]
+	}
+	if strings.Contains(body, "\n        if:") {
+		t.Fatalf("tagged test vet must run on every event:\n%s", body)
+	}
+	if !strings.Contains(body, "go vet -tags=integration ./...\n") {
+		t.Fatalf("tagged test vet lacks the exact main-push integration build:\n%s", body)
+	}
+	combined := regexp.MustCompile(`go vet -tags='([a-z0-9 ]+)' \./\.\.\.`).FindStringSubmatch(body)
+	if combined == nil {
+		t.Fatalf("tagged test vet lacks the combined tag build:\n%s", body)
+	}
+	vetted := map[string]bool{}
+	for _, tag := range strings.Fields(combined[1]) {
+		vetted[tag] = true
+	}
+	platform := map[string]bool{"darwin": true, "windows": true, "linux": true, "unix": true}
+	constraint := regexp.MustCompile(`(?m)^//go:build (.+)$`)
+	identifier := regexp.MustCompile(`[A-Za-z0-9_.]+`)
+	tagged := 0
+	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			// Hidden directories hold VCS data and agent worktrees, not sources.
+			if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		source, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, match := range constraint.FindAllStringSubmatch(string(source), -1) {
+			for _, tag := range identifier.FindAllString(match[1], -1) {
+				if platform[tag] {
+					continue
+				}
+				tagged++
+				if !vetted[tag] {
+					t.Errorf("%s uses build tag %q that the PR vet step never compiles", path, tag)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagged == 0 {
+		t.Error("found no tagged tests; this gate is watching nothing")
 	}
 }

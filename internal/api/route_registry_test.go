@@ -55,6 +55,7 @@ func TestRouteRegistryDeclaresExactlyThePublicSurface(t *testing.T) {
 		"GET /api/admin/system/health",
 		"GET /api/v1/collections/{collection}/records",
 		"GET /api/v1/collections/{collection}/records/{id}",
+		"GET /api/v1/collections/{collection}/records/{id}/history",
 		"GET /health/live",
 		"GET /health/ready",
 		"PATCH /api/v1/collections/{collection}/records/{id}",
@@ -101,36 +102,37 @@ func TestRouteRegistryIsCompleteUniqueAndWithinTheMetricBudget(t *testing.T) {
 // catches.
 func TestEveryRouteCarriesOneCheckedAccessPolicy(t *testing.T) {
 	want := map[string]accessPolicy{
-		"GET /health/live":                                     accessPublic,
-		"GET /health/ready":                                    accessPublic,
-		"GET /api/admin/status":                                accessPublic,
-		"POST /api/admin/setup":                                accessSameOrigin,
-		"POST /api/admin/auth/login":                           accessSameOrigin,
-		"POST /api/admin/auth/confirm-password-reset":          accessPublic,
-		"POST /api/admin/auth/request-password-reset":          accessPublic,
-		"POST /api/admin/auth/otp/complete":                    accessPublic,
-		"POST /api/admin/login":                                accessSameOrigin,
-		"GET /api/admin/session":                               accessAdminSameOriginRead,
-		"POST /api/admin/auth/logout":                          accessAdminSession,
-		"DELETE /api/admin/session":                            accessAdminSession,
-		"POST /api/admin/collections/plan":                     accessAdminSession,
-		"POST /api/admin/collections/view/sample":              accessAdminSession,
-		"POST /api/admin/collections/apply":                    accessAdminSession,
-		"GET /api/admin/schema-operations":                     accessAdminSameOriginRead,
-		"GET /api/admin/schema-operations/{id}":                accessAdminSameOriginRead,
-		"GET /api/admin/collections":                           accessAdminSameOriginRead,
-		"GET /api/admin/collections/scaffolds":                 accessAdminSameOriginRead,
-		"GET /api/admin/collections/{collection}":              accessAdminSameOriginRead,
-		"POST /api/admin/collections/{collection}/truncate":    accessAdminSession,
-		"GET /api/admin/jobs":                                  accessAdminSameOriginRead,
-		"GET /api/admin/system":                                accessAdminSameOriginRead,
-		"GET /api/admin/system/health":                         accessAdminSameOriginRead,
-		"GET /api/v1/collections/{collection}/records":         accessAdminSameOriginRead,
-		"POST /api/v1/collections/batch":                       accessAdminSession,
-		"POST /api/v1/collections/{collection}/records":        accessAdminSession,
-		"GET /api/v1/collections/{collection}/records/{id}":    accessAdminSameOriginRead,
-		"PATCH /api/v1/collections/{collection}/records/{id}":  accessAdminSession,
-		"DELETE /api/v1/collections/{collection}/records/{id}": accessAdminSession,
+		"GET /health/live":                                          accessPublic,
+		"GET /health/ready":                                         accessPublic,
+		"GET /api/admin/status":                                     accessPublic,
+		"POST /api/admin/setup":                                     accessSameOrigin,
+		"POST /api/admin/auth/login":                                accessSameOrigin,
+		"POST /api/admin/auth/confirm-password-reset":               accessPublic,
+		"POST /api/admin/auth/request-password-reset":               accessPublic,
+		"POST /api/admin/auth/otp/complete":                         accessPublic,
+		"POST /api/admin/login":                                     accessSameOrigin,
+		"GET /api/admin/session":                                    accessAdminSameOriginRead,
+		"POST /api/admin/auth/logout":                               accessAdminSession,
+		"DELETE /api/admin/session":                                 accessAdminSession,
+		"POST /api/admin/collections/plan":                          accessAdminSession,
+		"POST /api/admin/collections/view/sample":                   accessAdminSession,
+		"POST /api/admin/collections/apply":                         accessAdminSession,
+		"GET /api/admin/schema-operations":                          accessAdminSameOriginRead,
+		"GET /api/admin/schema-operations/{id}":                     accessAdminSameOriginRead,
+		"GET /api/admin/collections":                                accessAdminSameOriginRead,
+		"GET /api/admin/collections/scaffolds":                      accessAdminSameOriginRead,
+		"GET /api/admin/collections/{collection}":                   accessAdminSameOriginRead,
+		"POST /api/admin/collections/{collection}/truncate":         accessAdminSession,
+		"GET /api/admin/jobs":                                       accessAdminSameOriginRead,
+		"GET /api/admin/system":                                     accessAdminSameOriginRead,
+		"GET /api/admin/system/health":                              accessAdminSameOriginRead,
+		"GET /api/v1/collections/{collection}/records":              accessAdminSameOriginRead,
+		"POST /api/v1/collections/batch":                            accessAdminSession,
+		"POST /api/v1/collections/{collection}/records":             accessAdminSession,
+		"GET /api/v1/collections/{collection}/records/{id}":         accessAdminSameOriginRead,
+		"GET /api/v1/collections/{collection}/records/{id}/history": accessAdminSameOriginRead,
+		"PATCH /api/v1/collections/{collection}/records/{id}":       accessAdminSession,
+		"DELETE /api/v1/collections/{collection}/records/{id}":      accessAdminSession,
 		"/admin":  accessEmbeddedUI,
 		"/admin/": accessEmbeddedUI,
 	}
@@ -168,8 +170,12 @@ func TestBufferedRoutesNameACapAndOnlySchemaApplyRunsLong(t *testing.T) {
 			t.Fatalf("route %q streams but names a cap", key)
 		}
 		wantDeadline := deadlineDefault
-		if key == "POST /api/admin/collections/apply" {
+		switch {
+		case key == "POST /api/admin/collections/apply":
 			wantDeadline = deadlineSchemaApply
+		case declared.streamedUpload,
+			declared.method == "GET" && strings.HasSuffix(declared.pattern, "/files/{fileId}"):
+			wantDeadline = deadlineTransfer
 		}
 		if declared.deadline != wantDeadline {
 			t.Fatalf("route %q deadline = %d, want %d", key, declared.deadline, wantDeadline)
@@ -316,6 +322,13 @@ func TestValidateRoutesRejectsIncompleteDuplicateAndUncappedEntries(t *testing.T
 			routes: []route{{method: "POST", pattern: "/a", access: accessPublic,
 				response: atomicJSON(1 << 10), deadline: deadlineDefault,
 				maximumRequestBytes: maxJSONBodyBytes + 1, handler: handler}},
+			want: errRouteRequestCap,
+		},
+		{
+			name: "streamed upload under the fixed server deadline",
+			routes: []route{{method: "POST", pattern: "/a", access: accessPublic,
+				response: atomicJSON(1 << 10), deadline: deadlineDefault,
+				maximumRequestBytes: 1 << 20, streamedUpload: true, handler: handler}},
 			want: errRouteRequestCap,
 		},
 		{

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yakisoba0728/PgBase/internal/api"
+	"github.com/yakisoba0728/PgBase/internal/realtime"
 )
 
 const (
@@ -135,6 +136,12 @@ func (o Options) Normalized() (Options, error) {
 	if o.PublicDir != "" && !filepath.IsAbs(o.PublicDir) {
 		return Options{}, fmt.Errorf("PublicDir: must be an absolute path")
 	}
+	if o.Operations.RealtimeOutboxRetention == 0 {
+		o.Operations.RealtimeOutboxRetention = realtime.DefaultOutboxRetention
+	}
+	if o.Operations.RealtimeOutboxRetention < realtime.ReplayRetention {
+		return Options{}, fmt.Errorf("Operations.RealtimeOutboxRetention: must be at least %s", realtime.ReplayRetention)
+	}
 	if o.AdminSessionTTL == 0 {
 		o.AdminSessionTTL = 12 * time.Hour
 	}
@@ -170,9 +177,17 @@ func (o Options) Normalized() (Options, error) {
 	if err := validateOptions(o); err != nil {
 		return Options{}, err
 	}
-	if o.PublicURL != nil {
-		publicURL := *o.PublicURL
-		o.PublicURL = &publicURL
+	// Store origins the way browsers serialize them (lowercase host, no
+	// default port), so a configured https://Host:443 still matches the
+	// Origin header every admin mutation and CORS request is checked against.
+	o.PublicURL = api.CanonicalOrigin(o.PublicURL)
+	if o.CORSAllowedOrigins != nil {
+		origins := make([]string, len(o.CORSAllowedOrigins))
+		for i, origin := range o.CORSAllowedOrigins {
+			parsed, _ := url.Parse(origin) // validateOptions has accepted it
+			origins[i] = api.CanonicalOrigin(parsed).String()
+		}
+		o.CORSAllowedOrigins = origins
 	}
 	for _, hook := range o.MutationHooks {
 		if hook == nil {

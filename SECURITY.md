@@ -34,3 +34,5 @@ Record mutations must preserve their transaction, revision/ETag, audit and outbo
 ## Evidence standards
 
 A successful security workflow means its declared commands completed. CodeQL warnings require source-to-sink and trust-boundary classification, and no-finding reports do not establish absence of vulnerabilities. Preserve all SARIF results, exact source/run identifiers, artifact digests, reproduction results and remaining limitations. Track confirmed defects, defensive changes and false positives separately; do not suppress results to produce a green summary.
+
+CodeQL runs only in the source-security qualification (`.github/workflows/source-security.yml`), which never uploads to GitHub code scanning, so the code-scanning API always reports "no analysis found". Recheck CodeQL results from the `source-security-go-<sha>` and `source-security-javascript-typescript-<sha>` artifacts (kept 90 days) of a full or nonperformance qualification dispatch, or of a PR labeled `full-qualification`, `source-qualification` or `nonperformance-qualification`, and summarize them with `scripts/summarize-codeql.py`.

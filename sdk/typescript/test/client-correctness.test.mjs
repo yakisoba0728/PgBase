@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PgBaseAdminClient, PgBaseClient, PgBaseError } from "../dist/index.js";
+import { AdminAPIError, MFAChallengeError, PgBaseAdminClient, PgBaseClient, PgBaseError } from "../dist/index.js";
 
 test("low-level send preserves RequestInit cancellation with and without a request key", async () => {
   for (const requestKey of [undefined, null, "read"]) {
@@ -229,6 +229,34 @@ test("empty record event streams exhaust the configured reconnect budget", async
   }
 });
 
+test("record event streams that ran their normal lifetime keep the reconnect budget", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => {
+    calls += 1;
+    if (calls > 6) controller.abort();
+    return new Response(new ReadableStream({ pull(stream) { now += 30 * 60_000; stream.close(); } }, { highWaterMark: 0 }));
+  } });
+  const result = await client.records("notes").events({ maxReconnects: 1, reconnectDelayMs: 0, signal: controller.signal }).next();
+  assert.equal(result.done, true);
+  assert.equal(calls, 7);
+});
+
+test("record event cursor checkpoints renew the reconnect budget", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => {
+    calls += 1;
+    if (calls > 4) controller.abort();
+    return new Response(`id: ${calls}\nevent: cursor\ndata: {}\n\n`);
+  } });
+  const result = await client.records("notes").events({ maxReconnects: 1, reconnectDelayMs: 0, signal: controller.signal }).next();
+  assert.equal(result.done, true);
+  assert.equal(calls, 5);
+});
+
 test("record event reconnect policies reject invalid values before connecting", async () => {
   let calls = 0;
   const client = new PgBaseClient("http://pgbase.test", { fetch: async () => { calls += 1; return new Response(""); } });
@@ -287,6 +315,169 @@ test("stale auth revocation responses preserve a newer saved session", async () 
         assert.deepEqual(client.auth.record, replace ? { id: "new" } : null);
       }
     }
+  }
+});
+
+test("HTTP errors keep the server request ID", async () => {
+  const responses = [
+    () => Response.json({ error: { code: "conflict", message: "Conflict", requestId: "envelope-id" } }, { status: 409, headers: { "X-Request-ID": "header-id" } }),
+    () => new Response("upstream failure", { status: 502, headers: { "X-Request-ID": "header-id" } }),
+    () => Response.json({ error: { code: "failed" } }, { status: 500 }),
+  ];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => responses.shift()() });
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.code === "conflict" && error.requestId === "envelope-id");
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.code === "request_failed" && error.requestId === "header-id");
+  await assert.rejects(client.records("notes").list(), (error) => error instanceof PgBaseError && error.requestId === undefined);
+
+  const streams = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "denied", requestId: "stream-id" } }, { status: 403 }) });
+  await assert.rejects(streams.records("notes").events().next(), (error) => error instanceof PgBaseError && error.requestId === "stream-id");
+
+  const admin = new PgBaseAdminClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "invalid_request", requestId: "admin-id" } }, { status: 400 }) });
+  await assert.rejects(admin.resume(), (error) => error instanceof AdminAPIError && error.requestId === "admin-id");
+});
+
+test("MFA challenges keep the response metadata", async () => {
+  const challenge = () => Response.json({ error: { code: "mfa_required", requestId: "mfa-id", details: { challengeToken: ["challenge"], expiresAt: ["later"] } } }, { status: 401, headers: { ETag: '"pgb1.mfa"', "Retry-After": "3" } });
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => challenge() });
+  for (const login of [() => client.login("a@example.test", "secret"), () => client.realm("members").login("a@example.test", "secret"), () => client.completeOTP("otp", "123456"), () => client.realm("members").completeOTP("otp", "123456")]) {
+    await assert.rejects(login(), (error) => error instanceof MFAChallengeError &&
+      error.challenge.challengeToken === "challenge" && error.requestId === "mfa-id" && error.etag === '"pgb1.mfa"' && error.retryAfter === "3");
+  }
+});
+
+test("public record scope uses the anonymous routes without the bearer", async () => {
+  const calls = [];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    calls.push({ method: init.method ?? "GET", url: new URL(url), authorization: init.headers.get("Authorization"), body: init.body });
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    if (new URL(url).pathname.endsWith("/batch")) return Response.json({ results: [] });
+    return Response.json(new URL(url).pathname.endsWith("/records") && !init.method ? { items: [] } : { id: "p1" }, { headers: { ETag: '"pgb1.e"' } });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const posts = client.records("posts", { scope: "public" });
+  assert.equal(posts.scope, "public");
+  await posts.list({ filter: "published = true" });
+  await posts.get("p1", { expand: "author" });
+  await posts.create({ title: "hello" }, "idempotency-key-0001");
+  await posts.update("p1", { title: "again" }, '"pgb1.e"');
+  await posts.remove("p1", '"pgb1.e"');
+  await client.batch([], { scope: "public" });
+  await client.batchRequests([], { scope: "public", fields: "id" });
+  await client.batchMultipart([{ method: "POST", url: "/api/v1/collections/posts/records", body: { cover: { $file: "cover" } } }], { cover: { blob: new Blob(["x"]), filename: "cover.png" } }, { scope: "public" });
+  assert.deepEqual(calls.map(({ method, url }) => `${method} ${url.pathname}`), [
+    "GET /api/v1/public/collections/posts/records",
+    "GET /api/v1/public/collections/posts/records/p1",
+    "POST /api/v1/public/collections/posts/records",
+    "PATCH /api/v1/public/collections/posts/records/p1",
+    "DELETE /api/v1/public/collections/posts/records/p1",
+    "POST /api/v1/public/collections/batch",
+    "POST /api/v1/public/collections/batch",
+    "POST /api/v1/public/collections/batch",
+  ]);
+  assert.deepEqual(calls.map(({ authorization }) => authorization), Array(8).fill(null));
+  assert.deepEqual([...calls.at(-1).body.keys()], ["requests", "cover"]);
+  assert.equal(calls[1].url.searchParams.get("expand"), "author");
+
+  // The default scope and an explicit user scope keep the user routes and bearer.
+  calls.length = 0;
+  await client.records("posts").list();
+  await client.records("posts", { scope: "user" }).get("p1");
+  await client.batch([]);
+  await client.batchMultipart([], {}, new AbortController().signal);
+  assert.deepEqual(calls.map(({ url }) => url.pathname), ["/api/v1/user/collections/posts/records", "/api/v1/user/collections/posts/records/p1", "/api/v1/user/collections/batch", "/api/v1/user/collections/batch"]);
+  assert.deepEqual(calls.map(({ authorization }) => authorization), Array(4).fill("Bearer user-token"));
+
+  await assert.rejects(posts.events().next(), { code: "unsupported_record_scope" });
+  assert.throws(() => client.records("posts", { scope: "service" }), { code: "invalid_record_scope" });
+});
+
+test("OAuth unlink, avatar and job run history reach their routes", async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ method: init.method ?? "GET", url: String(url), authorization: init.headers.get("Authorization") });
+    if (String(url).endsWith("/avatar")) return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } });
+    if (String(url).includes("/runs")) return Response.json({ items: [{ id: 7, status: "succeeded", attempt: 1, startedAt: "now" }], retention: { maximumRuns: 100, maximumAgeSeconds: 60 } });
+    return new Response(null, { status: 204 });
+  };
+  const client = new PgBaseClient("http://pgbase.test", { fetch });
+  client.auth.save("user-token", { id: "user" });
+  const realm = client.realm("users");
+  await realm.oauthUnlink("google/workspace");
+  const avatar = await realm.avatar();
+  assert.equal(avatar.type, "image/png");
+  assert.deepEqual([...new Uint8Array(await avatar.arrayBuffer())], [137, 80, 78, 71]);
+  const admin = new PgBaseAdminClient("http://pgbase.test", { fetch });
+  const page = await admin.jobRuns("job/1", { cursor: "next", limit: 5 });
+  assert.equal(page.items[0].status, "succeeded");
+  await admin.jobRuns("job-2");
+  assert.deepEqual(calls.map(({ method, url }) => `${method} ${url}`), [
+    "DELETE http://pgbase.test/api/v1/auth/oauth/providers/google%2Fworkspace",
+    "GET http://pgbase.test/api/v1/auth/avatar",
+    "GET http://pgbase.test/api/admin/jobs/job%2F1/runs?limit=5&cursor=next",
+    "GET http://pgbase.test/api/admin/jobs/job-2/runs",
+  ]);
+  assert.equal(calls[0].authorization, "Bearer user-token");
+  assert.equal(calls[1].authorization, "Bearer user-token");
+});
+
+test("file downloads send the bearer and return the bytes", async () => {
+  const calls = [];
+  let busy = false;
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    calls.push({ url: new URL(url), headers: init.headers });
+    if (busy) return Response.json({ error: { code: "file_busy", requestId: "busy" } }, { status: 503, headers: { "Retry-After": "2" } });
+    return new Response(new Uint8Array([1, 2, 255]), { headers: { "Content-Type": "image/png" } });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const files = client.files("notes", "note-1");
+  const original = await files.download("file/1", "download-token");
+  assert.equal(original.type, "image/png");
+  assert.deepEqual([...new Uint8Array(await original.arrayBuffer())], [1, 2, 255]);
+  assert.equal(calls[0].url.pathname, "/api/v1/user/files/file%2F1");
+  assert.equal(calls[0].url.searchParams.get("token"), "download-token");
+  assert.equal(calls[0].url.searchParams.has("variant"), false);
+  assert.equal(calls[0].headers.get("Authorization"), "Bearer user-token");
+  // Identical concurrent downloads stay independent.
+  const both = await Promise.all([files.download("file/1", "t", "thumb"), files.download("file/1", "t", "thumb")]);
+  assert.equal(both.length, 2);
+  assert.equal(calls[1].url.searchParams.get("variant"), "thumb");
+  busy = true;
+  await assert.rejects(files.download("file/1", "t"), (error) => error instanceof PgBaseError && error.status === 503 && error.code === "file_busy" && error.retryAfter === "2" && error.requestId === "busy");
+
+  let release;
+  const held = new PgBaseClient("http://pgbase.test", { fetch: () => new Promise((resolve) => { release = () => resolve(new Response(new Uint8Array([1]))); }) });
+  held.auth.save("old", { id: "old" });
+  const pending = held.files("notes", "note-1").download("file", "t");
+  held.auth.save("new", { id: "new" });
+  release();
+  await assert.rejects(pending, { status: 403, code: "session_changed" });
+});
+
+test("rejected password and email changes keep the local session", async () => {
+  const actions = [
+    (client) => client.changePassword("wrong", "new"),
+    (client) => client.confirmEmailChange("expired"),
+  ];
+  for (const action of actions) {
+    for (const status of [400, 401, 403, 409, 429]) {
+      const client = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "rejected" } }, { status }) });
+      client.auth.save("kept", { id: "user" });
+      await assert.rejects(action(client), { status, code: "rejected" });
+      assert.equal(client.auth.token, "kept");
+      assert.deepEqual(client.auth.record, { id: "user" });
+    }
+    for (const failure of [() => Response.json({ error: { code: "failed" } }, { status: 503 }), () => { throw new TypeError("network"); }]) {
+      const client = new PgBaseClient("http://pgbase.test", { fetch: async () => failure() });
+      client.auth.save("uncertain", { id: "user" });
+      await assert.rejects(action(client));
+      assert.equal(client.auth.token, null);
+    }
+  }
+  for (const status of [400, 401]) {
+    const client = new PgBaseClient("http://pgbase.test", { fetch: async () => Response.json({ error: { code: "rejected" } }, { status }) });
+    client.auth.save("stale", { id: "user" });
+    await assert.rejects(client.logout(), { status });
+    assert.equal(client.auth.token, null);
   }
 });
 

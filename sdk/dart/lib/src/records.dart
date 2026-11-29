@@ -9,14 +9,25 @@ import 'types.dart';
 /// The server's maximum native page size; larger values are clamped to it.
 const _iteratePageSize = 200;
 
+/// Which record routes a client uses. [user] (the default) sends the signed-in
+/// user's bearer to `/api/v1/user/...`; [public] calls the anonymous
+/// `/api/v1/public/...` routes without any authorization header, so a
+/// signed-out visitor can use a collection that opted in to anonymous access.
+enum RecordScope { user, public }
+
 final class Records {
-  const Records(this._client, this.collection);
+  const Records(
+    this._client,
+    this.collection, {
+    this.scope = RecordScope.user,
+  });
 
   final PgBaseClient _client;
   final String collection;
+  final RecordScope scope;
 
   String get _base =>
-      '/api/v1/user/collections/${Uri.encodeComponent(collection)}/records';
+      '/api/v1/${scope.name}/collections/${Uri.encodeComponent(collection)}/records';
 
   Future<RecordPage<JsonObject>> list([
     Query query = const Query(),
@@ -100,15 +111,18 @@ final class Records {
     );
   }
 
+  /// [expand] names relations to embed under `expand`, as in [Query.expand].
   Future<JsonObject> get(
     String id, {
     String? fields,
+    String? expand,
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
   }) async => (await getWithEtag(
     id,
     fields: fields,
+    expand: expand,
     cancellation: cancellation,
     requestKey: requestKey,
     autoCancel: autoCancel,
@@ -117,13 +131,17 @@ final class Records {
   Future<RecordResult<JsonObject>> getWithEtag(
     String id, {
     String? fields,
+    String? expand,
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
   }) => _client.recordRequest(
     'GET',
     _path(id),
-    query: {if (fields != null) 'fields': fields},
+    query: {
+      if (expand != null) 'expand': expand,
+      if (fields != null) 'fields': fields,
+    },
     cancellation: cancellation,
     requestKey: requestKey,
     autoCancel: autoCancel,
@@ -244,15 +262,22 @@ final class Records {
     CancellationToken? cancellation,
     int maxReconnects = 5,
     Duration reconnectDelay = const Duration(milliseconds: 250),
-  }) => recordEvents(
-    _client,
-    collection,
-    lastEventId: lastEventId,
-    fields: fields,
-    cancellation: cancellation,
-    maxReconnects: maxReconnects,
-    reconnectDelay: reconnectDelay,
-  );
+    Duration healthySession = defaultHealthySession,
+  }) => scope != RecordScope.user
+      // Record event streams are user-only; guests use realtime.subscribe.
+      ? Stream<RecordEvent>.error(
+          const PgBaseProtocolError('unsupported_record_scope'),
+        )
+      : recordEvents(
+          _client,
+          collection,
+          lastEventId: lastEventId,
+          fields: fields,
+          cancellation: cancellation,
+          maxReconnects: maxReconnects,
+          reconnectDelay: reconnectDelay,
+          healthySession: healthySession,
+        );
 
   String _path(String id) => '$_base/${Uri.encodeComponent(id)}';
 }
@@ -342,15 +367,20 @@ final class BatchHttpRequest {
   );
 }
 
+/// The batch route for [scope].
+String recordBatchPath(RecordScope scope) =>
+    '/api/v1/${scope.name}/collections/batch';
+
 Future<JsonObject> submitBatch(
   PgBaseClient client,
   List<BatchOperation> operations, {
   String? fields,
   CancellationToken? cancellation,
+  RecordScope scope = RecordScope.user,
 }) async {
   final response = await client.request(
     'POST',
-    '/api/v1/user/collections/batch',
+    recordBatchPath(scope),
     body: JsonObject({
       'operations': JsonArray(
         operations.map((operation) => operation.value).toList(growable: false),

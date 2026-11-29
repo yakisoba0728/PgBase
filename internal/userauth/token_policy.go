@@ -97,7 +97,10 @@ func (s *Service) PutTokenPolicy(ctx context.Context, realm uuid.UUID, p TokenPo
 			return err
 		}
 		_, err = tx.Exec(ctx, `insert into pgbase_meta.auth_token_policies(auth_collection_id,purpose,ttl_seconds,key_version,key_ciphertext) values($1,$2,$3,$4,$5) on conflict(auth_collection_id,purpose) do update set ttl_seconds=excluded.ttl_seconds,key_version=excluded.key_version,key_ciphertext=excluded.key_ciphertext,updated_at=CURRENT_TIMESTAMP`, realm, p.Purpose, p.TTLSeconds, p.KeyVersion, cipher)
-		return err
+		if err != nil || !rotating {
+			return err
+		}
+		return invalidateTokenPolicyCredentialsInTx(ctx, tx, realm, p.Purpose)
 	})
 	if database.Classify(err) == database.KindConflict {
 		err = ErrConflict
@@ -105,6 +108,32 @@ func (s *Service) PutTokenPolicy(ctx context.Context, realm uuid.UUID, p TokenPo
 	p.Key = ""
 	p.KeyConfigured = err == nil
 	return p, err
+}
+
+// invalidateTokenPolicyCredentialsInTx ends every outstanding credential of
+// purpose in realm when an administrator supplies a key. Credentials signed
+// with a previous key version already stop resolving, but credentials issued
+// in the default format, before the collection had a policy for purpose, are
+// checked without any policy key and would otherwise stay valid (a refresh
+// would even turn such a session into a token signed with the new key). A
+// duration-only first create, which generates its key, keeps them valid as
+// the migration path.
+func invalidateTokenPolicyCredentialsInTx(ctx context.Context, tx pgx.Tx, realm uuid.UUID, purpose string) error {
+	var err error
+	switch purpose {
+	case "session":
+		_, err = tx.Exec(ctx, `update pgbase_meta.user_sessions s set revoked_at=CURRENT_TIMESTAMP from pgbase_meta.users u where u.id=s.user_id and u.auth_collection_id=$1 and s.session_kind='user' and s.revoked_at is null`, realm)
+	case "impersonation":
+		_, err = tx.Exec(ctx, `update pgbase_meta.user_sessions s set revoked_at=CURRENT_TIMESTAMP from pgbase_meta.users u where u.id=s.user_id and u.auth_collection_id=$1 and s.session_kind='impersonation' and s.revoked_at is null`, realm)
+	case "otp":
+		_, err = tx.Exec(ctx, `update pgbase_meta.user_email_otps set consumed_at=CURRENT_TIMESTAMP where auth_collection_id=$1 and consumed_at is null`, realm)
+	default:
+		_, err = tx.Exec(ctx, `update pgbase_meta.user_email_actions a set consumed_at=CURRENT_TIMESTAMP from pgbase_meta.users u where u.id=a.user_id and u.auth_collection_id=$1 and a.purpose=$2 and a.consumed_at is null`, realm, purpose)
+	}
+	if err != nil {
+		return fmt.Errorf("invalidate %s credentials after token key change: %w", purpose, err)
+	}
+	return nil
 }
 
 func validTokenPolicyVersion(version string) bool {

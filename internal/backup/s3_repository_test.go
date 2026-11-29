@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 type failingS3Client struct {
@@ -23,17 +24,28 @@ type receiptS3Client struct {
 	objects  map[string]string
 	metadata map[string]map[string]string
 	deletes  []string
+	gets     []string
+	heads    []string
 }
 
 func (*receiptS3Client) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	return nil, errors.New("unused")
 }
 func (c *receiptS3Client) GetObject(_ context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	c.gets = append(c.gets, aws.ToString(input.Key))
 	value, ok := c.objects[aws.ToString(input.Key)]
 	if !ok {
 		return nil, ErrNotFound
 	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(value)), Metadata: c.metadata[aws.ToString(input.Key)]}, nil
+}
+func (c *receiptS3Client) HeadObject(_ context.Context, input *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	c.heads = append(c.heads, aws.ToString(input.Key))
+	value, ok := c.objects[aws.ToString(input.Key)]
+	if !ok {
+		return nil, &smithy.GenericAPIError{Code: "NotFound", Message: "Not Found"}
+	}
+	return &s3.HeadObjectOutput{ContentLength: aws.Int64(int64(len(value))), Metadata: c.metadata[aws.ToString(input.Key)]}, nil
 }
 func (c *receiptS3Client) DeleteObject(_ context.Context, input *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	c.deletes = append(c.deletes, aws.ToString(input.Key))
@@ -88,6 +100,9 @@ func (c *failingS3Client) PutObject(_ context.Context, input *s3.PutObjectInput,
 	return &s3.PutObjectOutput{}, nil
 }
 func (c *failingS3Client) GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return nil, errors.New("unused")
+}
+func (c *failingS3Client) HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
 	return nil, errors.New("unused")
 }
 func (c *failingS3Client) DeleteObject(_ context.Context, input *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
@@ -146,5 +161,38 @@ func TestS3ReceiptOwnershipAndCorruptionAreDistinguished(t *testing.T) {
 	repository.client = &receiptS3Client{objects: map[string]string{key: `{"id":"` + id + `","storageFormat":"pgbase-backup-v1","size":1,"sha256":"short"}`}}
 	if _, err := repository.List(context.Background()); !errors.Is(err, ErrInvalidStorage) {
 		t.Fatalf("corrupt owned receipt list=%v", err)
+	}
+}
+
+func TestS3ListAndDiscardCheckArchivesWithoutDownloadingThem(t *testing.T) {
+	id, missing := "019551d0-e9c0-7000-8000-000000000001", "019551d0-e9c0-7000-8000-000000000002"
+	receipt := func(id string) string {
+		return `{"id":"` + id + `","storageFormat":"pgbase-backup-v1","size":7,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`
+	}
+	client := &receiptS3Client{
+		objects:  map[string]string{"backups/" + id + ".json": receipt(id), "backups/" + id + ".tar.gz": "archive", "backups/" + missing + ".json": receipt(missing)},
+		metadata: map[string]map[string]string{"backups/" + id + ".tar.gz": {"pgbase-format": s3StorageFormat, "pgbase-id": id}},
+	}
+	repository := &S3Repository{bucket: "bucket", prefix: "backups", client: client}
+	entries, err := repository.List(context.Background())
+	if err != nil || len(entries) != 1 || entries[0].ID != id {
+		t.Fatalf("list=%v err=%v", entries, err)
+	}
+	if err := repository.Discard(context.Background(), missing); err != nil {
+		t.Fatalf("discard without archive=%v", err)
+	}
+	if err := repository.Discard(context.Background(), id); err != nil {
+		t.Fatalf("owned discard=%v", err)
+	}
+	for _, key := range client.gets {
+		if strings.HasSuffix(key, ".tar.gz") {
+			t.Fatalf("archive body requested for %s; gets=%v", key, client.gets)
+		}
+	}
+	if len(client.heads) != 4 {
+		t.Fatalf("archive HEAD requests=%v", client.heads)
+	}
+	if len(client.deletes) != 2 {
+		t.Fatalf("deletes=%v", client.deletes)
 	}
 }

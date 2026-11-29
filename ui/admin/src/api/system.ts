@@ -160,6 +160,8 @@ export interface ServiceToken {
   expiresAt: string;
   revokedAt?: string;
   createdAt: string;
+  /** Last authenticated request, accurate to about a minute; absent if never used. */
+  lastUsedAt?: string;
   scopes: ServiceTokenScope[];
 }
 

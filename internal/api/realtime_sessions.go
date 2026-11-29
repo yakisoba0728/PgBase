@@ -125,31 +125,43 @@ func (h *realtimeHub) authorizeApplicationMessage(ctx context.Context, clientID 
 	return err == nil && allowed
 }
 
+// maximumRealtimeSubscriptionRequestBytes caps one subscription replacement.
+// It fits the 1000 topics a replacement accepts at about 128 bytes each,
+// enough for record topics with a short filter; the 16 KiB credential cap it
+// replaced held only about 650 bare record topics.
+const maximumRealtimeSubscriptionRequestBytes = 128 << 10
+
 func realtimeSessionRoutes(dependencies Dependencies) []route {
 	if dependencies.Realtime == nil {
 		return nil
 	}
 	hub := newRealtimeHub(dependencies)
-	handler := optionalRealtimeAdmission(dependencies, http.HandlerFunc(hub.serve))
+	handler := http.HandlerFunc(hub.serve)
 	return []route{
-		{method: http.MethodGet, pattern: "/api/realtime", access: accessPublic, response: passthrough(), deadline: deadlineDefault, handler: handler},
-		{method: http.MethodPost, pattern: "/api/realtime", access: accessPublic, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumCredentialRequestBytes, handler: handler},
+		{method: http.MethodGet, pattern: "/api/realtime", access: accessOptionalRealtime, response: passthrough(), deadline: deadlineDefault, handler: handler},
+		{method: http.MethodPost, pattern: "/api/realtime", access: accessOptionalRealtime, response: atomicJSON(maximumAdminResponseBytes), deadline: deadlineDefault, maximumRequestBytes: maximumRealtimeSubscriptionRequestBytes, handler: handler},
 	}
 }
 
+// optionalRealtimeAdmission resolves who a realtime request speaks for. An
+// explicit Authorization header wins over the administrator cookie: the
+// browser attaches that Path=/ cookie to every same-origin request, including
+// those of an application served from the public directory, and user routes
+// never take the administrator cookie as user identity. The cookie is used
+// only when no Authorization header is sent.
 func optionalRealtimeAdmission(d Dependencies, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookieName := adminCookieNameForRequest(r, d.PublicURL, d.trustedProxies())
-		if _, err := r.Cookie(cookieName); err == nil {
-			middleware := adminSameOriginReadMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
-			if r.Method == http.MethodPost {
-				middleware = adminSessionMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
-			}
-			middleware.ServeHTTP(w, r)
-			return
-		}
 		values := r.Header.Values("Authorization")
 		if len(values) == 0 {
+			cookieName := adminCookieNameForRequest(r, d.PublicURL, d.trustedProxies())
+			if _, err := r.Cookie(cookieName); err == nil {
+				middleware := adminSameOriginReadMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
+				if r.Method == http.MethodPost {
+					middleware = adminSessionMiddleware(d.AdminAuth, d.PublicURL, d.trustedProxies, next)
+				}
+				middleware.ServeHTTP(w, r)
+				return
+			}
 			anonymousSessionMiddleware(next).ServeHTTP(w, r)
 			return
 		}

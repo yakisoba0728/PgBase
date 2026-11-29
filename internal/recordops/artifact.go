@@ -54,8 +54,12 @@ type artifactBatch struct {
 	schemaVersion int64
 	schemaDigest  [32]byte
 	rows          []artifactRow
-	// ruleChecked marks a create batch whose create rule the caller already
-	// evaluated on an unchanged view of the same rows; see Service.Create.
+	// ruleChecked skips the post-write rule check below. It marks a create
+	// batch whose create rule the caller already evaluated on an unchanged view
+	// of the same rows (see Service.Create), and the derived updates of a delete
+	// closure, whose update rule authorizeDeleteClosure evaluated on each
+	// survivor before its relation was cleared. A direct PATCH leaves it unset:
+	// its update rule must hold both before and after the write.
 	ruleChecked bool
 }
 

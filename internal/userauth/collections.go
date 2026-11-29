@@ -304,6 +304,15 @@ func updateAuthCollectionTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, input 
 		if !identityFieldsMatchAuthSchema(identityFields, fields) {
 			return ErrValidation
 		}
+		// A file field that is dropped (or no longer a file field) drops its users'
+		// files, as the catalog drops a removed field's files; the delete trigger
+		// queues their objects. Left behind they would leak, and come back if a
+		// file field took the name again.
+		if dropped := droppedAuthFileFields(stored.Fields, fields); len(dropped) > 0 {
+			if _, err := tx.Exec(ctx, `delete from pgbase_meta.record_files where auth_collection_id=$1 and field_name=any($2::text[])`, id, dropped); err != nil {
+				return err
+			}
+		}
 		if !reflect.DeepEqual(fields, stored.Fields) {
 			rows, err := tx.Query(ctx, `select p.attributes from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id where u.auth_collection_id=$1 for update of p`, id)
 			if err != nil {
@@ -464,9 +473,9 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 		if err := s.resolveAuthRelationIdentities(ctx, tx, attributes, fields); err != nil {
 			return err
 		}
-		changes, ok := prepareAuthPasswordFields(fields, attributes, false)
-		if !ok {
-			return ErrValidation
+		changes, err := prepareAuthPasswordFields(fields, attributes, false, s.customPasswordHasher(ctx))
+		if err != nil {
+			return err
 		}
 		merged := map[string]any{}
 		if decodeAuthProfile(existingRaw, &merged) != nil {
@@ -494,7 +503,7 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 		if err != nil {
 			return err
 		}
-		if err := validateAuthIdentityUnique(ctx, tx, collectionID, userID, merged, policy.IdentityFields); err != nil {
+		if err := validateAuthIdentityUnique(ctx, tx, collectionID, userID, merged, "", policy.IdentityFields); err != nil {
 			return err
 		}
 		raw, marshalErr := json.Marshal(merged)
@@ -557,4 +566,22 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (map[string]
 		})
 	}, nil)
 	return value, err
+}
+
+// droppedAuthFileFields names the stored file fields that next no longer
+// declares as file fields.
+func droppedAuthFileFields(stored, next []schema.FieldInput) []string {
+	kept := make(map[string]bool, len(next))
+	for _, field := range next {
+		if field.Type == schema.TypeFile {
+			kept[field.Name] = true
+		}
+	}
+	dropped := []string{}
+	for _, field := range stored {
+		if field.Type == schema.TypeFile && !kept[field.Name] {
+			dropped = append(dropped, field.Name)
+		}
+	}
+	return dropped
 }

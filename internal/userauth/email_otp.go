@@ -68,9 +68,11 @@ func (s *Service) RequestEmailOTPInCollection(ctx context.Context, collectionID 
 		return result, nil
 	}
 	result.ExpiresAt = now.Add(time.Duration(duration) * time.Second)
-	s.mailQueue.Go(ctx, func(ctx context.Context) {
+	if !s.mailQueue.Go(ctx, func(ctx context.Context) {
 		s.issueEmailOTP(ctx, collectionID, normalized, id, result.ExpiresAt, now)
-	})
+	}) {
+		s.mailMonitor.Dropped(ctx, "otp")
+	}
 	return result, nil
 }
 
@@ -78,8 +80,10 @@ func (s *Service) RequestEmailOTPInCollection(ctx context.Context, collectionID 
 // and does nothing for any other address. It runs in the mail queue, so its
 // outcome is never visible to the requester.
 func (s *Service) issueEmailOTP(ctx context.Context, collectionID uuid.UUID, email string, id uuid.UUID, expiresAt, now time.Time) {
+	started := time.Now()
 	var random [8]byte
 	if _, err := rand.Read(random[:]); err != nil {
+		s.mailMonitor.Failed(ctx, "otp", mailer.StageIssue, collectionID, err, started)
 		return
 	}
 	code := fmt.Sprintf("%06d", binary.BigEndian.Uint64(random[:])%1_000_000)
@@ -117,14 +121,25 @@ func (s *Service) issueEmailOTP(ctx context.Context, collectionID uuid.UUID, ema
 		_, err := tx.Exec(ctx, `insert into pgbase_meta.user_email_otps(id,auth_collection_id,user_id,code_hash,token_key_version,max_attempts,expires_at,created_at) values($1,$2,$3,$4,$5,$6,$7,$8)`, id, collectionID, userID, otpHash, keyVersion, maxAttempts, expiresAt, now)
 		return err
 	})
+	// No active account for the address, or the policy was switched off
+	// meanwhile: nothing is sent, exactly as for an unknown address.
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrInvalidCredentials) {
+		return
+	}
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "otp", mailer.StageIssue, collectionID, err, started)
 		return
 	}
 	if err := s.sendOTP(ctx, collectionID, email, id.String(), code); err != nil {
+		s.mailMonitor.Failed(ctx, "otp", mailer.StageSend, collectionID, err, started)
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = s.pool.Exec(cleanupCtx, `update pgbase_meta.user_email_otps set consumed_at=CURRENT_TIMESTAMP where id=$1`, id)
+		if _, err := s.pool.Exec(cleanupCtx, `update pgbase_meta.user_email_otps set consumed_at=CURRENT_TIMESTAMP where id=$1`, id); err != nil {
+			s.mailMonitor.Failed(ctx, "otp", mailer.StageCleanup, collectionID, err, started)
+		}
+		return
 	}
+	s.mailMonitor.Sent(ctx, started)
 }
 
 func (s *Service) CompleteEmailOTP(ctx context.Context, otpID, code string) (Session, error) {

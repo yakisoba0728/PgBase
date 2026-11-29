@@ -8,6 +8,9 @@ export const devtoolsEn = {
   "devtools.export.authKept": "Auth settings ({count}) are always included.",
   "devtools.export.document": "Schema document",
   "devtools.export.size": "{lines} {lines|line|lines}",
+  "devtools.export.typesTs": "TypeScript types",
+  "devtools.export.typesDart": "Dart types",
+  "devtools.export.typesHint": "Record types for the SDKs, generated from the whole live schema",
 
   "devtools.import.tab": "Import",
   "devtools.import.document": "Document to import",

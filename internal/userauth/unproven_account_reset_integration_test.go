@@ -192,3 +192,74 @@ func TestPasswordResetOfVerifiedAccountKeepsOAuthAndTOTP(t *testing.T) {
 		t.Fatalf("verified account password login error=%v, want MFA challenge", err)
 	}
 }
+
+// registerVerifiedOAuthOnlyAccount signs up email through an OAuth provider
+// that vouches for the address, so the account is verified and has no
+// password.
+func registerVerifiedOAuthOnlyAccount(t *testing.T, service *Service, email, subject string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	service.ConfigureDefaultRegistration(true)
+	service.ConfigureOAuthRegistration(true)
+	if err := service.ConfigureOAuth(map[string]OAuthProvider{"local": realmOAuthProvider{identity: OAuthIdentity{Subject: subject, Email: email, EmailVerified: true}}}, []string{preclaimRedirect}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	begin, err := service.BeginOAuth(ctx, "local", preclaimRedirect, "198.51.100.40")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.CompleteOAuth(ctx, "local", begin.State, "code")
+	if err != nil {
+		t.Fatalf("OAuth registration: %v", err)
+	}
+	if !created.User.Verified {
+		t.Fatal("verified provider email created an unverified account")
+	}
+	if _, err := service.Login(ctx, email, preclaimOwnerPassword, "198.51.100.41"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("password login before any password was set: %v", err)
+	}
+	return created.User.ID
+}
+
+func TestPasswordResetOfVerifiedOAuthOnlyAccountEnablesPasswordSignIn(t *testing.T) {
+	service, sender := newEmailActionService(t)
+	ctx := context.Background()
+	const email = "oauth-only-verified@example.test"
+	account := registerVerifiedOAuthOnlyAccount(t, service, email, "verified-oidc-subject")
+
+	ownerResetsPassword(t, service, sender, email)
+
+	if identities, _, _ := accountFactorCounts(t, service, account); identities != 1 {
+		t.Fatalf("verified reset identities=%d, want the OAuth link kept", identities)
+	}
+	session, err := service.Login(ctx, email, preclaimOwnerPassword, "203.0.113.24")
+	if err != nil || session.User.ID != account {
+		t.Fatalf("password login after resetting a verified OAuth-only account: user=%s err=%v", session.User.ID, err)
+	}
+	if _, err := service.BeginTOTPEnrollment(ctx, account, preclaimOwnerPassword); err != nil {
+		t.Fatalf("TOTP step-up with the reset password: %v", err)
+	}
+}
+
+func TestAdminPasswordSetOfVerifiedOAuthOnlyAccountEnablesPasswordSignIn(t *testing.T) {
+	service, _ := newEmailActionService(t)
+	ctx := context.Background()
+	const email = "oauth-only-admin-set@example.test"
+	account := registerVerifiedOAuthOnlyAccount(t, service, email, "admin-set-oidc-subject")
+
+	verified := true
+	if _, err := service.UpdateAuthRecord(ctx, DefaultCollectionID, account, UpdateAuthRecordInput{Verified: &verified}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Login(ctx, email, preclaimOwnerPassword, "203.0.113.25"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("an update without a password enabled password sign-in: %v", err)
+	}
+	password := preclaimOwnerPassword
+	if _, err := service.UpdateAuthRecord(ctx, DefaultCollectionID, account, UpdateAuthRecordInput{Password: &password}); err != nil {
+		t.Fatal(err)
+	}
+	session, err := service.Login(ctx, email, preclaimOwnerPassword, "203.0.113.26")
+	if err != nil || session.User.ID != account {
+		t.Fatalf("password login after an administrator set the password: user=%s err=%v", session.User.ID, err)
+	}
+}

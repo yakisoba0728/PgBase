@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yakisoba0728/PgBase/internal/api"
 	"github.com/yakisoba0728/PgBase/pgbase"
 )
 
@@ -183,6 +184,9 @@ func loadEnv(lookup func(string) (string, bool), name string, requireRuntimeSett
 	if err := parseDuration(lookup, "PGBASE_SCHEMA_APPLY_TIMEOUT", &opts.SchemaApplyTimeout); err != nil {
 		return pgbase.Options{}, err
 	}
+	if err := parseDuration(lookup, "PGBASE_REALTIME_OUTBOX_RETENTION", &opts.Operations.RealtimeOutboxRetention); err != nil {
+		return pgbase.Options{}, err
+	}
 	var stopGracePeriod time.Duration
 	stopGraceConfigured := false
 	if raw, ok := value(lookup, "PGBASE_STOP_GRACE_PERIOD"); ok && raw != "" {
@@ -270,5 +274,7 @@ func parseOrigin(raw string) (*url.URL, error) {
 	if strings.Contains(parsed.Host, "*") {
 		return nil, fmt.Errorf("must not contain a wildcard")
 	}
-	return parsed, nil
+	// Browsers send a lowercase host without the default port, so a value
+	// such as https://Host.example:443 is stored as https://host.example.
+	return api.CanonicalOrigin(parsed), nil
 }

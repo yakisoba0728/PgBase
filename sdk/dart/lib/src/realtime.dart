@@ -89,8 +89,11 @@ final class RealtimeService {
     this._client, {
     this.maxReconnects = 5,
     this.reconnectDelay = const Duration(milliseconds: 250),
+    this.healthySession = defaultHealthySession,
   }) {
-    if (maxReconnects < 0 || reconnectDelay.isNegative) {
+    if (maxReconnects < 0 ||
+        reconnectDelay.isNegative ||
+        healthySession.isNegative) {
       throw const PgBaseProtocolError('invalid_reconnect_options');
     }
   }
@@ -99,10 +102,18 @@ final class RealtimeService {
   /// Maximum failed handshakes before a pending subscription is rejected.
   final int maxReconnects;
   final Duration reconnectDelay;
+
+  /// A connected stream that lasted at least this long ended normally (the
+  /// server closes streams after their 30-minute lifetime), so its close does
+  /// not consume the reconnect budget.
+  final Duration healthySession;
   final Map<String, Set<Function>> _listeners = {};
   CancellationToken? _stop;
   String? _clientId;
   String? _lastEventId;
+
+  /// The principal whose session produced [_lastEventId].
+  String? _cursorOwner;
   Future<void>? _running;
   final _queued = <_QueuedSubscription>[];
   bool _draining = false;
@@ -369,6 +380,11 @@ final class RealtimeService {
 
   void _ensureRunning() {
     if (_running != null) return;
+    // A replay checkpoint belongs to the identity that received it. Token
+    // refresh for the same user keeps it; another user or a guest starts fresh.
+    final owner = _principal();
+    if (_cursorOwner != null && _cursorOwner != owner) _lastEventId = null;
+    _cursorOwner = owner;
     _newReadiness();
     final stop = _stop = CancellationToken();
     final generation = _client.auth.generation;
@@ -382,6 +398,15 @@ final class RealtimeService {
           _running = null;
           _ready = null;
         });
+  }
+
+  /// Identifies the principal a stream runs as; a token without a record
+  /// identifies itself.
+  String _principal() {
+    final token = _client.auth.token;
+    if (token == null || token.isEmpty) return 'guest';
+    final record = _client.auth.record;
+    return record == null ? 'token:$token' : 'user:${record.id}';
   }
 
   void _newReadiness() {
@@ -430,6 +455,7 @@ final class RealtimeService {
     var reconnects = 0;
     _emit(RealtimeState.connecting);
     while (!stop.isCancelled && _listeners.isNotEmpty) {
+      Stopwatch? established;
       try {
         final response = await _client.transport.eventStream(
           '/api/realtime',
@@ -500,6 +526,7 @@ final class RealtimeService {
             }
             if (stop.isCancelled) return;
             if (!(_ready?.isCompleted ?? true)) _ready!.complete();
+            established = Stopwatch()..start();
             _emit(RealtimeState.connected, attempt: reconnects);
             continue;
           }
@@ -555,6 +582,9 @@ final class RealtimeService {
           _finish(error, RealtimeStopReason.terminal);
           return;
         }
+        // A quiet session that ran its normal lifetime is not a failed attempt.
+        if (established != null && established.elapsed >= healthySession)
+          reconnects = 0;
         if (reconnects >= maxReconnects) {
           _finish(error, RealtimeStopReason.exhausted);
           return;
@@ -702,12 +732,15 @@ Stream<RecordEvent> recordEvents(
   CancellationToken? cancellation,
   int maxReconnects = 5,
   Duration reconnectDelay = const Duration(milliseconds: 250),
+  Duration healthySession = defaultHealthySession,
 }) async* {
   if (fields != null && fields.isNotEmpty)
     throw const PgBaseProtocolError(
       'unsupported_event_projection: metadata events have no records; use realtime.subscribe',
     );
-  if (maxReconnects < 0 || reconnectDelay.isNegative)
+  if (maxReconnects < 0 ||
+      reconnectDelay.isNegative ||
+      healthySession.isNegative)
     throw const PgBaseProtocolError('invalid_reconnect_options');
   if (cancellation?.isCancelled ?? false) return;
   var cursor = lastEventId == null ? null : _cursor(lastEventId);
@@ -732,6 +765,12 @@ Stream<RecordEvent> recordEvents(
 
   try {
     while (!stop.isCancelled && generation == client.auth.generation) {
+      Stopwatch? established;
+      bool renewed() {
+        final elapsed = established?.elapsed;
+        return elapsed != null && elapsed >= healthySession;
+      }
+
       try {
         final headers = <String, String>{
           'accept': 'text/event-stream',
@@ -755,6 +794,7 @@ Stream<RecordEvent> recordEvents(
             ),
           );
         }
+        established = Stopwatch()..start();
         await for (final message in _messages(response.stream)) {
           if (stop.isCancelled || generation != client.auth.generation) return;
           final id = message.id == null ? null : _cursor(message.id!);
@@ -762,7 +802,11 @@ Stream<RecordEvent> recordEvents(
               (cursor != null && BigInt.parse(id) <= BigInt.parse(cursor)))
             continue;
           cursor = id;
-          if (message.event == 'cursor') continue;
+          if (message.event == 'cursor') {
+            // An advancing checkpoint shows the server is delivering.
+            reconnects = 0;
+            continue;
+          }
           if (message.event != 'record') continue;
           final event = _event(message.data, id);
           if (!seen.add(event.eventId)) continue;
@@ -777,13 +821,16 @@ Stream<RecordEvent> recordEvents(
       } on PgBaseError catch (error) {
         if (_terminalSseError(error)) rethrow;
         if (stop.isCancelled || generation != client.auth.generation) return;
+        if (renewed()) reconnects = 0;
         if (reconnects >= maxReconnects) rethrow;
       } on http.ClientException catch (error) {
         final network = PgBaseNetworkError(error);
         if (stop.isCancelled || generation != client.auth.generation) return;
+        if (renewed()) reconnects = 0;
         if (reconnects >= maxReconnects) throw network;
       } catch (_) {
         if (stop.isCancelled || generation != client.auth.generation) return;
+        if (renewed()) reconnects = 0;
         if (reconnects >= maxReconnects) rethrow;
       }
       reconnects++;
@@ -800,11 +847,16 @@ Stream<RecordEvent> recordEvents(
   }
 }
 
+/// The default lifetime after which a stream's close no longer counts as a
+/// failed reconnect attempt.
+const defaultHealthySession = Duration(seconds: 30);
+
 bool _terminalSseError(PgBaseError error) =>
     error.status == 400 ||
     error.status == 401 ||
     error.status == 403 ||
     error.status == 410 ||
+    error.status == 413 ||
     error.code == 'cursor_expired';
 
 String _cursor(String value) {

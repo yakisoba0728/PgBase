@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/schema"
@@ -62,6 +63,54 @@ func TestGeoPointFilterSortAndCursorAgainstPostgres(t *testing.T) {
 	}
 	if got := recordIDs(second.Items); !reflect.DeepEqual(got, []string{ids["middle"]}) {
 		t.Fatalf("second ids=%v", got)
+	}
+}
+
+// A root geoPoint coordinate sort is a root order: its cursors carry the
+// coordinate value instead of an anchor reload, so changing the anchor row
+// between pages does not invalidate the walk, and lat and lon cursors still
+// cannot be interchanged.
+func TestRootGeoPointSortIssuesValueCursors(t *testing.T) {
+	_, schemas, records := newRecordServiceTest(t)
+	ctx := context.Background()
+	applyRecordCollection(t, schemas, schema.CreateCollectionInput{Name: "geo_value_cursor_records", Fields: []schema.FieldInput{
+		{Name: "location", Type: schema.TypeGeoPoint, Indexed: true},
+	}})
+	var ids []string
+	for _, point := range []string{`{"lon":3,"lat":-10}`, `{"lon":2,"lat":0}`, `{"lon":1,"lat":10}`} {
+		record, err := records.Create(ctx, "geo_value_cursor_records", map[string]json.RawMessage{"location": json.RawMessage(point)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, record["id"].(string))
+	}
+	catalog, err := schemas.Catalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := catalog.Collections["geo_value_cursor_records"]
+	principal := Principal{Kind: PrincipalAdministrator, ID: uuid.New()}
+	first, err := records.ListRelationAware(ctx, RelationListRequest{Principal: principal, Collection: collection.Name, Sort: "location.lat", Limit: 1})
+	if err != nil || first.NextCursor == "" || !reflect.DeepEqual(recordIDs(first.Items), ids[:1]) {
+		t.Fatalf("first=%v cursor=%q err=%v", recordIDs(first.Items), first.NextCursor, err)
+	}
+	decoded, err := records.cursors.Decode(first.NextCursor, collection.ID, time.Time{})
+	if err != nil || decoded.PrivateValues || len(decoded.Values) != 2 || string(decoded.Values[0]) != `"-10"` {
+		t.Fatalf("root geo cursor = %#v, %v; want a value cursor carrying lat -10", decoded, err)
+	}
+	// Moving the anchor row would have failed an anchor-only cursor.
+	if _, err := records.Update(ctx, collection.Name, uuid.MustParse(ids[0]), map[string]json.RawMessage{
+		"location": json.RawMessage(`{"lon":3,"lat":50}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := records.ListRelationAware(ctx, RelationListRequest{Principal: principal, Collection: collection.Name, Sort: "location.lat", Limit: 1, Cursor: first.NextCursor})
+	if err != nil || !reflect.DeepEqual(recordIDs(second.Items), ids[1:2]) {
+		t.Fatalf("second=%v err=%v", recordIDs(second.Items), err)
+	}
+	_, err = records.ListRelationAware(ctx, RelationListRequest{Principal: principal, Collection: collection.Name, Sort: "location.lon", Limit: 1, Cursor: first.NextCursor})
+	if !IsInvalidCursor(err) {
+		t.Fatalf("lat cursor continued a lon sort: %v", err)
 	}
 }
 

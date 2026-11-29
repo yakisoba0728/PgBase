@@ -7,6 +7,8 @@ export interface BackupEntry {
   postgresqlMajor: number;
   sha256?: string;
   storageFormat?: string;
+  /** Upload time of an imported archive; retention orders it by this instead of createdAt. */
+  importedAt?: string;
 }
 
 export type BackupJobOperation = "create" | "restore";

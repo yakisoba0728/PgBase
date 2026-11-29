@@ -12,6 +12,7 @@ import (
 	"errors"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -178,20 +179,41 @@ func (s *Service) validateDocumentAuthExecutables(values []SchemaDocumentAuthCol
 	return nil
 }
 
+// validateDocumentAuthIdentityData refuses identityFields that existing
+// accounts would make ambiguous for password login (see
+// authpolicy.IdentityValuesAmbiguous). Like an auth policy update, it scans
+// stored values only when the document changes a realm's identity fields:
+// account writes keep the stored identity fields unambiguous, and a new realm
+// has no accounts. applyDocumentAuthCollections repeats the check under the
+// policy row lock.
 func validateDocumentAuthIdentityData(ctx context.Context, tx pgx.Tx, values []SchemaDocumentAuthCollection) error {
 	for _, value := range values {
-		for _, field := range value.Policy.IdentityFields {
-			if field == "email" {
-				continue
-			}
-			var duplicate bool
-			if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id join pgbase_meta.auth_collections c on c.id=u.auth_collection_id where c.name=$1 and coalesce(p.attributes ->> $2,'')<>'' group by p.attributes ->> $2 having count(*)>1)`, value.Name, field).Scan(&duplicate); err != nil {
-				return err
-			}
-			if duplicate {
-				return validation("authCollections."+value.Name+".policy.identityFields", "duplicate")
-			}
+		var id uuid.UUID
+		var stored []string
+		err := tx.QueryRow(ctx, `select c.id,p.identity_fields from pgbase_meta.auth_collections c join pgbase_meta.auth_collection_policies p on p.auth_collection_id=c.id where c.name=$1`, value.Name).Scan(&id, &stored)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
 		}
+		if err != nil {
+			return err
+		}
+		if err := validateDocumentIdentityChange(ctx, tx, id, value, stored); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateDocumentIdentityChange(ctx context.Context, tx pgx.Tx, collectionID uuid.UUID, value SchemaDocumentAuthCollection, stored []string) error {
+	if slices.Equal(value.Policy.IdentityFields, stored) {
+		return nil
+	}
+	duplicate, err := authpolicy.IdentityValuesAmbiguous(ctx, tx, collectionID, value.Policy.IdentityFields)
+	if err != nil {
+		return err
+	}
+	if duplicate {
+		return validation("authCollections."+value.Name+".policy.identityFields", "duplicate")
 	}
 	return nil
 }
@@ -228,7 +250,11 @@ func (s *Service) applyDocumentAuthCollections(ctx context.Context, tx pgx.Tx, c
 			return err
 		}
 		var previous authpolicy.Policy
-		if err = tx.QueryRow(ctx, `select password_enabled,minimum_password_bytes,mfa_enabled,otp_enabled from pgbase_meta.auth_collection_policies where auth_collection_id=$1 for update`, id).Scan(&previous.PasswordEnabled, &previous.MinimumPasswordBytes, &previous.MFAEnabled, &previous.OTPEnabled); err != nil {
+		var previousIdentityFields []string
+		if err = tx.QueryRow(ctx, `select password_enabled,minimum_password_bytes,mfa_enabled,otp_enabled,identity_fields from pgbase_meta.auth_collection_policies where auth_collection_id=$1 for update`, id).Scan(&previous.PasswordEnabled, &previous.MinimumPasswordBytes, &previous.MFAEnabled, &previous.OTPEnabled, &previousIdentityFields); err != nil {
+			return err
+		}
+		if err = validateDocumentIdentityChange(ctx, tx, id, v, previousIdentityFields); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `update pgbase_meta.auth_collection_policies set password_enabled=$2,minimum_password_bytes=$3,maximum_password_bytes=$4,password_pattern=$5,identity_fields=$6,mfa_enabled=$7,mfa_duration_seconds=$8,mfa_rule=$9,otp_enabled=$10,otp_duration_seconds=$11,otp_max_attempts=$12,updated_at=clock_timestamp() where auth_collection_id=$1`, id, v.Policy.PasswordEnabled, v.Policy.MinimumPasswordBytes, v.Policy.MaximumPasswordBytes, v.Policy.PasswordPattern, identityRaw, v.Policy.MFAEnabled, v.Policy.MFADurationSeconds, v.Policy.MFARule, v.Policy.OTPEnabled, v.Policy.OTPDurationSeconds, v.Policy.OTPMaxAttempts)
@@ -444,6 +470,12 @@ func (s *Service) syncAuthRealmFields(ctx context.Context, tx pgx.Tx, catalog Ca
 	for _, rename := range renames {
 		// A renamed field keeps its profile values, as the catalog column keeps its data.
 		if _, err := tx.Exec(ctx, `update pgbase_meta.user_auth_profiles p set attributes=(p.attributes-$2::text)||jsonb_build_object($3::text,p.attributes->$2::text) from pgbase_meta.users u join pgbase_meta.auth_collections a on a.id=u.auth_collection_id where p.user_id=u.id and a.name=$1 and p.attributes ? $2::text`, next.Name, rename[0], rename[1]); err != nil {
+			return err
+		}
+		// Users' files are owned by the realm, not the catalog collection, so the
+		// catalog's record_files rename never reaches them. Renamed before the realm
+		// sync below drops the old name, so they are kept rather than deleted.
+		if _, err := tx.Exec(ctx, `update pgbase_meta.record_files f set field_name=$3 from pgbase_meta.auth_collections a where a.name=$1 and f.auth_collection_id=a.id and f.field_name=$2`, next.Name, rename[0], rename[1]); err != nil {
 			return err
 		}
 	}

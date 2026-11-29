@@ -144,7 +144,7 @@ func (s *Service) publishVariant(ctx context.Context, file File, variant string)
 		}
 		key = reservedKey
 		writeResolved = false
-		if err := s.objects.Put(ctx, key, bytes.NewReader(data)); err != nil {
+		if err := putObject(ctx, s.objects, key, bytes.NewReader(data), int64(len(data))); err != nil {
 			return err
 		}
 		writeResolved = true // The backend acknowledged completion of this Put.

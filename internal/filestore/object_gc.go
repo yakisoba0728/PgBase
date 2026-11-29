@@ -152,7 +152,10 @@ func (s *Service) failUpload(ctx context.Context, file File) {
 	_ = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var id uuid.UUID
 		if err := tx.QueryRow(ctx, `UPDATE pgbase_meta.record_files SET status='deleted',deleted_at=CURRENT_TIMESTAMP WHERE id=$1 AND status='pending' RETURNING id`, file.ID).Scan(&id); errors.Is(err, pgx.ErrNoRows) {
-			return nil
+			// The row was already swept or deleted, possibly before this
+			// upload recorded or wrote one of its keys. Queue the keys it
+			// knows anyway: DrainOne keeps any key that is still referenced.
+			return enqueueObjects(ctx, tx, file.ObjectKey, file.ThumbnailKey)
 		} else if err != nil {
 			return err
 		}

@@ -95,3 +95,24 @@ it("selects scopes by column and row, with indeterminate states and a filter tha
   expect(screen.getByRole("checkbox", { name: "posts Delete" })).toBeChecked();
   expect(issue).not.toHaveBeenCalled();
 });
+
+it("warns before a live token expires and shows when each token was last used", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const expiring = { ...token, id: "soon", name: "nightly export", expiresAt: new Date(Date.now() + 2.5 * day).toISOString(), lastUsedAt: "2026-11-20T08:00:00Z" };
+  const revoked = { ...token, id: "gone", name: "old export", active: false, revokedAt: "2026-11-01T00:00:00Z", expiresAt: new Date(Date.now() + 2 * day).toISOString() };
+  vi.mocked(system.listServiceTokens).mockResolvedValue({ items: [expiring, token, revoked] });
+  renderAt("?token=soon");
+  const table = within(await screen.findByRole("table", { name: "Service tokens" }));
+  const soonRow = within(table.getByText("nightly export").closest("tr")!);
+  expect(soonRow.getByText("Expires soon")).toHaveAttribute("data-tone", "warning");
+  expect(soonRow.queryByText("Never")).not.toBeInTheDocument();
+  const unusedRow = within(table.getByText("deploy").closest("tr")!);
+  expect(unusedRow.getByText("Active")).toBeInTheDocument();
+  expect(unusedRow.getByText("Never")).toBeInTheDocument();
+  // A revoked token is never flagged as expiring.
+  expect(within(table.getByText("old export").closest("tr")!).getByText("Revoked")).toBeInTheDocument();
+
+  const pane = within(await screen.findByRole("region", { name: "Service token" }));
+  expect(pane.getByText("Expires in 3 days")).toBeInTheDocument();
+  expect(pane.getByText("Last used")).toBeInTheDocument();
+});

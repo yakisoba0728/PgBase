@@ -216,7 +216,7 @@ func (s *Service) executeClaimedOperation(
 		return ApplyResult{}, nil, operationRow{}, fmt.Errorf("acquire schema advisory lock: %w", err)
 	}
 
-	store := NewStore(tx)
+	store := s.newStore(tx)
 	version, err := store.LockedSchemaVersion(ctx)
 	if err != nil {
 		return ApplyResult{}, nil, operationRow{}, err
@@ -342,6 +342,9 @@ func (s *Service) executeClaimedOperation(
 	}
 	started := time.Now()
 	if intent.change.kind == changeUpdate {
+		if err := refuseDroppedRuleFields(ctx, tx, catalog, current, result.Collection); err != nil {
+			return ApplyResult{}, nil, operationRow{}, err
+		}
 		if err := validateChangedFieldOptions(ctx, tx, current, result.Collection); err != nil {
 			return ApplyResult{}, nil, operationRow{}, err
 		}

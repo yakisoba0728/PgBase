@@ -52,11 +52,23 @@ when `PGBASE_BACKUPS_DIRECTORY` or `PGBASE_JOBS_ENABLED=true` is set:
 Without either, `GET /api/admin/jobs` returns `{"items":[],"workerEnabled":false}`
 and the update and run routes are not mounted. That empty list is intended.
 
-Ordinary handlers have a 30-second deadline and a one-minute lease. The
+Each process runs ordinary handlers one at a time. The worker polls every
+second while nothing is due; after it runs a job it claims the next due job
+immediately, so a backlog of due jobs runs back to back. A slow handler still
+delays the other ordinary jobs on that process (by at most its deadline);
+another process can claim them meanwhile.
+
+Ordinary handlers have a 30-second deadline and a one-minute lease (a
+JavaScript job is also bounded by the JavaScript maximum timeout or its
+`timeoutMs`; see [JavaScript](javascript.md)). The
 fixed relationship keeps cooperative handlers from being reclaimed while they
 are still running. The managed backup runs separately, with a 30-minute
 deadline and a one-minute lease renewed every 15 seconds. Neither lease
-makes non-cooperative handlers exactly-once.
+makes non-cooperative handlers exactly-once. When a graceful stop cancels a
+running handler, the worker still records that run as failed, releases the
+lease and applies the normal retry backoff. Error text that PostgreSQL cannot
+store (NUL bytes or invalid UTF-8) is recorded with NUL removed and invalid
+bytes replaced by U+FFFD.
 
 ## Editing and requesting work
 

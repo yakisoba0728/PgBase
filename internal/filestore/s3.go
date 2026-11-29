@@ -92,6 +92,12 @@ func (s *S3Store) put(ctx context.Context, key string, body io.Reader, size *int
 	return nil
 }
 
+// s3AccessDenied reports an S3 AccessDenied API error anywhere in err's chain.
+func s3AccessDenied(err error) bool {
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "AccessDenied"
+}
+
 func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if err := s.validate(key); err != nil {
 		return nil, err

@@ -258,6 +258,27 @@ export type ImpersonatedUserSession = {
     impersonated: true;
     impersonatingAdministratorId: string;
 };
+/** `abandoned` is a run still recorded as running whose lease expired or was replaced. */
+export type JobRunStatus = "running" | "succeeded" | "failed" | "superseded" | "abandoned";
+/** `attempt` is 1 for an occurrence's first try; `error` is at most 1,024 characters. */
+export type JobRun = {
+    id: number;
+    status: JobRunStatus;
+    attempt: number;
+    scheduledAt?: string;
+    startedAt: string;
+    finishedAt?: string;
+    durationMs?: number;
+    error?: string;
+};
+export type JobRunPage = {
+    items: JobRun[];
+    nextCursor?: string;
+    retention: {
+        maximumRuns: number;
+        maximumAgeSeconds: number;
+    };
+};
 export type ScheduledJob = {
     id: string;
     name: string;
@@ -356,6 +377,7 @@ export type BackupEntry = {
     postgresqlMajor: number;
     sha256?: string;
     storageFormat?: string;
+    importedAt?: string;
 };
 export type BackupJob = {
     id: string;
@@ -372,7 +394,9 @@ export declare class AdminAPIError extends Error {
     readonly code: string;
     readonly details: Record<string, string[]>;
     readonly retryAfter?: string | undefined;
-    constructor(status: number, code: string, details?: Record<string, string[]>, retryAfter?: string | undefined);
+    readonly requestId?: string | undefined;
+    /** `requestId` is the server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    constructor(status: number, code: string, details?: Record<string, string[]>, retryAfter?: string | undefined, requestId?: string | undefined);
 }
 /** The preview binds the exact request body and replay identity. Inspect the
  * copy returned by preview; editing it cannot change what apply submits. */
@@ -436,6 +460,8 @@ export declare class PgBaseAdminClient {
     operation(id: string, signal?: AbortSignal): Promise<SchemaOperation>;
     exportSchema(signal?: AbortSignal): Promise<SchemaDocument>;
     exportSchemaJSON(signal?: AbortSignal): Promise<string>;
+    /** Record and profile type declarations for the live schema, as `pgbase schema types` writes them. */
+    schemaTypes(language?: "ts" | "dart", signal?: AbortSignal): Promise<string>;
     previewSchemaImport(document: SchemaDocument, signal?: AbortSignal): Promise<ApprovedSchemaImportPlan>;
     previewSchemaImportJSON(documentJSON: string, signal?: AbortSignal): Promise<ApprovedSchemaImportPlan>;
     applySchemaImport(plan: SchemaImportPlan, signal?: AbortSignal): Promise<SchemaImportResult>;
@@ -450,6 +476,14 @@ export declare class PgBaseAdminClient {
     }>;
     configureJob(id: string, schedule: string, enabled: boolean, signal?: AbortSignal, timezone?: string): Promise<void>;
     queueJob(id: string, signal?: AbortSignal): Promise<void>;
+    /**
+     * One job's runs, newest first; pass the previous page's `nextCursor` as
+     * `cursor`. The route is absent (404) when the process runs no job worker.
+     */
+    jobRuns(id: string, options?: {
+        cursor?: string;
+        limit?: number;
+    }, signal?: AbortSignal): Promise<JobRunPage>;
     fileStorageSettings(signal?: AbortSignal): Promise<FileStorageSettings>;
     updateFileStorage(input: FileStorageUpdate, signal?: AbortSignal): Promise<FileStorageSettings>;
     testFileStorage(signal?: AbortSignal): Promise<void>;

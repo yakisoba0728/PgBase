@@ -658,3 +658,15 @@ UI를 다시 만들며 서버 응답과 코드에서 관찰한 사항이다. `fr
 - **Dependabot**: #209–#221을 #207에 실어 함께 검사했고 #208은 #198이 대신한다. 관리자 UI `dist`는 새 의존성으로 다시 build했다.
 - **CI**: #207 첫 실행의 `Go unit` 실패는 `TestGenerateSnapshotSourceIsDeterministicAndBuilds`가 `sum.golang.org` tile을 읽다 `INTERNAL_ERROR`를 받은 일시적 네트워크 오류였다. 병합 여부는 필수 검사 5개 결과로 판단한다.
 - **운영**: schema 72 그대로이고 소유자가 잠시 종료해 두었다(`https://pgbase.yaki.kr`이 Cloudflare 530/1033). 배포·릴리스는 하지 않았다. 72 → 74는 되돌릴 수 없는 stop–migrate–start라 배포 전 백업이 필요하다.
+
+## 23. 2026-11-29 (2차) 전체 감사와 통합 PR #230(schema 75)
+
+기록일: 2026-11-29 KST.
+
+- **[PR #229](https://github.com/yakisoba0728/PgBase/pull/229)**(rebase 병합, main `6b5dc5e9`): Dependabot #222–#228(postgres digest, codeql-action 4.39.5, cosign-installer 4.1.4, smithy-go, react-router 8.5.3, @types/react) 묶음과 관리자 bundle 재빌드. cosign-installer pin을 고정한 서명 계약 test도 갱신. 원래 PR은 닫음.
+- **감사**: 11개 영역(auth, records, query, api, storage, schema, runtime, ops, admin-ui, sdk, product)을 에이전트가 감사하고 발견마다 별도 에이전트가 반박을 시도했다. 75건 중 73건 확인(high 6, medium 34, low 33, 검증에서 일부 심각도 조정), 2건 기각.
+- **구현**: 영역별 11개 브랜치와 #26(compat all-match), #52(Dokploy provenance), #55(schema 타입 생성), #56(레코드 JSON 가져오기) 브랜치 4개를 각각 구현·독립 검토·수리했다. 검토가 막은 문제 9건(부분 수정된 immutable 판정, 413 realtime 재시도, dist 미재빌드 3건, 생성 타입의 null 허용 범위 등)은 모두 수정했다.
+- **[PR #230](https://github.com/yakisoba0728/PgBase/pull/230)**: 15개 브랜치를 cherry-pick으로 쌓은 통합 브랜치(99 commit). 통합 검토에서 레코드 가져오기 chunk 크기가 새 JSON batch 상한(48 MiB + 4 KiB)을 넘는 교차 문제를 찾아 수정. migration `000075`(outbox 보존 index, 서비스 토큰 `last_used_at`, 레코드 이력 index)로 schema 75.
+- **로컬 검증**: Go unit 50 package 통과, integration 5439 통과·15 skip(S3/MinIO 필요)·1 실패(`TestReadTxRelaxesCommitOnlyWhenOwned`, 로컬 검증용 DB를 `synchronous_commit=off`로 띄운 탓이며 origin/main에서도 같음). 관리자 UI 581 test, TS SDK 145 test, Dart 3.13.3 analyze·157 test 통과. 관리자 `dist`는 Node 24.22.3으로 두 번 build해 동일함을 확인.
+- **참고**: 로컬 셸 umask 0002에서는 `internal/selfupdate` test가 그룹 쓰기 권한 fixture를 거부해 실패한다(CI는 022). 제품 결함 아님.
+- **운영**: schema 72 그대로. #230 병합 뒤 72 → 75 stop–migrate–start로 배포한다.

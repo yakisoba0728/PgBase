@@ -3,6 +3,7 @@ package pgbase
 import (
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -251,6 +252,38 @@ func TestOptionsCopiesMetricsToken(t *testing.T) {
 	token[0] = 'x'
 	if opts.MetricsToken[0] != 'm' {
 		t.Fatal("Normalized retained caller-owned metrics token storage")
+	}
+}
+
+// Browsers send Origin with a lowercase host and no default port, so the
+// configured origins are stored in that form for every embedding caller.
+func TestOptionsCanonicalizeOrigins(t *testing.T) {
+	publicURL, err := url.Parse("https://PgBase.Example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origins := []string{"https://App.example.com:443", "http://localhost:80", "https://admin.example:8443"}
+	opts, err := (Options{
+		DatabaseURL:        "postgres://postgres:postgres@localhost/pgbase",
+		TokenSecret:        make([]byte, 32),
+		PublicURL:          publicURL,
+		CORSAllowedOrigins: origins,
+	}).Normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opts.PublicURL.String(); got != "https://pgbase.example.com" {
+		t.Fatalf("PublicURL = %q", got)
+	}
+	if publicURL.Host != "PgBase.Example.com:443" {
+		t.Fatalf("Normalized changed the caller's URL to %q", publicURL)
+	}
+	want := []string{"https://app.example.com", "http://localhost", "https://admin.example:8443"}
+	if !slices.Equal(opts.CORSAllowedOrigins, want) {
+		t.Fatalf("CORSAllowedOrigins = %q, want %q", opts.CORSAllowedOrigins, want)
+	}
+	if origins[0] != "https://App.example.com:443" {
+		t.Fatal("Normalized changed the caller's origin list")
 	}
 }
 

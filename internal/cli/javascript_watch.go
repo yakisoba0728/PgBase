@@ -35,7 +35,7 @@ func runJavaScriptWatch(ctx context.Context, args []string, env environment, str
 	}
 	options, err := config.LoadEnv(javaScriptEnvironment(env, *directory))
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	if options.Backups.Directory != "" {
 		return configurationError{err: errors.New("JavaScript watch does not support managed backup mode"), message: "disable managed backup mode for js serve --watch"}

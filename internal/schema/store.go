@@ -14,6 +14,9 @@ import (
 
 type Store struct {
 	db database.DBTX
+	// ruleSource rewrites stored rule expressions on renames; nil falls back
+	// to the token-aware collection prefix rewrite and drops field-renamed text.
+	ruleSource RuleSourceRewriter
 }
 
 type storedIndexSpec struct {
@@ -533,6 +536,7 @@ func (s *Store) UpdateCollection(ctx context.Context, collection Collection, def
 }
 
 func (s *Store) renameFieldReferences(ctx context.Context, collection Collection) error {
+	renamed := map[uuid.UUID]string{}
 	for _, field := range collection.Fields {
 		var oldName string
 		err := s.db.QueryRow(ctx, `select name from pgbase_meta.fields where id=$1 and collection_id=$2`, field.ID, collection.ID).Scan(&oldName)
@@ -548,9 +552,7 @@ func (s *Store) renameFieldReferences(ctx context.Context, collection Collection
 		if _, err = s.db.Exec(ctx, `update pgbase_meta.fields set name=$3 where name=$2 and collection_id in(select collection_id from pgbase_meta.collection_views where source_collection_id=$1)`, collection.ID, oldName, field.Name); err != nil {
 			return fmt.Errorf("rename view fields: %w", err)
 		}
-		if _, err = s.db.Exec(ctx, `update pgbase_meta.collection_rules set rules=pgbase_meta.rename_field_references(rules,$2,$3),revision=revision+1,updated_at=clock_timestamp() where collection_id=$1`, collection.ID, oldName, field.Name); err != nil {
-			return fmt.Errorf("rename rule references: %w", err)
-		}
+		renamed[field.ID] = field.Name
 		var hasFiles bool
 		if err = s.db.QueryRow(ctx, `select to_regclass('pgbase_meta.record_files') is not null`).Scan(&hasFiles); err != nil {
 			return err
@@ -561,7 +563,14 @@ func (s *Store) renameFieldReferences(ctx context.Context, collection Collection
 			}
 		}
 	}
-	return nil
+	if len(renamed) == 0 {
+		return nil
+	}
+	// Rules reach a field from this collection, through relation paths and
+	// back-relations, and from other collections' @collection. paths, with
+	// modifiers and in their stored expression text, so they are rewritten by
+	// resolving each path rather than by name.
+	return s.renameRuleFieldReferences(ctx, renamed)
 }
 
 func (s *Store) DeleteCollection(ctx context.Context, collectionID uuid.UUID) error {

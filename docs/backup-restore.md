@@ -19,6 +19,7 @@ What PgBase validates before restoring an uploaded or stored archive:
 - When an archive is restored from the backup repository, its stored size and SHA-256 are checked again while it streams.
 - The backup's PostgreSQL major, the `pg_restore` major and the server major must all be equal.
 - The restore target is a new database. Managed restore creates `pgbase_restore_<uuid>` from `template0`. The offline CLI target must be empty and have no other sessions. `pg_restore` runs with `--single-transaction --no-owner --no-acl --exit-on-error`.
+- Local uploaded files are installed before `pg_restore` runs. Every restored file and directory is fsynced and the staged tree is renamed into place with its parent directory synced, so the restored database can never commit ahead of the object bytes it references. `pgbase backup create` likewise syncs the dump, the copied files, `manifest.json` and their directories before publishing the backup directory.
 
 What PgBase does **not** validate: who created the archive, or what SQL the dump contains. The manifest checksums are written by whoever produced the archive. They detect corruption, not tampering. Nothing signs or authenticates an archive. `--no-owner`/`--no-acl` only skip ownership and grant statements. Function bodies, extension creation and other SQL in a crafted dump still run.
 

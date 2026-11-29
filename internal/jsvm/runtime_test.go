@@ -354,3 +354,43 @@ func TestRuntimeEnforcesInputLimitAfterPreparingRequest(t *testing.T) {
 		t.Fatalf("over input bound: err=%#v", err)
 	}
 }
+
+func TestRuntimeInvocationAdmissionTimeoutOverridesTheRouteWait(t *testing.T) {
+	directory := t.TempDir()
+	writeFile(t, directory, "pgbase.scripts.json", `{"format":"pgbase.scripts/v1","routes":[
+ {"method":"GET","pattern":"/busy","access":"public","handler":{"module":"route.js","export":"busy"}},
+ {"method":"GET","pattern":"/ok","access":"public","handler":{"module":"route.js","export":"ok"}}
+]}`)
+	writeFile(t, directory, "route.js", `exports.busy=()=>{const end=Date.now()+200; while(Date.now()<end){} return {};}; exports.ok=()=>({ok:true});`)
+	bundle, err := jsvm.LoadBundle(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := jsvm.NewRuntime(bundle, jsvm.Limits{Concurrency: 1, AdmissionTimeout: 10 * time.Millisecond, DefaultTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	for _, test := range []struct {
+		admission time.Duration
+		busy      bool
+	}{{0, true}, {2 * time.Second, false}} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := runtime.Invoke(context.Background(), jsvm.Invocation{Handler: bundle.Manifest().Routes[0].Handler})
+			done <- err
+		}()
+		time.Sleep(50 * time.Millisecond) // let the busy call take the only slot
+		_, err := runtime.Invoke(context.Background(), jsvm.Invocation{Handler: bundle.Manifest().Routes[1].Handler, AdmissionTimeout: test.admission})
+		var executionError *jsvm.Error
+		if got := errors.As(err, &executionError) && executionError.Code == jsvm.CodeBusy; got != test.busy {
+			t.Fatalf("admission %s: err=%v, want busy=%t", test.admission, err, test.busy)
+		}
+		if !test.busy && err != nil {
+			t.Fatalf("admission %s: %v", test.admission, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

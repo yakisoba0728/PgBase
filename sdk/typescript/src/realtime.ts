@@ -1,7 +1,7 @@
 import type { PgBaseClient } from "./index.js";
 import { PgBaseError } from "./types.js";
 import type { RecordData, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RealtimeStatus } from "./types.js";
-import { parseEventStream, canonicalDeliveryCursor, waitForReconnect } from "./sse.js";
+import { parseEventStream, canonicalDeliveryCursor, waitForReconnect, healthyStreamMs } from "./sse.js";
 
 /** Multiplexes realtime topics over one durable SSE connection. */
 export class RealtimeService {
@@ -9,6 +9,8 @@ export class RealtimeService {
   private controller?: AbortController;
   private clientId?: string;
   private lastEventId?: string;
+  /** The principal whose session produced lastEventId. */
+  private cursorOwner?: string;
   private running?: Promise<void>;
   private readonly queued: QueuedSubscription[] = [];
   private draining = false;
@@ -177,6 +179,11 @@ export class RealtimeService {
 
   private ensureRunning(options: RealtimeSubscriptionOptions): void {
     if (this.running) return;
+    // A replay checkpoint belongs to the identity that received it. Token
+    // refresh for the same user keeps it; another user or a guest starts fresh.
+    const owner = realtimePrincipal(this.client);
+    if (this.cursorOwner !== undefined && this.cursorOwner !== owner) this.lastEventId = undefined;
+    this.cursorOwner = owner;
     this.maxReconnects = options.maxReconnects ?? 5;
     this.reconnectDelayMs = options.reconnectDelayMs ?? 250;
     this.newReadiness();
@@ -208,6 +215,7 @@ export class RealtimeService {
     this.notify({ state: "connecting", attempt: 0 });
     while (!controller.signal.aborted && this.listeners.size) {
       let reconnectError: unknown;
+      let establishedAt: number | undefined;
       try {
         const response = await this.client._eventStream("/api/realtime", this.lastEventId, controller.signal);
         for await (const message of parseEventStream(response.body!, controller.signal)) {
@@ -226,6 +234,7 @@ export class RealtimeService {
             if (controller.signal.aborted) return;
             this.resolveReady?.();
             this.readySettled = true;
+            establishedAt = Date.now();
             this.notify({ state: "connected", attempt: reconnects });
             continue;
           }
@@ -250,6 +259,8 @@ export class RealtimeService {
       if (controller.signal.aborted || this.listeners.size === 0) return;
       this.clientId = undefined;
       if (this.readySettled) this.newReadiness();
+      // A quiet session that ran its normal lifetime is not a failed attempt.
+      if (establishedAt !== undefined && Date.now() - establishedAt >= healthyStreamMs) reconnects = 0;
       if (reconnects >= this.maxReconnects) return this.fail(reconnectError ?? new PgBaseError(0, "realtime_reconnect_exhausted"), "exhausted");
       reconnects += 1;
       this.notify({ state: "reconnecting", attempt: reconnects, source: "transport", error: reconnectError ?? new PgBaseError(0, "realtime_stream_ended") });
@@ -324,9 +335,17 @@ function subscriptionRequestError({ topics, options, generation }: QueuedSubscri
   return undefined;
 }
 
+/** Identifies the principal a stream runs as; a token without a record identifies itself. */
+function realtimePrincipal(client: PgBaseClient): string {
+  const { token, record } = client.auth;
+  if (!token) return "guest";
+  const id = record?.id;
+  return typeof id === "string" && id ? `user:${id}` : `token:${token}`;
+}
+
 function terminalRealtimeError(error: unknown): boolean {
   return error instanceof PgBaseError &&
-    ([400, 401, 403, 410].includes(error.status) || error.code === "cursor_expired");
+    ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired");
 }
 
 function validRealtimeTopic(topic: string): boolean {

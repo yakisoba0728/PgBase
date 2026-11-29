@@ -17,6 +17,8 @@ type Queue struct {
 	pending chan struct{}
 	running chan struct{}
 	timeout time.Duration
+	// panicked observes a contained job panic; it is set before use.
+	panicked func(context.Context)
 
 	mu     sync.Mutex
 	closed bool
@@ -70,10 +72,22 @@ func (q *Queue) Go(ctx context.Context, job func(context.Context)) bool {
 		defer func() { <-q.running }()
 		jobCtx, cancel := context.WithTimeout(detached, q.timeout)
 		defer cancel()
-		defer func() { _ = recover() }()
+		defer func() {
+			if recovered := recover(); recovered != nil && q.panicked != nil {
+				q.panicked(jobCtx)
+			}
+		}()
 		job(jobCtx)
 	}()
 	return true
+}
+
+// OnPanic sets a function told about each contained job panic, so a crashing
+// mail job is visible to the operator. Call it before the first Go.
+func (q *Queue) OnPanic(observe func(context.Context)) {
+	if q != nil {
+		q.panicked = observe
+	}
 }
 
 func (q *Queue) finish() {

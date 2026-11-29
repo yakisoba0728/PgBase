@@ -421,6 +421,9 @@ func writeAuthAdministrationError(w http.ResponseWriter, r *http.Request, err er
 		response = APIError{Status: http.StatusConflict, Code: "conflict", Message: "Authentication change conflicts with current state"}
 	} else if errors.Is(err, userauth.ErrPreconditionFailed) {
 		response = APIError{Status: http.StatusPreconditionFailed, Code: "precondition_failed", Message: "Authentication setting has changed; reload and retry"}
+	} else if errors.Is(err, userauth.ErrRateLimited) {
+		w.Header().Set("Retry-After", userAuthRetryAfter(err))
+		response = APIError{Status: http.StatusTooManyRequests, Code: "rate_limited", Message: "Try again later"}
 	}
 	response.Details = validationDetails(err)
 	writeAPIError(w, r, response)

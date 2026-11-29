@@ -2,6 +2,10 @@ name: Source security qualification
 
 # Explicit, read-only whole-source qualification. Reports stay in artifacts;
 # this does not modify Security settings, deployment or release state.
+# Because analyze never uploads, the code-scanning API always answers "no
+# analysis found". Recheck findings from the source-security-<language>-<sha>
+# artifacts of a full/nonperformance qualification dispatch or a PR labeled
+# full-qualification, source-qualification or nonperformance-qualification.
 on:
   workflow_dispatch:
   workflow_call:
@@ -75,5 +79,6 @@ jobs:
         with:
           name: source-security-${{ matrix.language }}-${{ github.sha }}
           path: source-sarif/
-          retention-days: 14
+          # Long enough for a security review to reread a qualification run.
+          retention-days: 90
           if-no-files-found: error

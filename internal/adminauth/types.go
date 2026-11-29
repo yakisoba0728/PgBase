@@ -124,6 +124,7 @@ type Service struct {
 	passwordSlots   chan struct{}
 	resetMailer     mailer.Sender
 	resetQueue      *mailer.Queue
+	mailMonitor     *mailer.Monitor
 	resetBaseURL    string
 	resetTTL        time.Duration
 	emailOTPMailer  mailer.Sender

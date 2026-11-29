@@ -35,6 +35,8 @@ type Action =
 
 const actionText: Partial<Record<Action["kind"], { title: MessageKey; text: MessageKey; confirm: MessageKey; danger?: boolean }>> = {
   disable: { title: "auth.user.disableTitle", text: "auth.user.disableText", confirm: "auth.user.disable", danger: true },
+  // The server signs the user out of every session, which marking verified again does not bring back.
+  unverify: { title: "auth.user.unverifyTitle", text: "auth.user.unverifyText", confirm: "auth.user.markUnverified", danger: true },
   sendVerification: { title: "auth.user.sendVerificationTitle", text: "auth.user.sendText", confirm: "auth.user.send" },
   sendReset: { title: "auth.user.sendResetTitle", text: "auth.user.sendText", confirm: "auth.user.send" },
   revoke: { title: "auth.user.revokeTitle", text: "auth.user.revokeText", confirm: "auth.user.revoke", danger: true },
@@ -43,11 +45,11 @@ const actionText: Partial<Record<Action["kind"], { title: MessageKey; text: Mess
   delete: { title: "auth.user.deleteTitle", text: "auth.user.deleteText", confirm: "common.delete", danger: true },
 };
 
-// The inverse of each switch that runs without a confirmation.
+// The inverse of each switch that runs without a confirmation. Disable and unverify are not here: both revoke sessions,
+// which no inverse restores, so they ask first.
 const undoable: Partial<Record<Action["kind"], (id: string) => Promise<unknown>>> = {
   enable: (id) => setUserActive(id, false),
   verify: (id) => setUserVerified(id, false),
-  unverify: (id) => setUserVerified(id, true),
 };
 
 /** One user: lifecycle actions on /api/admin/users and profile editing on the auth record. */
@@ -75,7 +77,7 @@ export function UserPane({ user, onClose }: { user: ManagedUser; onClose: () => 
         case "verify":
         case "unverify":
           await setUserVerified(user.id, current.kind === "verify");
-          return t("common.savedToast");
+          return t(current.kind === "verify" ? "common.savedToast" : "auth.user.unverifiedToast");
         case "sendVerification":
           await sendUserVerification(user.id);
           return t("auth.user.sent", { email: user.email });

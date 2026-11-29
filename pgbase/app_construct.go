@@ -10,10 +10,12 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/apiratelimit"
 	"github.com/yakisoba0728/PgBase/internal/backup"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/mailer"
 	"github.com/yakisoba0728/PgBase/internal/membership"
 	"github.com/yakisoba0728/PgBase/internal/migrate"
 	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/publicsite"
+	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/realtime"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/recordops"
@@ -152,6 +154,7 @@ func newWithCatalogPreflight(
 		})},
 	}}
 	schemaService := schema.NewService(pool, schemaCache, metrics, normalized.TokenSecret)
+	schemaService.SetRuleSourceRewriter(query.RewriteAccessRuleSource)
 	var userMigrationRecorder *usermigrate.AutoRecorder
 	var userMigrationSources backgroundRunner
 	if normalized.UserMigrationAutoRecordDirectory != "" {
@@ -181,6 +184,7 @@ func newWithCatalogPreflight(
 		normalized.AdminSessionTTL,
 		nil,
 	)
+	authService.ConfigureMailMonitor(mailer.NewMonitor(normalized.Logger, metrics))
 	recordService := recordops.NewService(
 		pool, schemaService, normalized.TokenSecret, normalized.Logger, metrics, membershipRuntime,
 	)
@@ -214,11 +218,17 @@ func newWithCatalogPreflight(
 	systemStatus := newSystemStatusSampler(pool, runner, schemaCache, schemaListener)
 	schemaHealth := newSchemaHealthSampler(pool, runner)
 	recordService.SetHooks(applicationMutationHooks(normalized))
-	jobService, err := newJobService(ctx, pool, normalized)
+	jobService, err := newJobService(ctx, pool, normalized, optionalRecorder(metrics))
 	if err != nil {
 		return nil, err
 	}
 	realtimeService := realtime.NewService(pool, normalized.Logger, schemaService)
+	realtimeService.SetRecorder(optionalRecorder(metrics))
+	metrics.SetBackgroundSampler(backgroundSampler(pool, realtimeService))
+	normalized.Backups.finishRelay.set(optionalRecorder(metrics))
+	if err := realtimeService.SetOutboxRetention(normalized.Operations.RealtimeOutboxRetention); err != nil {
+		return nil, fmt.Errorf("configure realtime outbox retention: %w", err)
+	}
 	runtimeSettingsKey := normalized.RuntimeSettingsEncryptionKey
 	if len(runtimeSettingsKey) == 0 {
 		runtimeSettingsKey = normalized.TokenSecret

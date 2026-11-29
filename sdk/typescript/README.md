@@ -10,11 +10,11 @@ const { authorizationUrl } = await members.oauthStart("github", "http://localhos
 location.assign(authorizationUrl);
 ```
 
-`oauthWithBrowser` sends `requireCodeVerifier: true` and completes with the returned `codeVerifier`, so a leaked callback URL alone cannot finish the flow. Redirect flows that start and complete on different page loads opt in with `oauthStart(provider, redirectUri, { requireCodeVerifier: true })` (also `oauthLink` and `oauthStartAndOpen`), keep `codeVerifier` across the redirect themselves, and pass it as `oauthComplete(..., { codeVerifier })` or `oauthCompleteFromURL(..., { codeVerifier })`. Servers before v0.5.0 reject the opt-in with 400.
+`oauthWithBrowser` sends `requireCodeVerifier: true` and completes with the returned `codeVerifier`, so a leaked callback URL alone cannot finish the flow. Redirect flows that start and complete on different page loads opt in with `oauthStart(provider, redirectUri, { requireCodeVerifier: true })` (also `oauthLink` and `oauthStartAndOpen`), keep `codeVerifier` across the redirect themselves, and pass it as `oauthComplete(..., { codeVerifier })` or `oauthCompleteFromURL(..., { codeVerifier })`. Servers before v0.5.0 reject the opt-in with 400. `oauthUnlink(provider)` removes a linked provider from the signed-in user, and `avatar()` returns that user's stored OAuth avatar as a `Blob` (the route needs the bearer, so use `URL.createObjectURL` rather than a plain image URL).
 
 `members.login` raises `MFAChallengeError` when a challenge must be completed. Tokens live only in the supplied `AuthStore`; pass `browserTokenStorage(localStorage)` only when persistent browser storage is intended.
 
-The existing `TokenStorage` / `browserTokenStorage` contract stores only the opaque token; a newly constructed store has no cached record. To persist both together, opt into `new AuthStore(browserAuthStorage(localStorage))`, or implement the synchronous `AuthStateStorage` interface (`read`, `write`, `clear`). `browserAuthStorage` uses the separate default key `pgbase.user.auth`, stores one JSON snapshot, and ignores malformed stored snapshots. `save` writes token and record together; `clear` removes both. It does not migrate the existing `pgbase.user.token` key. Tokens remain opaque: `isValid` means a nonempty token exists, not that the server has verified it. Full-state persistence stores JSON-compatible record data; select the storage mechanism appropriate to your application.
+The existing `TokenStorage` / `browserTokenStorage` contract stores only the opaque token; a newly constructed store has no cached record. To persist both together, opt into `new AuthStore(browserAuthStorage(localStorage))`, or implement the synchronous `AuthStateStorage` interface (`read`, `write`, `clear`). `browserAuthStorage` uses the separate default key `pgbase.user.auth`, stores one JSON snapshot, and ignores malformed stored snapshots. `save` writes token and record together; `clear` removes both. It does not migrate the existing `pgbase.user.token` key. Tabs that share `browserAuthStorage(localStorage)` or `browserTokenStorage(localStorage)` stay in step through the browser's `storage` event: when another tab logs in, refreshes (refresh tokens are single-use, so the old token stops working everywhere) or logs out, this tab's `AuthStore` adopts the stored state as a new generation, so its pending requests reject with `session_changed` and realtime stops as on any auth change. A logout in a tab that has not yet seen another tab's newer session clears only its own copy and leaves the newer stored session in place; any stored session this tab saved, restored or adopted is still removed, including one it later replaced without writing (`loadFromCookie`) or failed to overwrite. Custom storages can opt in by implementing `subscribe(listener)`; call `auth.dispose()` to stop following a store you discard. Tokens remain opaque: `isValid` means a nonempty token exists, not that the server has verified it. Full-state persistence stores JSON-compatible record data; select the storage mechanism appropriate to your application.
 
 Discover allowed sign-in methods and rotate a user token through the same explicit realm:
 
@@ -28,13 +28,30 @@ TOTP enrollment is completed with `beginTOTPEnrollment` and `confirmTOTPEnrollme
 
 Refresh tokens are single-use. The SDK saves a replacement only after it validates the complete response. If the refresh request may have reached the server but its response was lost, the old token might already be invalid and the replacement cannot be recovered; clear local auth and have the user sign in again rather than retrying with the old token.
 
+## Anonymous (public) collections
+
+A signed-out visitor reads or writes a collection that opted in to anonymous access through the public scope:
+
+```ts
+const posts = client.records<{ title: string }>("posts", { scope: "public" });
+const page = await posts.list({ filter: "published = true" });
+await client.batch(operations, { scope: "public" });
+await client.batchMultipart(requests, files, { scope: "public" });
+```
+
+The scope maps to `/api/v1/public/collections/...` and never sends the `Authorization` header, even when a user is signed in, because the anonymous routes refuse one. `batchMultipart` always sends the `requests` part before the file parts, as anonymous batches require. The default scope stays `"user"`. Record event streams (`events()`) are user-only and reject with `unsupported_record_scope`; guests subscribe through `client.realtime.subscribe`.
+
+## Protected file downloads
+
+`files(collection, recordID).mintDownloadToken(fileID)` returns a short-lived token, and `download(fileID, token, variant?, signal?)` fetches the bytes as a `Blob` with the current bearer. The download URL from `downloadURL` still needs that bearer, so it works with `fetch` but not as a plain `<img src>`, `<a href>` or `window.open` target; for display use `URL.createObjectURL(await files.download(fileID, token))`, and for files of a public field use `FileInfo.publicUrl`. Errors map like other requests, including `503 file_busy` with `retryAfter`, and a download that finishes after an auth change rejects with `session_changed`. Identical concurrent downloads do not cancel each other.
+
 ## Request cancellation
 
 Public-client GET/HEAD requests automatically cancel an older pending request with the same method and exact request path, including collection, record ID and serialized query/projection. The registration lasts through response body consumption. Different query strings remain independent; parameters are not reordered to canonicalize equivalent queries. Mutations participate only when given an explicit `requestKey`; cancellation cannot prove that a write was rolled back.
 
 Record `list`, `get`, `getWithETag`, their JSON variants, and projection-bearing create/update methods accept `requestKey` in their options. Use `{ requestKey: "record-editor" }` to group requests and `client.cancelRequest("record-editor")` to stop the active one. `{ requestKey: null }` opts an individual request out; `client.autoCancellation = false` disables the registry globally. `client.cancelAllRequests()` stops registered requests. These options stay out of query strings. A caller-provided `AbortSignal` continues to work with either setting. Low-level `send` exposes the same `RequestOptions`; administrator requests and long-lived SSE streams do not use the public-client registry.
 
-Parsed and exact-text response methods reject interrupted body reads. Parsed methods reject malformed success JSON with `invalid_response_body`; status 204 is a valid empty success. HTTP errors retain structured server details when valid JSON is available, and body transport failures retain their original error instead of masquerading as success.
+Parsed and exact-text response methods reject interrupted body reads. Parsed methods reject malformed success JSON with `invalid_response_body`; status 204 is a valid empty success. HTTP errors retain structured server details when valid JSON is available, and body transport failures retain their original error instead of masquerading as success. `PgBaseError.requestId` (and `AdminAPIError.requestId`) carries the server request ID from the error envelope, or from the `X-Request-ID` header when the body has none; log it to find the failing request in the server request log. `MFAChallengeError` keeps the ETag, `Retry-After` and request ID of the response that raised it.
 
 Low-level `send(path, init, options)` accepts cancellation in `init.signal` as well as `options.signal`. If both are present, aborting either cancels the full request, including response-body reads, with that signal's reason. It does not turn cancellation into a successful empty result.
 
@@ -45,6 +62,8 @@ JSON/exact-text requests and file uploads belong to the `AuthStore` generation i
 A current login or refresh can still adopt its own replacement token after its guarded response is read. A stale login/refresh now rejects instead of returning a session it did not adopt; refresh-before-logout ordering still revokes the rotated token, and an explicit newer login is preserved. A generation change can therefore discard a concurrent read even when refresh keeps the same user. Use separate stores for deliberately independent identities.
 
 Authentication completion checks the generation again immediately before adoption and after its own save. Concurrent completions that already read their bodies cannot both return conflicting sessions: one adoption invalidates the other. Reentrant persistence/listener changes also invalidate the old result; a persistence failure under the still-current self-adopted session keeps its original error. SDK response mapping and upload helpers check through their final asynchronous work. Once a Promise has fulfilled, later auth changes cannot retract that value or prevent a delayed consumer callback; applications must clear their own caches/subscriptions on auth change.
+
+`changePassword` and `confirmEmailChange` clear the local session only when the server confirms the change (it revokes every session then) or when the outcome is unknown: a 5xx or a transport failure, where the change may have committed. A definite 4xx rejection, such as a wrong current password (401 `invalid_credentials`), a password that fails policy (400) or an expired email-change link, keeps the local session. `logout` still clears it on every outcome.
 
 Migration: handle `session_changed` as an obsolete result, discard session-specific UI/cache state, and issue a fresh read if appropriate. No mutation is retried automatically: it may already have committed under the original identity. This check does not cancel server-side work, revoke previously returned download URLs, or control requests the application sends directly with `fetch`.
 
@@ -74,13 +93,13 @@ await client.realtime.subscribe("notes/*", (event) => console.log(event));
 
 Concurrent `subscribe` calls run in call order. Calls that queue behind an in-flight subscription share one server replacement, so N concurrent calls (for example under `Promise.all`) cost at most two replacements after the connection is up rather than N. The first connection handshake installs only the first call's topics. If a shared replacement fails, the server keeps its previous list and each queued call is retried alone, so only the call whose topic was denied rejects.
 
-`onStatus` immediately delivers an immutable snapshot; `realtime.status` returns the current snapshot. States are `connecting`, `connected`, `reconnecting`, and `stopped`. Stopped reasons are `terminal`, `exhausted`, `unsubscribed`, or `reset`; the initial stopped snapshot has no reason. Reconnecting notices include the next attempt and original error. Empty sessions consume the reconnect budget even after a successful handshake; delivering an event to a subscribed topic resets it. A terminal `PB_ERROR` or HTTP failure preserves its `PgBaseError` code, including `cursor_expired` and `invalid_cursor`, and stops retries. Initial readiness still rejects as before.
+`onStatus` immediately delivers an immutable snapshot; `realtime.status` returns the current snapshot. States are `connecting`, `connected`, `reconnecting`, and `stopped`. Stopped reasons are `terminal`, `exhausted`, `unsubscribed`, or `reset`; the initial stopped snapshot has no reason. Reconnecting notices include the next attempt and original error. Empty sessions consume the reconnect budget even after a successful handshake; delivering an event to a subscribed topic resets it, and so does a connected session that lasted at least 30 seconds, so the server closing a quiet stream at the end of its 30-minute lifetime never uses up the budget. `records(name).events()` follows the same rule and also resets its budget on each advancing `cursor` checkpoint. A terminal `PB_ERROR` or HTTP failure (status 400, 401, 403, 410 or 413) preserves its `PgBaseError` code, including `cursor_expired`, `invalid_cursor` and `request_too_large` (a subscription list whose replacement body exceeds 128 KiB), and stops retries. Initial readiness still rejects as before.
 
 Synchronous throws and rejected promises from event callbacks are reported with `source: "listener"` and `topic`, leaving delivery and connection state intact. Application helpers preserve the original application topic in these notices. Status observer failures are isolated and do not recursively produce notices. Async callbacks are not awaited, so an application needing ordered asynchronous processing must serialize its own work.
 
 If a status observer changes the lifecycle synchronously, remaining observers receive the new snapshot; the superseded snapshot is not delivered afterward. Resetting or stopping from a reconnect notice interrupts its pending backoff immediately, including cancellation before the wait starts.
 
-Ordinary unsubscribe/resubscribe retains the exact numeric replay cursor. When history has expired, call `await client.realtime.resetCursor()` to stop all subscriptions and discard that cursor, then reconcile current data and subscribe again. Reset does not fetch a snapshot, restore subscriptions, or recover expired events; the application owns reconciliation with concurrent writes. Observers remain registered across reset. Numeric checkpoint IDs may repeat across overlapping topic events and are never used to discard such events.
+Ordinary unsubscribe/resubscribe retains the exact numeric replay cursor. The cursor belongs to the principal that received it: a token refresh for the same user (same `auth.record.id`) keeps it, while signing in as another user, signing out to a guest, or saving a token without a user record starts the next stream without `Last-Event-ID`. When history has expired, call `await client.realtime.resetCursor()` to stop all subscriptions and discard that cursor, then reconcile current data and subscribe again. Reset does not fetch a snapshot, restore subscriptions, or recover expired events; the application owns reconciliation with concurrent writes. Observers remain registered across reset. Numeric checkpoint IDs may repeat across overlapping topic events and are never used to discard such events.
 
 ## Signup profiles
 
@@ -120,6 +139,29 @@ if (created.etag) {
 `list({ total: true })` adds `totalItems` (counted up to 10,000; `totalCapped` reports more) to the first page; `iterate` never asks for it. `iterate` reads 200-row cursor pages, the server's maximum, unless `limit` sets another size; the server may still shorten a page that would exceed its response budget. `listJSON` returns the complete page JSON envelope, including `items` and optional `nextCursor`. `getJSON`, `createJSON` and `updateJSON` return the response body as `recordJSON` and the response ETag as `etag`. Numbers remain exactly as received in the server's JSON text. Mutations send the supplied JSON object text verbatim for server validation. The server may normalize JSONB formatting, so equivalent JSON can round-trip with different whitespace or number spelling. Parsing these strings with native `JSON.parse`, or constructing them from already rounded JavaScript numbers, loses the precision benefit. Use a lossless parser to inspect page items while preserving exact values.
 
 The JSON methods accept the same query/projection options and `AbortSignal` argument forms as their parsed counterparts. They use the same bearer authentication and `PgBaseError` status/details/ETag handling. A failed or interrupted response body rejects instead of returning partial JSON. Requests are not automatically retried. After an uncertain create response, explicitly retry the **same JSON body and idempotency key**. Updates use `If-Match`; after an uncertain update response, read the record again and reconcile its current ETag before retrying. Cancellation does not prove a mutation was rolled back. Batch, auth profile, and realtime methods retain their existing native JSON behavior.
+
+A records file written by the administrator UI's **Export** is meant for the UI's **Import** ([record data import](../../docs/schema-import-export.md#record-data)). That importer keeps every value exact and resumes from a refused chunk. If you replay such a file with `batch` or `batchRequests` instead, parse it with a lossless JSON parser and keep `bigint`/`numeric` values as strings. The batch methods serialize with native `JSON.stringify`, so JSONB numbers beyond double precision are rounded.
+
+## Typed collections
+
+Generate record types from your schema and pass the `Collections` map to the client:
+
+```sh
+pgbase schema types --lang ts --out src/pgbase-types.ts
+```
+
+```ts
+import { PgBaseClient } from "@pgbase/sdk";
+import type { AuthRealms, Collections } from "./pgbase-types";
+
+const client = new PgBaseClient<Collections>("https://api.example.com");
+const posts = client.records("posts");        // Records<PostsRecord, PostsCreate & RecordModifiers>
+const post = await posts.get(id);              // post.price is an exact decimal string
+await posts.create({ title: "Hello", price: "9.99" }, "create-post-0001"); // checked against PostsCreate
+const profile = await client.realm("members").profile<AuthRealms["members"]["profile"]>();
+```
+
+`records(name)` infers the record type for every name in the map, and `create` takes the generated create input (plus the `field+`/`+field`/`field-` modifiers). Views map to `create: never`, so a create call on a view does not compile. Names outside the map, explicit `records<T>(name)` calls and a client constructed without the type parameter keep the untyped `RecordData` API, so existing code compiles unchanged. Regenerate the file whenever the schema changes, for example in CI from an exported document with `--schema pgbase-schema.json`; the server's wire types are documented in `docs/schema-import-export.md`. Administrator tools can download the same file with `adminClient.schemaTypes("ts")`.
 
 ## Text record identities
 
@@ -176,7 +218,7 @@ const result = await admin.apply(planned);
 console.log(result, await admin.operation(planned.operationID));
 ```
 
-Existing field IDs preserve data when a field is renamed. Omitted options preserve the current constraints; `{}` clears them. `FieldOptions` covers text length/pattern/autogeneration, email/URL allow and deny domains, choices, numeric decimal bounds and JSONB multi-select counts. Required follows SQL NULL semantics for ordinary scalars; editor/password also reject empty strings, geoPoint rejects the zero point, and files require an attached value. See [advanced field contracts](../../docs/advanced-fields.md). The client also exposes `logs`, `jobs`, `configureJob` and `queueJob`.
+Existing field IDs preserve data when a field is renamed. Omitted options preserve the current constraints; `{}` clears them. `FieldOptions` covers text length/pattern/autogeneration, email/URL allow and deny domains, choices, numeric decimal bounds and JSONB multi-select counts. Required follows SQL NULL semantics for ordinary scalars; editor/password also reject empty strings, geoPoint rejects the zero point, and files require an attached value. See [advanced field contracts](../../docs/advanced-fields.md). The client also exposes `logs`, `jobs`, `configureJob`, `queueJob` and `jobRuns(id, { cursor?, limit? })`, which pages one job's run history newest first (`nextCursor` feeds the next call; the route is absent, 404, when the process runs no job worker).
 
 Administrator account management uses `administratorAccounts`, `createAdministrator`, `setAdministratorActive`, `setAdministratorPassword`, and `revokeAdministratorSessions`. Destructive calls are explicit named methods and use the same in-memory CSRF credential as the other administrator mutations. `createAdministrator`, `setAdministratorActive` and `setAdministratorPassword` take the acting administrator's current password as their last argument before the signal; the server answers 403 `current_password_invalid` without it.
 

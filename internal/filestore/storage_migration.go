@@ -528,6 +528,11 @@ func copyVerifiedWithIntent(ctx context.Context, source, destination ObjectStore
 		return 0, nil, false, ErrStorageConflict
 	}
 	if !errors.Is(existingErr, ErrNotFound) {
+		// Never write over an unknown destination state: the existence check
+		// is what protects a different object already stored at this key.
+		if s3AccessDenied(existingErr) {
+			return 0, nil, false, fmt.Errorf("%w: %v", ErrStorageMissingObjectDenied, existingErr)
+		}
 		return 0, nil, false, existingErr
 	}
 	if beforeCreate != nil {

@@ -162,6 +162,79 @@ func TestCreateAndRestoreDatabaseAndLocalFiles(t *testing.T) {
 			t.Fatalf("restored file = %q, %v", content, err)
 		}
 	})
+	t.Run("installed files are durable before pg_restore", func(t *testing.T) {
+		targetURL := testutil.NewDatabase(t)
+		targetFiles := filepath.Join(t.TempDir(), "restored-files")
+		synced := recordDurability(t, func(string) error { return nil })
+		var syncedBeforeRestore []string
+		err := restore(t.Context(), backupDirectory, targetURL, targetFiles, func(ctx context.Context, name string, args, env []string) error {
+			syncedBeforeRestore = append([]string(nil), *synced...)
+			return run(ctx, name, args, env)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, entry := range syncedBeforeRestore {
+			if strings.HasPrefix(entry, "file:") && strings.HasSuffix(entry, filepath.Join("nested", "object.bin")) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("restored object was not synced before pg_restore: %v", syncedBeforeRestore)
+		}
+		if last := syncedBeforeRestore[len(syncedBeforeRestore)-1]; last != "dir:"+filepath.Dir(targetFiles) {
+			t.Fatalf("installed tree parent was not synced last: %v", syncedBeforeRestore)
+		}
+	})
+	t.Run("directory sync failure aborts before pg_restore", func(t *testing.T) {
+		targetURL := testutil.NewDatabase(t)
+		targetFiles := filepath.Join(t.TempDir(), "restored-files")
+		failure := errors.New("injected directory sync failure")
+		recordDurability(t, func(path string) error {
+			if strings.HasPrefix(filepath.Base(path), ".pgbase-files-") {
+				return failure
+			}
+			return nil
+		})
+		executed := false
+		err := restore(t.Context(), backupDirectory, targetURL, targetFiles, func(context.Context, string, []string, []string) error {
+			executed = true
+			return nil
+		})
+		if !errors.Is(err, failure) || executed {
+			t.Fatalf("restore error = %v, executed = %v", err, executed)
+		}
+		if _, statErr := os.Stat(targetFiles); !os.IsNotExist(statErr) {
+			t.Fatalf("failed restore installed files: %v", statErr)
+		}
+		leftovers, globErr := filepath.Glob(filepath.Join(filepath.Dir(targetFiles), ".pgbase-files-*"))
+		if globErr != nil || len(leftovers) != 0 {
+			t.Fatalf("failed restore left staging: %v %v", leftovers, globErr)
+		}
+	})
+	t.Run("create syncs the backup before publishing it", func(t *testing.T) {
+		synced := recordDurability(t, func(string) error { return nil })
+		testutil.WaitForDatabaseSessionsToClose(t, sourceURL)
+		destination := filepath.Join(t.TempDir(), "durable-snapshot")
+		if err := Create(t.Context(), destination, sourceURL, sourceFiles); err != nil {
+			t.Fatal(err)
+		}
+		for _, suffix := range []string{"database.dump", filepath.Join("files", "nested", "object.bin")} {
+			found := false
+			for _, entry := range *synced {
+				if strings.HasPrefix(entry, "file:") && strings.HasSuffix(entry, suffix) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s was not synced: %v", suffix, *synced)
+			}
+		}
+		if last := (*synced)[len(*synced)-1]; last != "dir:"+filepath.Dir(destination) {
+			t.Fatalf("backup parent was not synced last: %v", *synced)
+		}
+	})
 }
 
 func withPoolOption(t *testing.T, raw string) string {

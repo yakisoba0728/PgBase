@@ -15,6 +15,16 @@ const (
 	deliveryLock         int64 = 704712092
 	retentionBatchSize         = 1000
 	retentionPassTimeout       = time.Second
+	// maximumImmediatePasses bounds how many full batches run back to back
+	// before the worker waits for its next poll.
+	maximumImmediatePasses = 20
+	// ReplayRetention is how long delivered events stay replayable by cursor.
+	ReplayRetention = 24 * time.Hour
+	// DefaultOutboxRetention is how long a delivered record_outbox row is kept
+	// when no retention is configured. It is never shorter than the replay
+	// window, because replay and deleted-ID resolution read these rows.
+	DefaultOutboxRetention = 7 * 24 * time.Hour
+	outboxPruneTimeout     = 2 * time.Second
 )
 
 // Both discovery and predecessor ordering are bounded by the pending delivery
@@ -41,8 +51,25 @@ func (s *Service) Run(ctx context.Context) error {
 	maintenance := time.NewTicker(time.Minute)
 	defer maintenance.Stop()
 	prunePending := true
+	immediate := 0
 	for {
-		prunePending = s.runPass(ctx, prunePending)
+		var backlog bool
+		prunePending, backlog = s.runPass(ctx, prunePending)
+		// A full batch means more events are probably waiting: deliver them at
+		// once instead of one batch per poll, yielding to the poll after a
+		// bounded run of passes so a flood cannot monopolize the worker.
+		if backlog && immediate < maximumImmediatePasses {
+			immediate++
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-maintenance.C:
+				prunePending = true
+			default:
+			}
+			continue
+		}
+		immediate = 0
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -53,38 +80,54 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-// A backlog gets one bounded cleanup transaction per delivery poll. This keeps
+// A backlog gets one bounded cleanup transaction per delivery pass. This keeps
 // delivery moving during catch-up without limiting retention to one batch per
 // minute or creating an unbounded maintenance loop. Errors wait for the next
-// maintenance tick; a full batch continues on the next ordinary poll.
-func (s *Service) runPass(ctx context.Context, prunePending bool) bool {
-	if err := s.Deliver(ctx); err != nil && ctx.Err() == nil {
+// maintenance tick; a full batch continues on the next pass. backlog reports
+// a fully claimed and delivered batch, so more events are probably pending.
+func (s *Service) runPass(ctx context.Context, prunePending bool) (morePrune, backlog bool) {
+	claimed, err := s.deliver(ctx)
+	if err != nil && ctx.Err() == nil {
 		s.logger.WarnContext(ctx, "outbox delivery deferred")
 	}
+	backlog = err == nil && claimed >= batchSize
 	if !prunePending || ctx.Err() != nil {
-		return false
+		return false, backlog
 	}
-	deleted, err := s.pruneBatch(ctx, 24*time.Hour)
+	deleted, err := s.pruneBatch(ctx, ReplayRetention)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.logger.WarnContext(ctx, "realtime retention deferred")
 		}
-		return false
+		return false, backlog
 	}
-	return deleted == retentionBatchSize
+	pruned, err := s.pruneOutboxBatch(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.WarnContext(ctx, "record outbox retention deferred")
+		}
+		return false, backlog
+	}
+	return deleted == retentionBatchSize || pruned == retentionBatchSize, backlog
 }
 
 func (s *Service) Deliver(ctx context.Context) error {
+	_, err := s.deliver(ctx)
+	return err
+}
+
+// deliver publishes one claimed batch and reports how many events it claimed.
+func (s *Service) deliver(ctx context.Context) (int, error) {
 	claims, err := s.claim(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(claims) > 1 {
 		if err := s.publishBatch(ctx, claims); err == nil {
-			return nil
+			return len(claims), nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return len(claims), ctx.Err()
 		}
 		// A bad event should retain its own retry state without blocking the rest.
 	}
@@ -92,7 +135,7 @@ func (s *Service) Deliver(ctx context.Context) error {
 	for _, item := range claims {
 		if err := s.publish(ctx, item); err != nil && !errors.Is(err, errLeaseLost) {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return len(claims), ctx.Err()
 			}
 			_, retryErr := s.pool.Exec(ctx, `UPDATE pgbase_meta.outbox_delivery SET
     lease_token=NULL, lease_until=NULL,
@@ -102,7 +145,7 @@ func (s *Service) Deliver(ctx context.Context) error {
 			result = errors.Join(result, err, retryErr)
 		}
 	}
-	return result
+	return len(claims), result
 }
 
 // claimTxOptions skips the WAL flush for a lease. Nothing leaves the database
@@ -220,5 +263,67 @@ func (s *Service) pruneBatch(ctx context.Context, retention time.Duration) (int6
   SET floor_sequence=GREATEST(floor_sequence,COALESCE((SELECT max(sequence) FROM deleted),0))
   WHERE singleton RETURNING (SELECT count(*) FROM deleted)`, retention.Seconds(), retentionBatchSize).Scan(&count)
 	})
+	return count, err
+}
+
+// SetOutboxRetention sets how long a delivered record_outbox row is kept after
+// delivery. It must be at least the replay window: replay joins retained
+// events to their outbox rows, and a deleted text ID is resolved from them.
+// Call it before Run.
+func (s *Service) SetOutboxRetention(retention time.Duration) error {
+	if retention == 0 {
+		retention = DefaultOutboxRetention
+	}
+	if retention < ReplayRetention {
+		return ErrInvalidRetention
+	}
+	s.outboxRetention = retention
+	return nil
+}
+
+// OutboxRetention reports the configured delivered-outbox retention.
+func (s *Service) OutboxRetention() time.Duration {
+	if s.outboxRetention <= 0 {
+		return DefaultOutboxRetention
+	}
+	return s.outboxRetention
+}
+
+// PruneOutbox removes one bounded batch of delivered outbox rows older than
+// the outbox retention and reports how many it removed.
+func (s *Service) PruneOutbox(ctx context.Context) (int64, error) {
+	return s.pruneOutboxBatch(ctx)
+}
+
+// pruneOutboxBatch deletes the oldest delivered outbox rows that have left the
+// replay window. It takes the delivery lock, so no publication can insert a
+// realtime event for a row while it is deleted. Pending and dead deliveries
+// have no delivered_at and are never candidates; rows still referenced by a
+// retained realtime event are skipped until realtime retention removes that
+// event. Delivery markers are removed with their rows by cascade. Audit events
+// are append-only and are kept.
+func (s *Service) pruneOutboxBatch(ctx context.Context) (int64, error) {
+	retention := s.OutboxRetention()
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, outboxPruneTimeout)
+	defer cancel()
+	var count int64
+	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `WITH candidates AS MATERIALIZED (
+   SELECT d.event_id FROM pgbase_meta.outbox_delivery d
+   WHERE d.delivered_at IS NOT NULL AND d.delivered_at<statement_timestamp()-make_interval(secs=>$1)
+   AND NOT EXISTS (SELECT 1 FROM pgbase_meta.realtime_events e WHERE e.event_id=d.event_id)
+   ORDER BY d.delivered_at,d.event_id LIMIT $2
+  ) DELETE FROM pgbase_meta.record_outbox o USING candidates c WHERE o.event_id=c.event_id`, retention.Seconds(), retentionBatchSize)
+		if err != nil {
+			return err
+		}
+		count = tag.RowsAffected()
+		return nil
+	})
+	s.recordOutboxPrune(ctx, count, err, time.Since(started))
 	return count, err
 }

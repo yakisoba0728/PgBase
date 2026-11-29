@@ -84,6 +84,36 @@ export function getRecord(
   );
 }
 
+/** One committed change of a record, from the append-only audit trail. */
+export interface RecordHistoryEntry {
+  eventId: string;
+  operation: "create" | "update" | "delete";
+  previousVersion?: number;
+  version: number;
+  /** Names of the fields an update changed; never their values. */
+  changedFields: string[];
+  /** `name` is the administrator or user email or the service token name while that actor exists. */
+  actor: { kind: "administrator" | "user" | "service" | "anonymous"; id: string; name?: string };
+  requestId: string;
+  committedAt: string;
+}
+
+export interface RecordHistoryPage {
+  items: RecordHistoryEntry[];
+  /** Present when older changes follow; pass back as `before`. */
+  nextBefore?: number;
+}
+
+/** Administrator-only, newest first, up to 100 per page (25 by default). A deleted record keeps its history. */
+export function listRecordHistory(
+  collection: string,
+  id: string,
+  params: { before?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<RecordHistoryPage> {
+  return request("GET", `${recordsPath(collection)}/${seg(id)}/history`, { query: params, signal });
+}
+
 /** `input` maps field names to JSON values. `idempotencyKey`: 16..128 chars of
  * [A-Za-z0-9._~-]; reuse it to retry the same create safely. */
 export function createRecord(
@@ -132,6 +162,32 @@ export async function deleteRecordsBatch(collection: string, ids: string[], matc
     return;
   }
   await request("POST", "/api/v1/collections/batch", { body: { requests: ids.map((id) => ({ method: "DELETE", url: `${recordsPath(collection)}/${seg(id)}` })) } });
+}
+
+/** One nested request of the generic batch envelope `{requests:[...]}`. */
+export interface BatchRequest {
+  method: "POST" | "PUT";
+  url: string;
+  body: Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+/**
+ * The nested request that writes one imported row. "create" POSTs the row (an `id` in it is kept, so exported ids
+ * survive) under `idempotencyKey`, which makes a resent chunk replay instead of duplicating; "upsert" PUTs the row
+ * to its id, updating that record or creating it with that id.
+ */
+export function importRequest(collection: string, row: Record<string, unknown>, mode: "create" | "upsert", idempotencyKey?: string): BatchRequest {
+  if (mode === "create") {
+    return { method: "POST", url: recordsPath(collection), body: row, ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}) };
+  }
+  const { id, ...body } = row;
+  return { method: "PUT", url: `${recordsPath(collection)}/${seg(String(id))}`, body };
+}
+
+/** Sends `requests` as one atomic batch (all or none). Results are projected to ids, keeping the response small. */
+export async function sendRecordBatch(requests: BatchRequest[]): Promise<void> {
+  await request("POST", "/api/v1/collections/batch", { query: { fields: "id" }, body: { requests } });
 }
 
 // ---------------------------------------------------------------------------

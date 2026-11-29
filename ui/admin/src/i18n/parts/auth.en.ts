@@ -121,7 +121,7 @@ export const authEn = {
   "auth.tokens.newVersion": "New version",
   "auth.tokens.default": "Default",
   "auth.tokens.partial": "Saved before the failure: {purposes}.",
-  "auth.tokens.hint": "Lifetime 60–86400 s. To rotate, enter a new key (32+ bytes) and a new version together; tokens signed with the old key stop working.",
+  "auth.tokens.hint": "Lifetime 60–86400 s. To rotate, enter a new key (32+ bytes) and a new version together. Saving a key ends every outstanding credential of that purpose in this collection, including those issued before any key was set: users sign in again and pending links or codes stop working. Changing only the lifetime keeps them.",
 
   "auth.mail.views": "Mail",
   "auth.mail.purpose.verify": "Verification",
@@ -193,6 +193,9 @@ export const authEn = {
   "auth.user.enabled": "User enabled.",
   "auth.user.markVerified": "Mark verified",
   "auth.user.markUnverified": "Mark unverified",
+  "auth.user.unverifyTitle": "Mark {email} unverified?",
+  "auth.user.unverifyText": "Existing sessions stop working, and marking the user verified again does not restore them.",
+  "auth.user.unverifiedToast": "Marked unverified. Existing sessions were signed out.",
   "auth.user.sendVerification": "Send verification",
   "auth.user.sendVerificationTitle": "Send a verification mail to {email}?",
   "auth.user.sendReset": "Send password reset",

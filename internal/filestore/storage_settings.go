@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"strings"
@@ -19,10 +21,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/validation"
 )
 
 var ErrStorageConflict = errors.New("storage settings conflict")
+
+// ErrStorageMissingObjectDenied reports a bucket that answers a read of a
+// missing key with AccessDenied instead of NoSuchKey. AWS does this when the
+// credentials lack s3:ListBucket. Storage migration and download not-found
+// handling cannot tell a missing object from a denied one on such a bucket.
+var ErrStorageMissingObjectDenied = errors.New("storage bucket denies reads of missing objects; grant s3:ListBucket so they return 404")
 
 const storageTransitionLock int64 = 0x7067626173650034
 const storageCleanupLock int64 = 0x706762617365003a
@@ -78,6 +87,7 @@ type StorageController struct {
 	store                 ObjectStore
 	operations            chan struct{}
 	subjects              storageSubjectSlots
+	recorder              observability.Recorder
 }
 
 // BeginStorageOperation prevents a destination transition until a compound
@@ -276,9 +286,36 @@ func (c *StorageController) build(ctx context.Context, s StorageSettings, encryp
 	}
 	return NewS3Store(ctx, S3Config{Bucket: s.Bucket, Region: s.Region, Endpoint: s.Endpoint, AccessKey: s.AccessKey, SecretKey: string(secret), UsePathStyle: s.UsePathStyle})
 }
+
+// SetRecorder reports each object store call as a bounded storage operation.
+// Call it before the controller serves requests.
+func (c *StorageController) SetRecorder(recorder observability.Recorder) {
+	c.recorder = recorder
+}
+
+// observe records one object store call. A missing object is a normal answer
+// for reads and deletes, not a storage failure.
+func (c *StorageController) observe(ctx context.Context, operation observability.Operation, started time.Time, err error) {
+	if c.recorder == nil {
+		return
+	}
+	outcome := observability.OutcomeSuccess
+	switch {
+	case err == nil, errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, context.Canceled):
+		outcome = observability.OutcomeCanceled
+	default:
+		outcome = observability.OutcomeFailure
+	}
+	c.recorder.Record(ctx, observability.OperationEvent(operation, outcome, time.Since(started)))
+}
+
 func (c *StorageController) Put(ctx context.Context, key string, body io.Reader) error {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Put(ctx, key, body)
+		started := time.Now()
+		err := lease.store.Put(ctx, key, body)
+		c.observe(ctx, observability.OperationStoragePut, started, err)
+		return err
 	}
 	leased, release, err := c.BeginStorageOperation(ctx)
 	if err != nil {
@@ -287,9 +324,26 @@ func (c *StorageController) Put(ctx context.Context, key string, body io.Reader)
 	defer release()
 	return c.Put(leased, key, body)
 }
+
+// PutSized forwards the declared size to the leased store so S3 uploads of
+// non-seekable bodies carry Content-Length instead of a chunked body.
+func (c *StorageController) PutSized(ctx context.Context, key string, body io.Reader, size int64) error {
+	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
+		return putObject(ctx, lease.store, key, body, size)
+	}
+	leased, release, err := c.BeginStorageOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.PutSized(leased, key, body, size)
+}
 func (c *StorageController) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Open(ctx, key)
+		started := time.Now()
+		reader, err := lease.store.Open(ctx, key)
+		c.observe(ctx, observability.OperationStorageGet, started, err)
+		return reader, err
 	}
 	leased, release, err := c.beginReadOperation(ctx)
 	if err != nil {
@@ -311,7 +365,10 @@ func (c *StorageController) OpenRange(ctx context.Context, key string, requested
 		if !ok {
 			return RangeRead{}, ErrInvalid
 		}
-		return store.OpenRange(ctx, key, requested)
+		started := time.Now()
+		result, err := store.OpenRange(ctx, key, requested)
+		c.observe(ctx, observability.OperationStorageGet, started, err)
+		return result, err
 	}
 	leased, release, err := c.beginReadOperation(ctx)
 	if err != nil {
@@ -328,7 +385,10 @@ func (c *StorageController) OpenRange(ctx context.Context, key string, requested
 
 func (c *StorageController) Delete(ctx context.Context, key string) error {
 	if lease, ok := ctx.Value(storageLeaseContextKey{}).(storageLease); ok && lease.controller == c {
-		return lease.store.Delete(ctx, key)
+		started := time.Now()
+		err := lease.store.Delete(ctx, key)
+		c.observe(ctx, observability.OperationStorageDelete, started, err)
+		return err
 	}
 	leased, release, err := c.BeginStorageOperation(ctx)
 	if err != nil {
@@ -544,7 +604,10 @@ func probeStore(ctx context.Context, store ObjectStore) error {
 			_ = store.Delete(cleanup, key)
 		}
 	}()
-	if err := store.Put(ctx, key, bytes.NewReader(marker)); err != nil {
+	// Upload through a non-seekable reader with the declared size, the same
+	// transport path file uploads take, so the test cannot pass on a bucket
+	// that only accepts bodies the SDK could measure by seeking.
+	if err := putObject(ctx, store, key, io.MultiReader(bytes.NewReader(marker)), int64(len(marker))); err != nil {
 		return err
 	}
 	put = true
@@ -567,7 +630,25 @@ func probeStore(ctx context.Context, store ObjectStore) error {
 		return err
 	}
 	put = false
-	return nil
+	return probeMissingObject(ctx, store)
+}
+
+// probeMissingObject reads a key that was never written. PgBase relies on a
+// missing object being reported as ErrNotFound: storage migration checks the
+// destination before every first copy, and downloads map it to 404.
+func probeMissingObject(ctx context.Context, store ObjectStore) error {
+	r, err := store.Open(ctx, "objects/"+uuid.NewString())
+	if err == nil {
+		_ = r.Close()
+		return errors.New("storage test read an object that was never written")
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if s3AccessDenied(err) {
+		return fmt.Errorf("%w: %v", ErrStorageMissingObjectDenied, err)
+	}
+	return err
 }
 
 func (c *StorageController) encrypt(value []byte) ([]byte, error) {

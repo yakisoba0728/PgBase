@@ -149,66 +149,73 @@ func TestClosureRelationUpdateTakesCollectionBeforeSourceRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := records.Create(ctx, CreateRequest{Principal: principal, RequestID: "closure-lock-source", Collection: input.Name, Input: map[string]json.RawMessage{}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	target, err := records.Create(ctx, CreateRequest{Principal: principal, RequestID: "closure-lock-target", Collection: input.Name, Input: map[string]json.RawMessage{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(target.Record.Data["id"])
-	payload := map[string]json.RawMessage{"parent": raw}
-	blocker, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// Every modifier spelling that touches the relation must take the
+	// collection lock before the source row, or it inverts the lock order of
+	// the other relation writers and the delete graph.
+	for _, key := range []string{"parent", "+parent", "parent+"} {
+		t.Run(key, func(t *testing.T) {
+			source, err := records.Create(ctx, CreateRequest{Principal: principal, RequestID: "closure-lock-source", Collection: input.Name, Input: map[string]json.RawMessage{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocker, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blocker.Rollback(ctx)
+			if err = relation.LockMutationCollections(ctx, blocker, created.Collection, map[string]json.RawMessage{"parent": raw}); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Rollback(ctx)
+			var pid int
+			if err = writer.QueryRow(ctx, `select pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			outcome := NewTransactionOutcome()
+			scope := WithTransactionOutcome(ctx, writer, outcome)
+			done := make(chan error, 1)
+			go func() {
+				_, err := records.Update(scope, UpdateRequest{Principal: principal, RequestID: "closure-lock-update", Collection: input.Name, ID: source.InternalID, Input: map[string]json.RawMessage{key: raw}})
+				done <- err
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				var waiting bool
+				if err = pool.QueryRow(ctx, `select coalesce((select wait_event='advisory' from pg_stat_activity where pid=$1),false)`, pid).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+				if waiting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("writer never waited on collection")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			var id string
+			lockErr := blocker.QueryRow(ctx, `select id::text from app.closure_lock where id=$1 for update nowait`, source.InternalID).Scan(&id)
+			if err = blocker.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-done; err != nil {
+				t.Fatal(err)
+			}
+			if lockErr != nil {
+				t.Fatalf("writer locked source before collection: %v", lockErr)
+			}
+			if err = writer.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			outcome.Finish(ctx, nil)
+		})
 	}
-	defer blocker.Rollback(ctx)
-	if err = relation.LockMutationCollections(ctx, blocker, created.Collection, payload); err != nil {
-		t.Fatal(err)
-	}
-	writer, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Rollback(ctx)
-	var pid int
-	if err = writer.QueryRow(ctx, `select pg_backend_pid()`).Scan(&pid); err != nil {
-		t.Fatal(err)
-	}
-	outcome := NewTransactionOutcome()
-	scope := WithTransactionOutcome(ctx, writer, outcome)
-	done := make(chan error, 1)
-	go func() {
-		_, err := records.Update(scope, UpdateRequest{Principal: principal, RequestID: "closure-lock-update", Collection: input.Name, ID: source.InternalID, Input: payload})
-		done <- err
-	}()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		var waiting bool
-		if err = pool.QueryRow(ctx, `select coalesce((select wait_event='advisory' from pg_stat_activity where pid=$1),false)`, pid).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("writer never waited on collection")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var id string
-	if err = blocker.QueryRow(ctx, `select id::text from app.closure_lock where id=$1 for update nowait`, source.InternalID).Scan(&id); err != nil {
-		t.Fatalf("writer locked source before collection: %v", err)
-	}
-	if err = blocker.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err = <-done; err != nil {
-		t.Fatal(err)
-	}
-	if err = writer.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	outcome.Finish(ctx, nil)
 }

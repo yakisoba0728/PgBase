@@ -37,11 +37,11 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 	}
 	options, err := config.LoadEnv(env)
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	options, err = pgbase.ResolveActiveRestoreTarget(options)
 	if err != nil {
-		return configurationError{err: err}
+		return invalidConfiguration(err)
 	}
 	options.Logger = observability.NewJSONLogger(streams.stderr())
 	files := ""
@@ -59,7 +59,7 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 		return operationError(options.Logger, "connect to PostgreSQL", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, gate.Close(context.Background())) }()
-	if err := validateBackupStorage(ctx, gate); err != nil {
+	if err := validateBackupStorage(ctx, gate, operation == "create", files); err != nil {
 		return operationError(options.Logger, operation+" backup", err)
 	}
 	err = runMonitoredBackup(ctx, gate, func(operationContext context.Context) error {
@@ -75,14 +75,35 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 	return err
 }
 
+var errBackupFilesUnconfigured = errors.New("database uses local file storage; set PGBASE_FILES_DRIVER=local and PGBASE_FILES_LOCAL_DIRECTORY to include the stored files")
+
+// validateBackupStorage rejects persisted non-local file storage. When
+// creating without a configured local file directory, it also refuses a
+// database whose files live in local storage, so a database-only archive is
+// never reported as a complete backup.
 func validateBackupStorage(ctx context.Context, connection interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}) error {
+}, create bool, filesDirectory string) error {
 	var driver string
 	err := connection.QueryRow(ctx, `select driver from pgbase_meta.file_storage_settings where singleton`).Scan(&driver)
-	var postgresError *pgconn.PgError
-	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &postgresError) && (postgresError.Code == "42P01" || postgresError.Code == "3F000") {
-		return nil // Older databases use the startup file-storage configuration.
+	if errors.Is(err, pgx.ErrNoRows) || missingRelation(err) {
+		// Older databases use the startup file-storage configuration; the
+		// settings row exists only once a server ran with file storage.
+		if !create || filesDirectory != "" {
+			return nil
+		}
+		var stored bool
+		err = connection.QueryRow(ctx, `select exists(select 1 from pgbase_meta.record_files)`).Scan(&stored)
+		if missingRelation(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if stored {
+			return errBackupFilesUnconfigured
+		}
+		return nil
 	}
 	if err != nil {
 		return err
@@ -90,7 +111,15 @@ func validateBackupStorage(ctx context.Context, connection interface {
 	if driver != "local" {
 		return errors.New("backup supports only local file storage")
 	}
+	if create && filesDirectory == "" {
+		return errBackupFilesUnconfigured
+	}
 	return nil
+}
+
+func missingRelation(err error) bool {
+	var postgresError *pgconn.PgError
+	return errors.As(err, &postgresError) && (postgresError.Code == "42P01" || postgresError.Code == "3F000")
 }
 
 type gateMonitor interface{ Run(context.Context) error }

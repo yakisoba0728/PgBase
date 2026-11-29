@@ -239,6 +239,7 @@ func usePercentWildcards(node filterNode) filterNode {
 	switch value := node.(type) {
 	case filterComparison:
 		value.percentWildcard = true
+		value.pocketBase = true
 		return value
 	case filterAnd:
 		for i := range value.children {

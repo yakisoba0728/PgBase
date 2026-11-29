@@ -114,6 +114,73 @@ func TestCommandEnvironmentDropsInheritedLibpqOverrides(t *testing.T) {
 	}
 }
 
+func commandEnvironmentValue(t *testing.T, databaseURL, key string) (string, bool) {
+	t.Helper()
+	command, err := commandEnvironment(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer command.cleanup()
+	value, found := "", false
+	for _, entry := range command.env {
+		if name, entryValue, _ := strings.Cut(entry, "="); name == key {
+			value, found = entryValue, true
+		}
+	}
+	return value, found
+}
+
+// serve (pgx) verifies a remote verify-full server against the system trust
+// store when the URL has no sslrootcert; pg_dump/pg_restore must do the same.
+func TestCommandEnvironmentTrustsSameRootsAsServeForVerifyingModes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PGSSLROOTCERT", "")
+	if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); value != "system" {
+		t.Fatalf("verify-full PGSSLROOTCERT = %q, want system", value)
+	}
+	// libpq 16+ rejects sslrootcert=system with any sslmode but verify-full
+	// (`weak sslmode "verify-ca" may not be used with sslrootcert=system`), so
+	// verify-ca keeps libpq's own ~/.postgresql/root.crt default.
+	if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode=verify-ca", "PGSSLROOTCERT"); found {
+		t.Fatalf("verify-ca set PGSSLROOTCERT = %q", value)
+	}
+	for _, mode := range []string{"verify-full", "verify-ca"} {
+		if value, _ := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode+"&sslrootcert=/tls/ca.pem", "PGSSLROOTCERT"); value != "/tls/ca.pem" {
+			t.Fatalf("%s explicit sslrootcert = %q", mode, value)
+		}
+	}
+	for _, mode := range []string{"disable", "require", "prefer"} {
+		if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode, "PGSSLROOTCERT"); found {
+			t.Fatalf("%s set PGSSLROOTCERT = %q", mode, value)
+		}
+	}
+	if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x", "PGSSLROOTCERT"); found {
+		t.Fatalf("missing sslmode set PGSSLROOTCERT = %q", value)
+	}
+
+	// pgx honors an inherited PGSSLROOTCERT, so the tools must too.
+	t.Setenv("PGSSLROOTCERT", "/etc/pgbase/ca.pem")
+	for _, mode := range []string{"verify-full", "verify-ca"} {
+		if value, _ := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode="+mode, "PGSSLROOTCERT"); value != "/etc/pgbase/ca.pem" {
+			t.Fatalf("%s inherited PGSSLROOTCERT = %q", mode, value)
+		}
+	}
+	t.Setenv("PGSSLROOTCERT", "")
+
+	// A deliberately placed ~/.postgresql/root.crt is what both pgx and libpq
+	// default to, so leave it for libpq to find.
+	if err := os.MkdirAll(filepath.Join(home, ".postgresql"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".postgresql", "root.crt"), []byte("ca"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if value, found := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); found {
+		t.Fatalf("home root.crt overridden by PGSSLROOTCERT = %q", value)
+	}
+}
+
 func TestCommandEnvironmentRejectsConnectionIdentityQueryOverrides(t *testing.T) {
 	for _, parameter := range []string{"host=localhost", "hostaddr=127.0.0.1", "port=5433", "user=other", "password=other", "dbname=other", "database=other", "service=other", "servicefile=other"} {
 		_, err := commandEnvironment("postgres://expected:credential@localhost:5432/expected?sslmode=disable&" + parameter)

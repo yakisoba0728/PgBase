@@ -28,17 +28,18 @@ func serviceTokenRoutes(dependencies Dependencies) []route {
 
 type serviceTokenEndpoints struct{ service ServiceTokens }
 type serviceTokenResponse struct {
-	ID        string              `json:"id"`
-	Name      string              `json:"name"`
-	Active    bool                `json:"active"`
-	ExpiresAt time.Time           `json:"expiresAt"`
-	RevokedAt *time.Time          `json:"revokedAt,omitempty"`
-	CreatedAt time.Time           `json:"createdAt"`
-	Scopes    []serviceauth.Scope `json:"scopes"`
+	ID         string              `json:"id"`
+	Name       string              `json:"name"`
+	Active     bool                `json:"active"`
+	ExpiresAt  time.Time           `json:"expiresAt"`
+	RevokedAt  *time.Time          `json:"revokedAt,omitempty"`
+	CreatedAt  time.Time           `json:"createdAt"`
+	LastUsedAt *time.Time          `json:"lastUsedAt,omitempty"`
+	Scopes     []serviceauth.Scope `json:"scopes"`
 }
 
 func tokenResponse(v serviceauth.Token) serviceTokenResponse {
-	return serviceTokenResponse{v.ID.String(), v.Name, v.Active, v.ExpiresAt, v.RevokedAt, v.CreatedAt, v.Scopes}
+	return serviceTokenResponse{v.ID.String(), v.Name, v.Active, v.ExpiresAt, v.RevokedAt, v.CreatedAt, v.LastUsedAt, v.Scopes}
 }
 func (e serviceTokenEndpoints) issue(w http.ResponseWriter, r *http.Request) {
 	var in struct {

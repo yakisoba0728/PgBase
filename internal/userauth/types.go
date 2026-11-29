@@ -169,6 +169,7 @@ type Service struct {
 	sessionSlots        chan struct{}
 	mailer              mailer.Sender
 	mailQueue           *mailer.Queue
+	mailMonitor         *mailer.Monitor
 	decorateMailer      func(mailer.Sender) mailer.Sender
 	emailBaseURL        string
 	emailActionTTL      time.Duration
@@ -241,6 +242,13 @@ const (
 
 func newMailQueue() *mailer.Queue {
 	return mailer.NewQueue(mailQueueWorkers, mailQueueCapacity, mailQueueTimeout)
+}
+
+// ConfigureMailMonitor reports queued and best-effort mail that fails or is
+// dropped. Call it before serving requests.
+func (s *Service) ConfigureMailMonitor(monitor *mailer.Monitor) {
+	s.mailMonitor = monitor
+	s.mailQueue.OnPanic(monitor.Panicked)
 }
 
 // WaitForQueuedMail blocks until the mail that requests have queued so far is

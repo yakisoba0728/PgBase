@@ -7,7 +7,8 @@ PocketBase's Go or JavaScript hook APIs.
 
 All pgBase hooks take one immutable registry snapshot. `Before` callbacks run in
 priority order and may reject the operation. `After` callbacks observe the final
-result with a detached, five-second context; their errors cannot undo work.
+result, each with its own detached, five-second context, so a slow callback
+cannot skip the callbacks after it; their errors cannot undo work.
 Callbacks recover panics at the registry boundary. A callback that runs inside a
 retryable transaction must avoid external effects; an `After` callback is emitted
 only after commit outcome resolution.

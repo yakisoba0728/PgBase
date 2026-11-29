@@ -265,12 +265,13 @@ func (s *Service) SetAuthPolicy(ctx context.Context, collectionID uuid.UUID, pol
 		if json.Unmarshal(fieldsRaw, &fields) != nil || !identityFieldsMatchAuthSchema(policy.IdentityFields, fields) {
 			return fieldError(ErrValidation, "identityFields", "not_a_visible_text_field")
 		}
-		for _, field := range policy.IdentityFields {
-			if field == "email" {
-				continue
-			}
-			var duplicate bool
-			if err := tx.QueryRow(ctx, `select exists(select 1 from pgbase_meta.user_auth_profiles p join pgbase_meta.users u on u.id=p.user_id where u.auth_collection_id=$1 and coalesce(p.attributes ->> $2,'')<>'' group by p.attributes ->> $2 having count(*)>1)`, collectionID, field).Scan(&duplicate); err != nil {
+		// Writes keep the current identity fields unambiguous, so existing
+		// values are scanned only when the identity fields change. Data from
+		// before cross-field uniqueness then does not block unrelated
+		// policy changes.
+		if !slices.Equal(policy.IdentityFields, previous.IdentityFields) {
+			duplicate, err := authpolicy.IdentityValuesAmbiguous(ctx, tx, collectionID, policy.IdentityFields)
+			if err != nil {
 				return err
 			}
 			if duplicate {
@@ -557,20 +558,36 @@ func (s *Service) SetUserVerified(ctx context.Context, id uuid.UUID, verified bo
 func (s *Service) AdminRequestVerification(ctx context.Context, id uuid.UUID) error {
 	return s.requestVerification(ctx, id, false)
 }
+
+// AdminRequestPasswordReset sends a reset link for an administrator or an
+// extension. It does not go through the public request limits: those are
+// keyed by the requester's network and the requested address, and charging
+// them here would let administrators exhaust one shared bucket and spend the
+// user's own forgot-password budget. The mailbox owner stays protected by the
+// per-recipient delivery budget and resend cooldown, which are checked when
+// the link is issued, so a refusal is reported to the caller.
 func (s *Service) AdminRequestPasswordReset(ctx context.Context, id uuid.UUID) error {
-	u, _, err := userPasswordByIDDB(ctx, s.pool, id, false)
-	if err != nil {
+	if err := s.emailReady(); err != nil {
+		return err
+	}
+	if id == uuid.Nil {
 		return ErrNotFound
 	}
-	return s.RequestPasswordResetInCollection(ctx, u.AuthCollectionID, u.Email, "admin-local")
-}
-
-func (s *Service) AdminRequestEmailOTP(ctx context.Context, collectionID, id uuid.UUID) (EmailOTPRequest, error) {
-	u, _, err := userPasswordByIDDB(ctx, s.pool, id, false)
-	if err != nil || u.AuthCollectionID != collectionID {
-		return EmailOTPRequest{}, ErrNotFound
+	u, passwordHash, err := userPasswordByIDDB(ctx, s.pool, id, false)
+	if err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return s.RequestEmailOTPInCollection(ctx, collectionID, u.Email, "admin-local")
+	if !u.Active {
+		return ErrNotFound
+	}
+	raw, err := s.issueEmailActionWithDeliveryBudget(ctx, u.ID, "password_reset", nil, passwordHash, u.Email)
+	if err != nil {
+		return err
+	}
+	return s.sendAction(ctx, u.ID, u.Email, "Reset your password", "reset", raw)
 }
 func (s *Service) authPolicy(ctx context.Context, collectionID uuid.UUID) (AuthPolicy, error) {
 	var p AuthPolicy

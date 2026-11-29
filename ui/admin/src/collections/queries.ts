@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { infiniteQueryOptions, queryOptions, useQuery, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { listCollections, type Collection } from "../api/collections";
 import { captureSessionScope } from "../api/http";
-import { fileURL, getRecord, listRecordFiles, listRecords, mintFileToken, publicFileURL, type RecordData, type RecordPage, type StoredFile } from "../api/records";
+import { fileURL, getRecord, listRecordFiles, listRecordHistory, listRecords, mintFileToken, publicFileURL, type RecordData, type RecordPage, type StoredFile } from "../api/records";
 import { freshFor, pageWindow } from "../app/queries";
 import type { Translate } from "../i18n";
 import { storedVisibleColumns } from "./columns";
@@ -221,4 +221,13 @@ export const fileUrlQuery = (file: StoredFile, variant: "original" | "thumbnail"
     // A thumbnail keeps its token (and so the browser's cached image) for the token's life; a preview or download mints on every open.
     staleTime: variant === "original" ? 0 : (query) => thumbnailLifetime(query.state.data, query.state.dataUpdatedAt),
     gcTime: variant === "original" ? 0 : tokenLifetimeMax,
+  });
+
+/** A record's change history, newest first. Mutations of the record refresh it through the ["records", collection] prefix. */
+export const recordHistoryQuery = (collection: string, id: string) =>
+  infiniteQueryOptions({
+    queryKey: ["records", collection, "history", id] as const,
+    queryFn: ({ pageParam, signal }) => listRecordHistory(collection, id, { before: pageParam }, signal),
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (page) => page.nextBefore,
   });

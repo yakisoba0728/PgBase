@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"io"
+	"sync/atomic"
+
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/apiratelimit"
 	"github.com/yakisoba0728/PgBase/internal/identity"
@@ -344,7 +347,7 @@ func routineRequest(method, route string) bool {
 		return false
 	}
 	switch route {
-	case "/api/admin/schema/export", "/api/admin/files/{fileId}", "/api/admin/backups/{id}":
+	case "/api/admin/schema/export", "/api/admin/schema/types", "/api/admin/files/{fileId}", "/api/admin/backups/{id}":
 		return false
 	}
 	return route == "/admin/" || strings.HasPrefix(route, "/api/admin/")
@@ -376,11 +379,54 @@ func requestRoute(request *http.Request) string {
 // separate bounded streaming cap.
 func requestBodyLimitMiddleware(maximumBytes int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, maximumBytes)
-		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, limitRequestBody(w, r, maximumBytes))
 	})
+}
+
+type requestTooLargeKey struct{}
+
+// limitRequestBody caps r's body at maximumBytes. The returned request carries
+// a marker that records when a read reaches the cap, so writeAPIError can
+// report the refusal as 413 request_too_large whichever handler-specific
+// writer answers it; the dozens of JSON decoders keep their own error paths.
+func limitRequestBody(w http.ResponseWriter, r *http.Request, maximumBytes int64) *http.Request {
+	if r.Body == nil {
+		return r
+	}
+	marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool)
+	if !ok {
+		marker = new(atomic.Bool)
+		r = r.WithContext(context.WithValue(r.Context(), requestTooLargeKey{}, marker))
+	}
+	r.Body = &limitedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, maximumBytes), exceeded: marker}
+	return r
+}
+
+// markRequestTooLarge records that a handler refused part of the body for its
+// size, such as a multipart part above its own cap.
+func markRequestTooLarge(r *http.Request) {
+	if marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool); ok {
+		marker.Store(true)
+	}
+}
+
+func requestTooLarge(r *http.Request) bool {
+	marker, ok := r.Context().Value(requestTooLargeKey{}).(*atomic.Bool)
+	return ok && marker.Load()
+}
+
+type limitedRequestBody struct {
+	io.ReadCloser
+	exceeded *atomic.Bool
+}
+
+func (b *limitedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		b.exceeded.Store(true)
+	}
+	return n, err
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -396,6 +442,8 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const corsPreflightMaxAge = "7200"
+
 func corsMiddleware(origins []string, next http.Handler) http.Handler {
 	configured := make(map[string]struct{}, len(origins))
 	invalid := false
@@ -404,7 +452,9 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			invalid = true
 			continue
 		}
-		configured[origin] = struct{}{}
+		// Both sides are compared in the form browsers serialize an Origin, so
+		// a configured mixed-case host or default port still matches.
+		configured[canonicalOriginString(origin)] = struct{}{}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -417,7 +467,7 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "cors_forbidden", Message: "Origin is not allowed"})
 			return
 		}
-		if _, ok := configured[origin]; !ok {
+		if _, ok := configured[canonicalOriginString(origin)]; !ok {
 			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 				writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "cors_forbidden", Message: "Origin is not allowed"})
 				return
@@ -434,6 +484,10 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			setCORSHeaders(w, origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-PgBase-CSRF, Idempotency-Key, If-Match, Last-Event-ID, X-PgBase-File-Size, X-PgBase-File-SHA256, PgBase-Operation-ID")
+			// Without Max-Age a browser caches the preflight for five seconds,
+			// so nearly every Bearer or JSON call would pay an extra round
+			// trip. 7200 seconds is the most Chromium honors.
+			w.Header().Set("Access-Control-Max-Age", corsPreflightMaxAge)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -24,6 +24,11 @@ const (
 	accessUserSession
 	accessServiceSession
 	accessAnonymous
+	// accessOptionalRealtime resolves the optional administrator, user,
+	// service-token or anonymous identity of a realtime request during
+	// admission, so the rate limiter and storage admission that run after
+	// admission see the caller rather than an anonymous guest.
+	accessOptionalRealtime
 )
 
 // responseMode separates a response the router buffers whole from one it
@@ -49,6 +54,9 @@ const (
 	deadlineDefault deadlinePolicy = iota + 1
 	deadlineSchemaApply
 	deadlineBackupTransfer
+	// deadlineTransfer rolls the connection deadlines forward while a large
+	// file or multipart body keeps moving; see applyTransferDeadline.
+	deadlineTransfer
 )
 
 type route struct {
@@ -123,7 +131,10 @@ func validateRoutes(routes []route) error {
 			(declared.pattern != "/api/admin/schema/import/preview" && declared.pattern != "/api/admin/schema/import/apply")) {
 			return fmt.Errorf("%w: %q", errRouteRequestCap, declared)
 		}
-		if declared.streamedUpload && (declared.maximumRequestBytes == 0 || declared.method != "POST") {
+		// A streamed upload is larger than the server's fixed read timeout can
+		// move, so it must carry a rolling or long transfer deadline.
+		if declared.streamedUpload && (declared.maximumRequestBytes == 0 || declared.method != "POST" ||
+			(declared.deadline != deadlineTransfer && declared.deadline != deadlineBackupTransfer)) {
 			return fmt.Errorf("%w: %q", errRouteRequestCap, declared)
 		}
 		if declared.method == "" {
@@ -163,6 +174,8 @@ func (p accessPolicy) String() string {
 		return "anonymous"
 	case accessUserSession:
 		return "user-session"
+	case accessOptionalRealtime:
+		return "optional-realtime"
 	}
 	return "unknown"
 }
@@ -179,6 +192,8 @@ func (d Dependencies) admit(policy accessPolicy, handler http.Handler) http.Hand
 		return anonymousSessionMiddleware(handler)
 	case accessUserSession:
 		return userSessionMiddleware(d.UserAuth, handler)
+	case accessOptionalRealtime:
+		return optionalRealtimeAdmission(d, handler)
 	case accessSameOrigin:
 		return sameOriginMiddleware(d.PublicURL, d.trustedProxies, handler)
 	case accessAdminSession:

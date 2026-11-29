@@ -25,6 +25,12 @@ func clientAddress(r *http.Request, trustedProxies []netip.Prefix) (string, bool
 
 // clientIP resolves the true peer through explicitly trusted proxies without
 // applying the IPv6 /64 aggregation used only by rate limiting.
+//
+// The X-Forwarded-For chain is walked from the trusted side and parsed lazily:
+// the walk stops at the first untrusted address, so entries to its left, which
+// the client or an upstream forward proxy wrote, are never parsed and cannot
+// invalidate the chain. A malformed entry reached through trusted hops only
+// still rejects the address.
 func clientIP(r *http.Request, trustedProxies []netip.Prefix) (string, bool) {
 	peer, ok := remoteAddress(r.RemoteAddr)
 	if !ok {
@@ -38,20 +44,14 @@ func clientIP(r *http.Request, trustedProxies []netip.Prefix) (string, bool) {
 		return peer.String(), true
 	}
 	parts := strings.Split(strings.Join(values, ","), ",")
-	forwarded := make([]netip.Addr, 0, len(parts))
-	for _, part := range parts {
-		address, err := netip.ParseAddr(strings.TrimSpace(part))
+	for index := len(parts) - 1; index >= 0; index-- {
+		address, err := netip.ParseAddr(strings.TrimSpace(parts[index]))
 		if err != nil || address.Zone() != "" {
 			return "", false
 		}
-		forwarded = append(forwarded, address.Unmap())
-	}
-	if len(forwarded) == 0 {
-		return "", false
-	}
-	for index := len(forwarded) - 1; index >= 0; index-- {
-		if !addressTrusted(forwarded[index], trustedProxies) {
-			return forwarded[index].String(), true
+		address = address.Unmap()
+		if !addressTrusted(address, trustedProxies) {
+			return address.String(), true
 		}
 	}
 	return peer.String(), true

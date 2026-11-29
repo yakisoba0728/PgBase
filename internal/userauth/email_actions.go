@@ -125,24 +125,37 @@ func (s *Service) RequestPasswordResetInCollection(ctx context.Context, collecti
 	// The account lookup, the token and the mail all run in the mail queue,
 	// so a registered and an unknown address do the same work before this
 	// answers, however slow the mail server is.
-	s.mailQueue.Go(ctx, func(ctx context.Context) {
+	if !s.mailQueue.Go(ctx, func(ctx context.Context) {
 		s.issuePasswordReset(ctx, collectionID, normalized)
-	})
+	}) {
+		s.mailMonitor.Dropped(ctx, "password_reset")
+	}
 	return nil
 }
 
 // issuePasswordReset runs in the mail queue. The token remains bounded by
-// expiry and cleanup if delivery fails.
+// expiry and cleanup if delivery fails. An unknown address is silent; every
+// other failure is reported to the operator, never to the requester.
 func (s *Service) issuePasswordReset(ctx context.Context, collectionID uuid.UUID, email string) {
+	started := time.Now()
 	user, passwordHash, err := userByEmailDB(ctx, s.pool, collectionID, email, false)
+	if errors.Is(err, ErrInvalidCredentials) {
+		return
+	}
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageLookup, collectionID, err, started)
 		return
 	}
 	raw, err := s.issueEmailAction(ctx, user.ID, "password_reset", nil, passwordHash, user.Email)
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageIssue, collectionID, err, started)
 		return
 	}
-	_ = s.sendAction(ctx, user.ID, user.Email, "Reset your password", "reset", raw)
+	if err := s.sendAction(ctx, user.ID, user.Email, "Reset your password", "reset", raw); err != nil {
+		s.mailMonitor.Failed(ctx, "password_reset", mailer.StageSend, collectionID, err, started)
+		return
+	}
+	s.mailMonitor.Sent(ctx, started)
 }
 
 func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPassword string) error {
@@ -174,8 +187,10 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 		if err != nil || !passwordMatchesPolicy(newPassword, policy) {
 			return ErrValidation
 		}
+		// Writing a real password hash always enables password sign-in, also
+		// for a verified account that was registered through OAuth only.
 		var verified bool
-		if err := tx.QueryRow(ctx, `update pgbase_meta.users set password_hash=$2,updated_at=CURRENT_TIMESTAMP where id=$1 returning verified`, action.userID, newHash).Scan(&verified); err != nil {
+		if err := tx.QueryRow(ctx, `update pgbase_meta.users set password_hash=$2,password_enabled=true,updated_at=CURRENT_TIMESTAMP where id=$1 returning verified`, action.userID, newHash).Scan(&verified); err != nil {
 			return err
 		}
 		if !verified {
@@ -193,8 +208,9 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 // not necessarily the mailbox owner, and could have linked an OAuth identity or
 // enrolled TOTP before the owner reclaimed it. The reset token reached only
 // that mailbox, so its redeemer is the owner: every factor added before this
-// point is dropped and the new password becomes the account's sign-in method.
-// Verified accounts never reach here and keep their links and MFA.
+// point is dropped and the new password becomes the account's sign-in method
+// (ConfirmPasswordReset enables password sign-in for every account). Verified
+// accounts never reach here and keep their links and MFA.
 func resetUnprovenAccountFactorsInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
 	for _, statement := range []string{
 		`delete from pgbase_meta.user_oauth_identities where user_id=$1`,
@@ -202,8 +218,6 @@ func resetUnprovenAccountFactorsInTx(ctx context.Context, tx pgx.Tx, userID uuid
 		`delete from pgbase_meta.user_mfa_challenges where user_id=$1`,
 		`delete from pgbase_meta.user_totp_recovery_codes where user_id=$1`,
 		`delete from pgbase_meta.user_totp_factors where user_id=$1`,
-		// An OAuth-only account would otherwise be left with no sign-in method.
-		`update pgbase_meta.users set password_enabled=true where id=$1 and not password_enabled`,
 	} {
 		if _, err := tx.Exec(ctx, statement, userID); err != nil {
 			return fmt.Errorf("reset unproven account factors: %w", err)
@@ -333,6 +347,15 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, rawToken string) error
 		if action.payloadEmail == nil {
 			return ErrInvalidCredentials
 		}
+		// The account row is already locked, so the policy is read without a
+		// lock, keeping the policy-before-account lock order of policy updates.
+		policy, err := authPolicyTx(ctx, tx, action.collectionID)
+		if err != nil {
+			return err
+		}
+		if err := validateAuthIdentityUnique(ctx, tx, action.collectionID, action.userID, nil, *action.payloadEmail, policy.IdentityFields); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `update pgbase_meta.users set email=$2,verified=true,updated_at=CURRENT_TIMESTAMP where id=$1`, action.userID, *action.payloadEmail)
 		if database.Classify(err) == database.KindConflict {
 			return ErrConflict
@@ -450,10 +473,16 @@ func (s *Service) consumeEmailAction(ctx context.Context, purpose, rawToken stri
 	})
 }
 
+// sendActionError keeps the caller-visible error opaque and fixed while the
+// stage and cause stay available to the mail monitor.
+func sendActionError(stage string, cause error) error {
+	return &mailer.StageError{Message: "send user email action", Stage: stage, Cause: cause}
+}
+
 func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject, action, raw string) error {
 	var collectionID uuid.UUID
 	if err := s.pool.QueryRow(ctx, `select auth_collection_id from pgbase_meta.users where id=$1`, userID).Scan(&collectionID); err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageLookup, err)
 	}
 	actionURL := s.emailBaseURL + "/auth/action#action=" + action + "&token=" + url.QueryEscape(raw)
 	body, htmlBody := actionURL, ""
@@ -469,15 +498,15 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 		if configuredHTML != "" {
 			htmlBody, err = mailer.RenderHTML(configuredHTML, mailer.HTMLVariables{ActionURL: actionURL})
 			if err != nil {
-				return errors.New("send user email action")
+				return sendActionError(mailer.StageTemplate, err)
 			}
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageTemplate, err)
 	}
 	sender, err := s.smtpSender(ctx, collectionID)
 	if err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageSend, err)
 	}
 	purpose := "verification"
 	if action == "reset" {
@@ -487,7 +516,7 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 	}
 	message := mailer.Message{Purpose: purpose, To: to, Subject: subject, Text: body, HTML: htmlBody}
 	if err := sender.Send(ctx, message); err != nil {
-		return errors.New("send user email action")
+		return sendActionError(mailer.StageSend, err)
 	}
 	return nil
 }
@@ -496,21 +525,33 @@ func (s *Service) sendAction(ctx context.Context, userID uuid.UUID, to, subject,
 // turn a successfully verified credential into a failed login. Administrators
 // opt in by storing the auth_alert template for the collection.
 func (s *Service) sendAuthAlert(ctx context.Context, user User, alert string) {
-	_ = s.sendAuthAlertMessage(ctx, user, alert)
+	started := time.Now()
+	err := s.sendAuthAlertMessage(ctx, user, alert)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// No auth_alert template: the collection has not opted in.
+	case err != nil:
+		s.mailMonitor.Failed(ctx, "auth_alert", mailer.StageSend, user.AuthCollectionID, err, started)
+	default:
+		s.mailMonitor.Sent(ctx, started)
+	}
 }
 
 func (s *Service) sendAuthAlertMessage(ctx context.Context, user User, alert string) error {
 	var subject, body, htmlBody string
 	err := s.pool.QueryRow(ctx, `select subject,body,html_body from pgbase_meta.auth_mail_templates where auth_collection_id=$1 and purpose='auth_alert'`, user.AuthCollectionID).Scan(&subject, &body, &htmlBody)
 	if err != nil {
-		return err
+		if errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		return &mailer.StageError{Message: "send auth alert", Stage: mailer.StageTemplate, Cause: err}
 	}
 	body = strings.ReplaceAll(body, "{{alert}}", alert)
 	if htmlBody != "" {
 		var wrapErr error
 		htmlBody, wrapErr = mailer.RenderHTML(htmlBody, mailer.HTMLVariables{Alert: alert})
 		if wrapErr != nil {
-			return wrapErr
+			return &mailer.StageError{Message: "send auth alert", Stage: mailer.StageTemplate, Cause: wrapErr}
 		}
 	}
 	sender, err := s.smtpSender(ctx, user.AuthCollectionID)

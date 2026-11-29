@@ -215,6 +215,15 @@ func planRelationSort(catalog schema.Catalog, root schema.Collection, keys []Sor
 		if (len(path.hops) == 0 && path.geoProperty == "") || len(path.hops) > maximumRelationSortDepth || path.terminal.Type == schema.TypeJSONB || path.terminal.Type == schema.TypePassword || !indexed {
 			return orderSpec{}, relationSortUnsupported()
 		}
+		if len(path.hops) == 0 {
+			// A root geoPoint coordinate involves no relation: it is a plain
+			// root expression whose value the caller can already read.
+			terms = append(terms, orderTerm{
+				key: key, expression: geoPointExpression(quoted(path.terminal.ColumnName), path.geoProperty),
+				cursorField: path.terminal, indexHint: indexHint, geoProperty: path.geoProperty,
+			})
+			continue
+		}
 		copy := path
 		terms = append(terms, orderTerm{
 			key: key, cursorField: path.terminal, relationPath: &copy, indexHint: indexHint,
@@ -446,8 +455,8 @@ func (s orderSpec) renderRelation(
 			term.expression = "random()"
 			continue
 		}
-		if term.relationPath != nil && term.relationPath.geoProperty != "" && len(term.relationPath.hops) == 0 {
-			term.expression = geoPointExpression(qualified(rootAlias, term.cursorField.ColumnName), term.relationPath.geoProperty)
+		if term.geoProperty != "" {
+			term.expression = geoPointExpression(qualified(rootAlias, term.cursorField.ColumnName), term.geoProperty)
 			continue
 		}
 		if term.relationPath == nil {
@@ -515,6 +524,9 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		if comparison.rootField != nil {
 			leftColumn := qualified(sourceAlias, comparison.rootField.ColumnName)
 			if comparison.rootIdentityCollectionID != uuid.Nil {
+				if comparison.otherRootField == nil && identityEqualityLookup(comparison.input) {
+					return compileIdentityEquality(comparison.rootIdentityCollectionID, qualified(sourceAlias, systemFieldID), comparison.input, renderer.builder), nil
+				}
 				leftColumn = recordIdentityExpression(comparison.rootIdentityCollectionID, qualified(sourceAlias, systemFieldID))
 			}
 			if comparison.otherRootField != nil {
@@ -533,6 +545,20 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		if len(comparison.path.jsonPath) != 0 && len(comparison.path.hops) == 0 {
 			column, field := jsonPathExpression(qualified(sourceAlias, comparison.path.terminal.ColumnName), comparison.path.jsonPath, comparison.input.value)
 			return compileQualifiedComparison(field, comparison.input, column, renderer.builder)
+		}
+		if hop, ok := identityRelationKeyHop(comparison); ok {
+			// `relation = "external"` on a text-identity target: the root's own
+			// relation column must equal the literal's internal id. Stating that
+			// beside the unchanged EXISTS lets the relation column's index find
+			// the candidate rows instead of probing every root row's target.
+			exists, err := renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
+				return compileIdentityEquality(comparison.path.identityCollectionID, qualified(alias, systemFieldID), comparison.input, renderer.builder), nil
+			})
+			if err != nil {
+				return "", err
+			}
+			key := compileIdentityEquality(comparison.path.identityCollectionID, qualified(sourceAlias, hop.field.ColumnName), comparison.input, renderer.builder)
+			return "(" + key + " AND " + exists + ")", nil
 		}
 		if comparison.input.modifier == "each" && len(comparison.path.hops) != 0 {
 			input := comparison.input
@@ -561,7 +587,11 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 			}
 			return "NOT (" + mismatch + ")", nil
 		}
-		return renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
+		// compat=pocketbase: a non-? operator on a multi-valued path matches
+		// every related record, as the access-rule compiler renders it
+		// (NOT EXISTS ... WHERE NOT COALESCE(match,false)); an empty set passes.
+		allMatch := comparison.pocketBaseAllMatch()
+		exists, err := renderRelationExists(comparison.path, renderer, sourceAlias, func(alias string) (string, error) {
 			column := qualified(alias, comparison.path.terminal.ColumnName)
 			if comparison.path.identityCollectionID != uuid.Nil {
 				column = recordIdentityExpression(comparison.path.identityCollectionID, qualified(alias, systemFieldID))
@@ -577,8 +607,16 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 			if input.modifier == "each" && comparison.path.terminalIsRelation {
 				input.modifier = ""
 			}
-			return compileQualifiedComparison(field, input, column, renderer.builder)
+			match, err := compileQualifiedComparison(field, input, column, renderer.builder)
+			if err != nil || !allMatch {
+				return match, err
+			}
+			return "NOT COALESCE(" + match + ", false)", nil
 		})
+		if err != nil || !allMatch {
+			return exists, err
+		}
+		return "NOT (" + exists + ")", nil
 	}
 	parts := make([]string, 0, len(node.children))
 	for _, child := range node.children {
@@ -589,6 +627,39 @@ func compilePlannedRelationFilter(node *plannedRelationFilter, renderer *relatio
 		parts = append(parts, part)
 	}
 	return "(" + strings.Join(parts, node.separator) + ")", nil
+}
+
+// identityRelationKeyHop returns the hop of a one-hop, forward, single
+// relation equality on a text-identity target's id: `relation = "external"`
+// or `relation.id = "external"`.
+func identityRelationKeyHop(comparison *plannedRelationComparison) (plannedRelationHop, bool) {
+	path := comparison.path
+	if path == nil || path.identityCollectionID == uuid.Nil || len(path.hops) != 1 ||
+		!identityEqualityLookup(comparison.input) {
+		return plannedRelationHop{}, false
+	}
+	hop := path.hops[0]
+	if hop.reverse || hop.field.Relation == nil || hop.field.Relation.Cardinality != schema.RelationSingle {
+		return plannedRelationHop{}, false
+	}
+	return hop, true
+}
+
+// pocketBaseAllMatch reports whether a compat=pocketbase comparison must hold
+// for every record reached through its relation path. PocketBase gives a
+// multi-valued operand (a multiple relation or a back-relation on the path)
+// all-match semantics unless the operator has the ? prefix; native filters
+// stay any-match and use :each for all-match.
+func (c *plannedRelationComparison) pocketBaseAllMatch() bool {
+	if c == nil || c.path == nil || !c.input.pocketBase || c.input.modifier == "each" || strings.HasPrefix(c.input.operator, "?") {
+		return false
+	}
+	for _, hop := range c.path.hops {
+		if hop.reverse || hop.field.Relation != nil && hop.field.Relation.Cardinality == schema.RelationMultiple {
+			return true
+		}
+	}
+	return false
 }
 
 func invertFilterOperator(op string) (string, bool) {
@@ -628,13 +699,18 @@ func jsonPathExpression(column string, path []string, literal filterLiteral) (st
 	}
 	text := "(" + column + "#>>'{" + strings.Join(parts, ",") + "}')"
 	field := schema.Field{Type: schema.TypeText}
+	// A JSON field holds whatever clients wrote, so a value the literal's
+	// type cannot read ("n/a", an object, an array) compares as NULL, like a
+	// missing path, instead of failing the whole statement with 22P02. The
+	// guard is the cast's own input check, so every value that cast before
+	// still casts the same way.
 	switch literal.kind {
 	case filterLiteralNumber:
 		field.Type = schema.TypeNumeric
-		return "(NULLIF(" + text + ",'')::numeric)", field
+		return "(CASE WHEN pg_input_is_valid(" + text + ",'numeric') THEN " + text + "::numeric END)", field
 	case filterLiteralBool:
 		field.Type = schema.TypeBoolean
-		return "(NULLIF(" + text + ",'')::boolean)", field
+		return "(CASE WHEN pg_input_is_valid(" + text + ",'boolean') THEN " + text + "::boolean END)", field
 	default:
 		return text, field
 	}
@@ -754,11 +830,18 @@ func compileFieldComparison(left, right schema.Field, comparison filterCompariso
 	if err != nil {
 		return "", err
 	}
-	if comparison.operator == "~" {
-		return "(" + leftColumn + " LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')", nil
-	}
-	if comparison.operator == "!~" {
-		return "(" + leftColumn + " NOT LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')", nil
+	if comparison.operator == "~" || comparison.operator == "!~" {
+		contains := "(strpos(" + leftColumn + ", " + rightColumn + ") > 0)"
+		if comparison.percentWildcard {
+			// PocketBase compatibility keeps PocketBase's own field contains:
+			// the other field's value is a LIKE pattern, so its '%' and '_'
+			// stay wildcards.
+			contains = "(" + leftColumn + " LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')"
+		}
+		if comparison.operator == "!~" {
+			return "(NOT " + contains + ")", nil
+		}
+		return contains, nil
 	}
 	return "(" + leftColumn + " " + comparison.operator + " " + rightColumn + ")", nil
 }

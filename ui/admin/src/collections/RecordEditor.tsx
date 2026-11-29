@@ -17,6 +17,7 @@ import { Field } from "../components/Field";
 import { toast } from "../components/Toast";
 import { useT } from "../i18n";
 import { FieldInput } from "./FieldInput";
+import { RecordHistory } from "./RecordHistory";
 import { FileField } from "./FileField";
 import { shortDate } from "./fields";
 import { recordQuery } from "./queries";
@@ -135,6 +136,7 @@ function RecordForm({ collection, loaded, onClose, onCreated, onCreate }: Omit<R
             );
           })}
         </form>
+        {form.record && collection.type !== "view" && <RecordHistory collection={collection.name} recordId={form.record.id} />}
       </div>
       {!readOnly && (
         <footer className="pane-footer">

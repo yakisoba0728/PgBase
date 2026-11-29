@@ -228,7 +228,7 @@ func TestMigrateRejectsInvalidConfigurationWithExitCodeTwo(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
 	}
-	if stderr.String() != "pgbase: invalid configuration\n" {
+	if stderr.String() != "pgbase: invalid configuration: PGBASE_DATABASE_URL: is required\n" {
 		t.Fatalf("stderr = %q", stderr.String())
 	}
 }
@@ -239,8 +239,48 @@ func TestServeRejectsInvalidConfigurationWithExitCodeTwo(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
 	}
-	if stderr.String() != "pgbase: invalid configuration\n" {
+	if stderr.String() != "pgbase: invalid configuration: PGBASE_DATABASE_URL: is required\n" {
 		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+// Every command that loads the environment names the rejected variable, so
+// an operator does not have to bisect the PGBASE_* settings by hand.
+func TestEnvironmentRejectionsNameTheVariableWithoutLeakingSecrets(t *testing.T) {
+	const secret = "remote-configuration-secret-must-not-leak"
+	remote := "postgres://admin:" + secret + "@db.example.com/pgbase?sslmode=require"
+	tests := []struct {
+		name  string
+		args  []string
+		extra map[string]string
+		want  string
+	}{
+		{name: "stop grace", args: []string{"serve"}, extra: map[string]string{"PGBASE_STOP_GRACE_PERIOD": "15s"}, want: "PGBASE_STOP_GRACE_PERIOD: must be at least PGBASE_SHUTDOWN_TIMEOUT plus 5s"},
+		{name: "plaintext public url", args: []string{"migrate", "status"}, extra: map[string]string{"PGBASE_PUBLIC_URL": "http://pgbase.example.com"}, want: "PublicURL"},
+		{name: "short token secret", args: []string{"doctor"}, extra: map[string]string{"PGBASE_TOKEN_SECRET": base64.StdEncoding.EncodeToString(make([]byte, 8))}, want: "PGBASE_TOKEN_SECRET: must decode to at least 32 bytes"},
+		{name: "remote without verify-full", args: []string{"backup", "create", "--directory", t.TempDir() + "/out"}, extra: map[string]string{"PGBASE_DATABASE_URL": remote}, want: "remote PostgreSQL must use sslmode=verify-full"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			base := migrationEnv("postgres://admin@127.0.0.1/pgbase?sslmode=disable")
+			lookup := func(key string) (string, bool) {
+				if value, ok := test.extra[key]; ok {
+					return value, true
+				}
+				return base(key)
+			}
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), test.args, lookup, testIO(nil, &stdout, &stderr))
+			if code != 2 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !strings.HasPrefix(stderr.String(), "pgbase: invalid configuration: ") || !strings.Contains(stderr.String(), test.want) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), test.want)
+			}
+			if output := stdout.String() + stderr.String(); strings.Contains(output, secret) || strings.Contains(output, remote) {
+				t.Fatalf("configuration rejection leaked the database URL: %q", output)
+			}
+		})
 	}
 }
 
@@ -400,7 +440,7 @@ func TestMigrateAcceptsExactTargetGrammarBeforeLoadingConfiguration(t *testing.T
 			if code != 2 || !lookupCalled {
 				t.Fatalf("code=%d lookupCalled=%t stderr=%q", code, lookupCalled, stderr.String())
 			}
-			if stderr.String() != "pgbase: invalid configuration\n" {
+			if stderr.String() != "pgbase: invalid configuration: PGBASE_DATABASE_URL: is required\n" {
 				t.Fatalf("stderr = %q", stderr.String())
 			}
 		})

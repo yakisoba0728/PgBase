@@ -4,18 +4,22 @@ export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import { PgBaseError, MFAChallengeError } from "./types.js";
-import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions } from "./types.js";
-import type { User, UserSession, GeoPoint, RecordData, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
-import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect } from "./sse.js";
+import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
+import type { User, UserSession, GeoPoint, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
+import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect, healthyStreamMs } from "./sse.js";
 
 export * from "./admin.js";
 import { responseJSON } from "./response.js";
 export { browserAuthStorage } from "./state-storage.js";
-export type { AuthState, AuthStateStorage } from "./state-storage.js";
+export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-storage.js";
 
 type ResponseWithMetadata<T> = { body: T; etag?: string; enrichmentFailed?: true };
 
-export class PgBaseClient {
+/**
+ * `C` maps collection names to generated record types (`pgbase schema types --lang ts`).
+ * Without it every collection is untyped, exactly as before.
+ */
+export class PgBaseClient<C extends CollectionTypeMap = Record<never, never>> {
   readonly auth: AuthStore;
   readonly realtime: RealtimeService;
   private readonly fetcher: typeof fetch;
@@ -46,14 +50,7 @@ export class PgBaseClient {
   }
 
   login(email: string, password: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<UserSession> {
-    return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => {
-      if (error instanceof PgBaseError && error.code === "mfa_required") {
-        const [challengeToken] = error.details.challengeToken ?? [];
-        const [expiresAt] = error.details.expiresAt ?? [];
-        if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-      }
-      throw error;
-    });
+    return this.authenticate("/api/v1/auth/login", email, password, options, signal).catch((error) => { throw mfaChallenge(error); });
   }
 
   session(options?: RecordGetOptions | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> {
@@ -108,20 +105,13 @@ export class PgBaseClient {
     return operation;
   }
 
-  async changePassword(
+  /** Clears the local session once the server confirms the change or the outcome is unknown. */
+  changePassword(
     currentPassword: string,
     newPassword: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    const generation = this.auth.generation;
-    try {
-      await this.request<void>("/api/v1/auth/change-password", {
-        method: "POST",
-        body: JSON.stringify({ currentPassword, newPassword }),
-      }, signal);
-    } finally {
-      if (generation === this.auth.generation) this.auth.clear();
-    }
+    return this.clearAfter("/api/v1/auth/change-password", JSON.stringify({ currentPassword, newPassword }), signal);
   }
 
   requestPasswordReset(email: string, signal?: AbortSignal): Promise<void> {
@@ -140,7 +130,7 @@ export class PgBaseClient {
     const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
     const generation = this.auth.generation;
     try { const session = await this.request<UserSession>(authFieldsPath("/api/v1/auth/otp/complete", query), { method: "POST", body: JSON.stringify({ otpId, code }) }, requestSignal, query?.requestKey); return acceptAuthSession(this.auth, generation, session, !!(session.token && session.user)); }
-    catch (error) { if (error instanceof PgBaseError && error.code === "mfa_required") { const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? []; if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code,error.details,{challengeToken,expiresAt}); } throw error; }
+    catch (error) { throw mfaChallenge(error); }
   }
 
   confirmPasswordReset(token: string, newPassword: string, signal?: AbortSignal): Promise<void> {
@@ -172,26 +162,44 @@ export class PgBaseClient {
     }, signal);
   }
 
-  async confirmEmailChange(token: string, signal?: AbortSignal): Promise<void> {
-    const generation = this.auth.generation;
-    try {
-      await this.request<void>("/api/v1/auth/confirm-email-change", {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      }, signal);
-    } finally {
-      if (generation === this.auth.generation) this.auth.clear();
-    }
+  /** Clears the local session once the server confirms the change or the outcome is unknown. */
+  confirmEmailChange(token: string, signal?: AbortSignal): Promise<void> {
+    return this.clearAfter("/api/v1/auth/confirm-email-change", JSON.stringify({ token }), signal);
   }
 
-  records<T extends RecordData = RecordData>(collection: string): Records<T> {
-    return new Records<T>(this, collection);
+  /**
+   * The server revokes sessions only when the change commits. A definite
+   * 4xx rejection keeps the local session; success, a 5xx or a transport
+   * failure (where the change may have committed) clears it.
+   */
+  private async clearAfter(path: string, body: string, signal?: AbortSignal): Promise<void> {
+    const generation = this.auth.generation;
+    try {
+      await this.request<void>(path, { method: "POST", body }, signal);
+    } catch (error) {
+      const rejected = error instanceof PgBaseError && error.status >= 400 && error.status < 500;
+      if (!rejected && generation === this.auth.generation) this.auth.clear();
+      throw error;
+    }
+    if (generation === this.auth.generation) this.auth.clear();
+  }
+
+  /**
+   * A collection named in the client's `Collections` map uses its generated
+   * record and create types. `{ scope: "public" }` uses the anonymous record
+   * routes without the bearer.
+   */
+  records<K extends keyof C & string>(collection: K, options?: RecordsOptions): Records<C[K]["record"], CollectionCreateInput<C[K]>>;
+  records<T extends RecordData = RecordData>(collection: string, options?: RecordsOptions): Records<T>;
+  records(collection: string, options: RecordsOptions = {}): Records<RecordData, unknown> {
+    return new Records(this, collection, options.scope);
   }
 
   /**
    * Constructs a pgBase filter expression without interpolating values.
    *
-   * Parameters use `{:name}` placeholders.  Strings, dates,
+   * Parameters use `{:name}` placeholders.  Strings, dates (as UTC RFC 3339,
+   * for example `"2026-01-02T03:04:05.000Z"`),
    * arrays, and objects are emitted as quoted filter literals; scalar boolean,
    * number, and null values retain their filter-literal form.  A placeholder
    * without a matching parameter is left unchanged so server validation can
@@ -205,19 +213,22 @@ export class PgBaseClient {
   }
 
   batch<T extends RecordData = RecordData>(operations: BatchOperation<T>[], options?: BatchOptions | AbortSignal, signal?: AbortSignal): Promise<{ results: BatchResult<T>[] }> {
-    const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
-    return this.request(`/api/v1/user/collections/batch${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ operations }) }, requestSignal, query?.requestKey);
+    const [query, requestSignal] = recordGetArguments(options as BatchOptions | AbortSignal | undefined, signal);
+    return this.request(`${batchPath(query?.scope)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ operations }) }, requestSignal, query?.requestKey);
   }
 
   batchRequests<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], options?: BatchOptions | AbortSignal, signal?: AbortSignal): Promise<{ results: BatchHTTPResult<T>[] }> {
-    const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
-    return this.request(`/api/v1/user/collections/batch${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ requests }) }, requestSignal, query?.requestKey);
+    const [query, requestSignal] = recordGetArguments(options as BatchOptions | AbortSignal | undefined, signal);
+    return this.request(`${batchPath(query?.scope)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ requests }) }, requestSignal, query?.requestKey);
   }
 
-  batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string,BatchFilePart>, signal?: AbortSignal): Promise<{ results: BatchHTTPResult<T>[] }> {
+  /** The `requests` part is always sent before the file parts, as anonymous batches require. */
+  batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string,BatchFilePart>, options?: AbortSignal | { signal?: AbortSignal; scope?: RecordScope }): Promise<{ results: BatchHTTPResult<T>[] }> {
+    const { signal, scope } = options && "aborted" in options ? { signal: options, scope: undefined } : options ?? {};
+    const path = batchPath(scope);
     const body=new FormData();body.append("requests",JSON.stringify({requests}));
     for(const [key,file] of Object.entries(files)){if(key==="requests"||key===""||file.filename==="")throw new PgBaseError(0,"invalid_batch_file");body.append(key,file.blob,file.filename)}
-    return this.request("/api/v1/user/collections/batch",{method:"POST",body},signal);
+    return this.request(path,{method:"POST",body},signal);
   }
 
   files(collection: string, recordID: string): Files {
@@ -294,7 +305,12 @@ export class PgBaseClient {
     return this.readResponse(path, init, signal, requestKey, (response) => response.text());
   }
 
-  private async readResponse<T>(path: string, init: RequestInit, signal: AbortSignal | undefined, requestKey: string | null | undefined, read: (response: Response) => Promise<T>): Promise<ResponseWithMetadata<T>> {
+  /** Reads a binary body (file downloads) under the same auth and error handling as JSON. */
+  _blob(path: string, init: RequestInit = {}, signal?: AbortSignal, requestKey?: string | null): Promise<Blob> {
+    return inAuthScope(this.auth, async () => (await this.readResponse(path, init, signal, requestKey, (response) => response.blob(), "*/*")).body);
+  }
+
+  private async readResponse<T>(path: string, init: RequestInit, signal: AbortSignal | undefined, requestKey: string | null | undefined, read: (response: Response) => Promise<T>, accept = "application/json"): Promise<ResponseWithMetadata<T>> {
     const generation = this.auth.generation;
     const method = (init.method ?? "GET").toUpperCase();
     const key = requestKey === undefined && (method === "GET" || method === "HEAD") ? `${method} ${path}` : requestKey;
@@ -303,7 +319,7 @@ export class PgBaseClient {
     const keyed = this.keyedSignal(key, signal, init.signal);
     try {
       assertAuthGeneration(this.auth, generation);
-      const response = await this.fetchResponse(path, init, keyed.signal);
+      const response = await this.fetchResponse(path, init, keyed.signal, accept);
       assertAuthGeneration(this.auth, generation);
       const body = await read(response);
       assertAuthGeneration(this.auth, generation);
@@ -326,9 +342,7 @@ export class PgBaseClient {
     }
     const response = await this.fetcher(new URL(path, this.baseURL), { headers, signal });
     if (!response.ok) {
-      const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
-      const error = body?.error as { code?: string; details?: Record<string, string[]> } | undefined;
-      throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+      throw await responseError(response);
     }
     if (!response.body) {
       throw new PgBaseError(0, "event_stream_unavailable");
@@ -356,13 +370,14 @@ export class PgBaseClient {
     return inAuthScope(this.auth, async () => (await this._response<T>(path, init, signal, requestKey)).body);
   }
 
-  private async fetchResponse(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<Response> {
+  private async fetchResponse(path: string, init: RequestInit = {}, signal?: AbortSignal, accept = "application/json"): Promise<Response> {
     const base = new URL(this.baseURL);
     const url = new URL(path, base);
     if (url.origin !== base.origin) throw new PgBaseError(0, "invalid_path");
     const headers = new Headers(init.headers);
-    headers.set("Accept", "application/json");
-    if (this.auth.token) {
+    headers.set("Accept", accept);
+    // Anonymous routes refuse any Authorization header.
+    if (this.auth.token && !url.pathname.startsWith("/api/v1/public/")) {
       headers.set("Authorization", `Bearer ${this.auth.token}`);
     }
     if (init.body !== undefined && !(init.body instanceof FormData)) {
@@ -371,9 +386,7 @@ export class PgBaseClient {
 
     const response = await this.fetcher(url, { ...init, headers, signal });
     if (!response.ok) {
-	  const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
-      const error = body?.error as { code?: string; details?: Record<string, string[]> } | undefined;
-      throw new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined);
+      throw await responseError(response);
     }
 	return response;
   }
@@ -397,6 +410,32 @@ export class PgBaseClient {
       if (requestKey && this.requestControllers.get(requestKey) === controller) this.requestControllers.delete(requestKey);
     } };
   }
+}
+
+/** Maps a non-2xx response's error envelope, keeping the server request ID. */
+async function responseError(response: Response): Promise<PgBaseError> {
+  const body = await responseJSON(response, () => undefined) as Record<string, unknown> | undefined;
+  const error = body?.error as { code?: string; details?: Record<string, string[]>; requestId?: unknown } | undefined;
+  const requestId = typeof error?.requestId === "string" && error.requestId ? error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+  return new PgBaseError(response.status, error?.code ?? "request_failed", error?.details ?? {}, response.headers.get("ETag") ?? undefined, response.headers.get("Retry-After") ?? undefined, requestId);
+}
+
+/** Turns an `mfa_required` failure into a typed challenge, keeping its response metadata. */
+function mfaChallenge(error: unknown): unknown {
+  if (!(error instanceof PgBaseError) || error.code !== "mfa_required" || error instanceof MFAChallengeError) return error;
+  const [challengeToken] = error.details.challengeToken ?? [];
+  const [expiresAt] = error.details.expiresAt ?? [];
+  if (!challengeToken || !expiresAt) return error;
+  return new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }, error);
+}
+
+function recordScope(scope: RecordScope | undefined): RecordScope {
+  if (scope === undefined || scope === "user" || scope === "public") return scope ?? "user";
+  throw new PgBaseError(0, "invalid_record_scope");
+}
+
+function batchPath(scope: RecordScope | undefined): string {
+  return `/api/v1/${recordScope(scope)}/collections/batch`;
 }
 
 /** The server's maximum native page size; larger values are clamped to it. */
@@ -442,11 +481,7 @@ export class AuthRealm {
       const session = await this.client._request<UserSession>(`${this.path(action)}${query?.fields === undefined ? "" : `?fields=${encodeURIComponent(query.fields)}`}`, { method: "POST", body: JSON.stringify({ email, password, ...(action === "register" && query?.profile !== undefined ? { fields: query.profile } : {}) }) }, requestSignal, query?.requestKey);
       return acceptAuthSession(this.client.auth, generation, session, !!session.token);
     } catch (error) {
-      if (error instanceof PgBaseError && error.code === "mfa_required") {
-        const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? [];
-        if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt });
-      }
-      throw error;
+      throw mfaChallenge(error);
     }
   }
   register<T extends RecordData = RecordData>(email: string, password: string, options?: AuthCreationOptions<T> | AbortSignal, signal?: AbortSignal): Promise<UserSession> { return this.authenticate("register", email, password, options, signal); }
@@ -467,7 +502,7 @@ export class AuthRealm {
   async completeOTP(otpId: string, code: string, signal?: AbortSignal): Promise<UserSession> {
     const generation = this.client.auth.generation;
     try { const session = await this.client._request<UserSession>(this.path("otp/complete"), { method: "POST", body: JSON.stringify({ otpId, code }) }, signal); return acceptAuthSession(this.client.auth, generation, session, !!session.token); }
-    catch (error) { if (error instanceof PgBaseError && error.code === "mfa_required") { const [challengeToken] = error.details.challengeToken ?? []; const [expiresAt] = error.details.expiresAt ?? []; if (challengeToken && expiresAt) throw new MFAChallengeError(error.status, error.code, error.details, { challengeToken, expiresAt }); } throw error; }
+    catch (error) { throw mfaChallenge(error); }
   }
   profile<T extends RecordData = RecordData>(options?: RecordGetOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
     const [query, requestSignal] = recordGetArguments(options, signal);
@@ -507,6 +542,10 @@ export class AuthRealm {
     } finally { adapter.close?.(); }
   }
   oauthLink(currentPassword: string, provider: string, redirectUri: string, options?: OAuthStartOptions | AbortSignal, signal?: AbortSignal): Promise<OAuthStart> { const [start, requestSignal] = oauthStartArguments(options, signal); return this.client._request("/api/v1/auth/oauth/link", { method: "POST", body: JSON.stringify({ currentPassword, provider, redirectUri, ...start }) }, requestSignal); }
+  /** Removes the signed-in user's link to an OAuth provider. */
+  oauthUnlink(provider: string, signal?: AbortSignal): Promise<void> { return this.client._request(`/api/v1/auth/oauth/providers/${encodeURIComponent(provider)}`, { method: "DELETE" }, signal); }
+  /** The signed-in user's stored OAuth avatar; show it with `URL.createObjectURL`. */
+  avatar(signal?: AbortSignal): Promise<Blob> { return this.client._blob("/api/v1/auth/avatar", {}, signal); }
   async oauthComplete<T extends RecordData = RecordData>(provider: string, state: string, code: string, options?: OAuthCompleteOptions<T> | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> { const [query, requestSignal] = recordGetArguments(options, signal); const generation = this.client.auth.generation; const session = await this.client._request<UserSession>(authFieldsPath("/api/v1/auth/oauth/complete", query), { method: "POST", body: JSON.stringify({ provider, state, code, ...(query?.codeVerifier === undefined ? {} : { codeVerifier: query.codeVerifier }), ...(query?.profile === undefined ? {} : { fields: query.profile }) }) }, requestSignal, query?.requestKey); return acceptAuthSession(this.client.auth, generation, session, !!(session.token && session.user)); }
   oauthCompleteFromURL<T extends RecordData = RecordData>(provider: string, callbackURL: string | URL, options?: OAuthCompleteOptions<T> | AbortSignal, signal?: AbortSignal): Promise<Partial<UserSession>> {
     const url = typeof callbackURL === "string" ? new URL(callbackURL) : callbackURL;
@@ -554,11 +593,16 @@ export class OAuthCallbackError extends Error {
   constructor(readonly code: string, message?: string) { super(message ?? code); this.name = "OAuthCallbackError"; }
 }
 
-export class Records<T extends RecordData> {
+/** `I` is the create input; it defaults to the untyped mutation of `T`. */
+export class Records<T extends RecordData, I = RecordMutation<T>> {
+  readonly scope: RecordScope;
   constructor(
     private readonly client: PgBaseClient,
     private readonly collection: string,
-  ) {}
+    scope?: RecordScope,
+  ) {
+    this.scope = recordScope(scope);
+  }
 
   list(query: Query = {}, signal?: AbortSignal): Promise<RecordPage<T>> {
     return this.client._request(this.listPath(query), {}, signal, query.requestKey);
@@ -602,11 +646,11 @@ export class Records<T extends RecordData> {
   }
 
   /** Returns the response body. Use createWithETag to detect an ID-only committed write. */
-  create(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
+  create(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
     return inAuthScope(this.client.auth, async () => (await this.createWithETag(data, idempotencyKey, options, signal)).record as T);
   }
 
-  createWithETag(data: RecordMutation<T>, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
+  createWithETag(data: I, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
     const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
     return this.mutationResponse(this.path(undefined, query), {
       method: "POST",
@@ -657,6 +701,7 @@ export class Records<T extends RecordData> {
   }
 
   async *events(options: EventOptions = {}): AsyncGenerator<RecordEvent> {
+    if (this.scope !== "user") throw new PgBaseError(0, "unsupported_record_scope", { scope: ["Record event streams are user-only; use realtime.subscribe as a guest."] });
     if (options.fields) throw new PgBaseError(0, "unsupported_event_projection", { fields: ["Metadata events do not contain records; use realtime.subscribe for projected record payloads."] });
     if (options.maxReconnects !== undefined && (!Number.isInteger(options.maxReconnects) || options.maxReconnects < 0)) throw new PgBaseError(0, "invalid_reconnect_options");
     if (options.reconnectDelayMs !== undefined && (!Number.isFinite(options.reconnectDelayMs) || options.reconnectDelayMs < 0)) throw new PgBaseError(0, "invalid_reconnect_options");
@@ -678,8 +723,10 @@ export class Records<T extends RecordData> {
 
     try {
       while (!controller.signal.aborted && generation === this.client.auth.generation) {
+        let establishedAt: number | undefined;
         try {
           const response = await this.client._eventStream(this.eventsPath(), lastEventId, controller.signal);
+          establishedAt = Date.now();
           for await (const message of parseEventStream(response.body!, controller.signal)) {
             if (generation !== this.client.auth.generation || controller.signal.aborted) {
               return;
@@ -692,6 +739,8 @@ export class Records<T extends RecordData> {
             // not expose a matching record to this user.
             lastEventId = deliveryId;
             if (message.event === "cursor") {
+              // An advancing checkpoint shows the server is delivering.
+              reconnects = 0;
               continue;
             }
             const event = recordEvent(message, deliveryId);
@@ -710,7 +759,9 @@ export class Records<T extends RecordData> {
           if (controller.signal.aborted || generation !== this.client.auth.generation) {
             return;
           }
-          if (error instanceof PgBaseError && ([400, 401, 403, 410].includes(error.status) || error.code === "cursor_expired")) throw error;
+          if (error instanceof PgBaseError && ([400, 401, 403, 410, 413].includes(error.status) || error.code === "cursor_expired")) throw error;
+          // A quiet stream that ran its normal lifetime is not a failed attempt.
+          if (establishedAt !== undefined && Date.now() - establishedAt >= healthyStreamMs) reconnects = 0;
           if (reconnects >= maximumReconnects) {
             throw error;
           }
@@ -736,7 +787,7 @@ export class Records<T extends RecordData> {
   }
 
   private path(id?: string, query?: RecordGetOptions): string {
-    const base = `/api/v1/user/collections/${encodeURIComponent(this.collection)}/records`;
+    const base = `/api/v1/${this.scope}/collections/${encodeURIComponent(this.collection)}/records`;
     if (id === undefined) {
       const parameters = new URLSearchParams();
       if (query?.fields !== undefined) parameters.set("fields", query.fields);
@@ -837,6 +888,21 @@ export class Files {
     return this.client._request(`${this.filePath(fileID)}/token`, { method: "POST", body: JSON.stringify({ variant }) }, signal);
   }
 
+  /**
+   * Fetches a protected file's bytes with the current bearer and a token from
+   * `mintDownloadToken`. Show it with `URL.createObjectURL(blob)`. Each call is
+   * independent: identical downloads do not cancel each other.
+   */
+  download(fileID: string, token: string, variant = "original", signal?: AbortSignal): Promise<Blob> {
+    const url = new URL(this.downloadURL(fileID, token, variant));
+    return this.client._blob(`${url.pathname}${url.search}`, {}, signal, null);
+  }
+
+  /**
+   * The download URL still needs the `Authorization` bearer: it works with
+   * `fetch` but not as a plain `<img src>`, `<a href>` or `window.open`
+   * target. Use `download` for those, or `FileInfo.publicUrl` for public files.
+   */
   downloadURL(fileID: string, token: string, variant = "original"): string {
     const url = new URL(this.filePath(fileID), this.client.baseURL);
     url.searchParams.set("token", token);
@@ -870,7 +936,9 @@ function filterLiteral(value: unknown): string {
       return "null";
     default:
       if (value === null) return "null";
-      if (value instanceof Date) return JSON.stringify(value.toISOString().replace("T", " "));
+      // RFC 3339 with the "T" separator: the server's timestamp filter
+      // literals require it and reject the space-separated form.
+      if (value instanceof Date) return JSON.stringify(value.toISOString());
       const serialized = JSON.stringify(value);
       // Aggregate JSON is encoded as one quoted filter
       // string rather than treating it as filter syntax.

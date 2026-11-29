@@ -41,6 +41,13 @@ still-current self-adopted identity keeps its original error. Once a Future has
 completed, later auth changes cannot retract its value or stop a delayed consumer
 callback. Applications must clear their own caches/subscriptions on auth change.
 
+`changePassword` and `confirmEmailChange` clear the local session only when the
+server confirms the change (it revokes every session then) or when the outcome is
+unknown: a 5xx or a transport failure, where the change may have committed. A
+definite 4xx rejection, such as a wrong current password, a password that fails
+policy or an expired email-change link, keeps the local session. `logout` still
+clears it on every outcome.
+
 Migration: discard `session_changed`, clear session-specific caches, and issue a
 fresh read when appropriate. Never automatically retry a write: it may already
 have committed under the original identity. The guard does not cancel remote
@@ -131,8 +138,14 @@ terminal failure, exhausted retry budget, unsubscribe and explicit reset (the
 initial stopped snapshot has no reason). Notices include the attempt and exact
 string cursor. Recoverable errors report the next attempt; repeated empty
 sessions consume the retry budget even after handshakes. Delivery to a subscribed
-topic resets the budget. Terminal `PB_ERROR`/HTTP errors retain their code,
-including `cursor_expired` and `invalid_cursor`. Initial readiness still rejects.
+topic resets the budget, and so does a connected session that lasted at least
+`healthySession` (30 seconds by default), so the server closing a quiet stream at
+the end of its 30-minute lifetime never uses up the budget. `records(name).events()`
+follows the same rule and also resets its budget on each advancing cursor frame.
+Terminal `PB_ERROR`/HTTP errors (status 400, 401, 403, 410 or 413) retain their
+code, including `cursor_expired`, `invalid_cursor` and `request_too_large` (a
+subscription replacement body over 128 KiB), and stop retries. Initial readiness
+still rejects.
 
 Event callback throws and failed Futures report `RealtimeErrorSource.listener`
 with the original subscription/application topic, leaving other listeners and
@@ -143,12 +156,36 @@ If an observer changes lifecycle state synchronously, the new snapshot supersede
 any older snapshot still being delivered to other observers. Reset or stop from
 a reconnect notice skips the backoff even when cancellation precedes the wait.
 
-Unsubscribe/resubscribe preserves the numeric replay cursor. After expired history,
+Unsubscribe/resubscribe preserves the numeric replay cursor. The cursor belongs to
+the principal that received it: a token refresh for the same user (same
+`auth.record.id`) keeps it, while signing in as another user, signing out to a
+guest, or saving a token without a user record starts the next stream without
+`Last-Event-ID`. After expired history,
 `await client.realtime.resetCursor()` stops all subscriptions and discards the
 cursor; reconcile current data and subscribe again explicitly. Reset does not
 fetch a snapshot or recover expired events. Reconciliation with concurrent writes
 belongs to the application. Observers stay registered across reset. Repeated
 checkpoint IDs never suppress overlapping topic deliveries.
+
+## Generated record classes
+
+`pgbase schema types --lang dart --out lib/pgbase_types.dart` writes one class per collection, view and auth realm profile from the live schema (or from an exported document with `--schema FILE`). Record classes decode the exact JSON the SDK returns, and create classes encode their values with the server's wire types:
+
+```dart
+import 'pgbase_types.dart';
+
+final posts = client.records(PostsRecord.collection);
+final post = PostsRecord.fromJson(await posts.get(id));
+print(post.price.value); // ExactDecimal, never a double
+await posts.create(
+  PostsCreate(title: 'Hello', price: ExactDecimal('9.99')).toJson(),
+  'create-post-0001',
+);
+final profile = MembersProfile.fromJson(
+  await client.realm(MembersProfile.realm).profile());
+```
+
+`bigint` values are `BigInt`, `numeric` values `ExactDecimal`, timestamps `DateTime` and relations record IDs. Fields that are not required, and hidden fields, are nullable. A value of the wrong shape throws `PgBaseProtocolError`, and `raw` keeps the complete response, including `expand`. Optional create values left null are omitted from the request body. The generated file imports `package:pgbase/pgbase.dart` with the `pgb` prefix, so its helper names never clash with yours.
 
 ## Signup profiles
 
@@ -176,7 +213,10 @@ Redirect flows opt in with `oauthStart(..., requireCodeVerifier: true)` (also
 `oauthLink` and `oauthStartAndOpen`), keep `codeVerifier` across the redirect
 themselves, and pass it as `oauthComplete(..., codeVerifier: verifier)` or
 `oauthCompleteFromUri(..., codeVerifier: verifier)`. Servers before v0.5.0
-reject the opt-in with 400.
+reject the opt-in with 400. `oauthUnlink(provider)` removes a linked provider
+from the signed-in user, and `avatar()` returns that user's stored OAuth avatar
+bytes. The administrator client's `jobRuns(id, cursor:, limit:)` pages one job's
+run history newest first; the route is absent (404) when no job worker runs.
 
 Use the explicit auth realm to discover methods and refresh a session:
 

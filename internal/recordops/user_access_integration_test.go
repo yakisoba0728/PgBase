@@ -259,9 +259,8 @@ func TestUserAccessRelationsRequireVisibleTargets(t *testing.T) {
 	if _, err := f.records.Create(ctx, CreateRequest{Principal: f.first, RequestID: "owner-relation-source-own", Collection: "owner_sources", Input: map[string]json.RawMessage{"name": json.RawMessage(`"allowed"`), "target": json.RawMessage(`"` + ownID + `"`)}}); err != nil {
 		t.Fatalf("visible target relation=%v", err)
 	}
-	if _, err := f.records.Create(ctx, CreateRequest{Principal: f.first, RequestID: "owner-relation-source-foreign", Collection: "owner_sources", Input: map[string]json.RawMessage{"name": json.RawMessage(`"denied"`), "target": json.RawMessage(`"` + foreignID + `"`)}}); !errors.Is(err, query.ErrRecordNotFound) {
-		t.Fatalf("foreign target relation=%v", err)
-	}
+	_, err = f.records.Create(ctx, CreateRequest{Principal: f.first, RequestID: "owner-relation-source-foreign", Collection: "owner_sources", Input: map[string]json.RawMessage{"name": json.RawMessage(`"denied"`), "target": json.RawMessage(`"` + foreignID + `"`)}})
+	assertQueryValidation(t, err, "target", "relation_target_invalid")
 
 	// A source row that is visible to the caller must not disclose a raw
 	// relation ID when the target row is hidden by its own View policy.

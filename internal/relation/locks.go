@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"encoding/json"
 	"github.com/google/uuid"
@@ -242,23 +243,43 @@ func LockMutationCollections(ctx context.Context, tx pgx.Tx, collection schema.C
 	if tx == nil || collection.ID == uuid.Nil {
 		return ErrInvalidBinding
 	}
-	ids := map[uuid.UUID]struct{}{}
-	for _, field := range collection.Fields {
-		if field.Relation == nil {
-			continue
-		}
-		_, direct := input[field.Name]
-		_, appendValue := input[field.Name+"+"]
-		_, removeValue := input[field.Name+"-"]
-		if direct || appendValue || removeValue {
-			ids[collection.ID] = struct{}{}
-			ids[field.Relation.TargetCollectionID] = struct{}{}
-		}
-	}
-	for _, id := range sortedMapKeys(ids, sortUUIDs) {
+	for _, id := range sortedMapKeys(mutationCollectionIDs(collection, input), sortUUIDs) {
 		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", collectionAdvisoryKey(id)); err != nil {
 			return fmt.Errorf("lock relation mutation collections: %w", err)
 		}
 	}
 	return nil
+}
+
+// mutationCollectionIDs names the collections a patch input's relation fields
+// touch under any key spelling: the direct key, the prepend modifier "+field"
+// and the append and remove modifiers "field+" and "field-". The spellings
+// must match recordops.splitInputModifier; a spelling missed here would take
+// the collection locks only after the source row lock, inverting the order
+// every other relation writer and the delete graph use.
+func mutationCollectionIDs(collection schema.Collection, input map[string]json.RawMessage) map[uuid.UUID]struct{} {
+	touched := make(map[string]struct{}, len(input))
+	for key := range input {
+		name := key
+		if len(key) > 1 {
+			switch {
+			case strings.HasPrefix(key, "+"):
+				name = key[1:]
+			case strings.HasSuffix(key, "+"), strings.HasSuffix(key, "-"):
+				name = key[:len(key)-1]
+			}
+		}
+		touched[name] = struct{}{}
+	}
+	ids := map[uuid.UUID]struct{}{}
+	for _, field := range collection.Fields {
+		if field.Relation == nil {
+			continue
+		}
+		if _, ok := touched[field.Name]; ok {
+			ids[collection.ID] = struct{}{}
+			ids[field.Relation.TargetCollectionID] = struct{}{}
+		}
+	}
+	return ids
 }

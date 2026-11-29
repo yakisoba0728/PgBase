@@ -47,11 +47,15 @@ func TestDoctorJSONReportsInvalidConfigurationBeforeDatabaseOpen(t *testing.T) {
 	}
 	var report struct {
 		Findings []struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || len(report.Findings) != 1 || report.Findings[0].Code != "configuration_invalid" {
 		t.Fatalf("report=%q err=%v", stdout.String(), err)
+	}
+	if report.Findings[0].Message != "pgBase configuration is invalid: PGBASE_DATABASE_URL: is required" {
+		t.Fatalf("configuration_invalid message = %q, want the rejected variable", report.Findings[0].Message)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 const FormatVersion = 1
@@ -190,6 +191,11 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 			}
 		}
 	}
+	if mode := replacements["PGSSLMODE"]; (mode == "verify-ca" || mode == "verify-full") && replacements["PGSSLROOTCERT"] == "" {
+		if root := defaultSSLRootCert(mode); root != "" {
+			replacements["PGSSLROOTCERT"] = root
+		}
+	}
 	env := make([]string, 0, len(os.Environ())+len(replacements))
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
@@ -201,6 +207,29 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 		env = append(env, key+"="+value)
 	}
 	return postgresCommand{env: env, cleanup: cleanup}, nil
+}
+
+// defaultSSLRootCert mirrors pgx's trust-root resolution for a verifying
+// sslmode without sslrootcert, so pg_dump/pg_restore trust the same roots as
+// serve: an inherited PGSSLROOTCERT, then ~/.postgresql/root.crt (left for
+// libpq to find itself), then the system store. libpq 16+ understands
+// "system"; the runtime image points it at the Go TLS bundle via SSL_CERT_FILE.
+// libpq accepts "system" only with verify-full and rejects it for verify-ca
+// ("weak sslmode ... may not be used with sslrootcert=system"), so verify-ca
+// never falls back to it and keeps libpq's ~/.postgresql/root.crt default.
+func defaultSSLRootCert(mode string) string {
+	if inherited := os.Getenv("PGSSLROOTCERT"); inherited != "" {
+		return inherited
+	}
+	if mode != "verify-full" {
+		return ""
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if _, err := os.Stat(filepath.Join(home, ".postgresql", "root.crt")); err == nil {
+			return ""
+		}
+	}
+	return "system"
 }
 
 // The stock image bundles exact-major clients outside native PostgreSQL paths.
@@ -295,7 +324,7 @@ func Create(ctx context.Context, destination, databaseURL, files string) (result
 		return fmt.Errorf("pg_dump major %d does not match PostgreSQL major %d", dumpMajor, serverMajor)
 	}
 	parent := filepath.Dir(destination)
-	if err = os.MkdirAll(parent, 0700); err != nil {
+	if err = durablefile.MkdirAll(parent, 0700); err != nil {
 		return err
 	}
 	temporary, err := os.MkdirTemp(parent, ".pgbase-backup-")
@@ -315,6 +344,9 @@ func Create(ctx context.Context, destination, databaseURL, files string) (result
 	if err = run(ctx, dumpTool, []string{"--format=custom", "--no-owner", "--no-acl", "--schema=pgbase_meta", "--schema=app", "--schema=pgbase_relation", "--extension=*", "--file", dump}, command.env); err != nil {
 		return err
 	}
+	if err = syncExistingFile(dump); err != nil {
+		return err
+	}
 	databaseFile, err := checksum(ctx, dump, "database.dump")
 	if err != nil {
 		return err
@@ -325,22 +357,23 @@ func Create(ctx context.Context, destination, databaseURL, files string) (result
 		if err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			target := filepath.Join(temporary, "files", filepath.FromSlash(entry.Path))
-			if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-				return err
-			}
-			if err = copyRegular(ctx, filepath.Join(files, filepath.FromSlash(entry.Path)), target); err != nil {
-				return err
-			}
-		}
+	}
+	if err = copyTreeDurably(ctx, files, filepath.Join(temporary, "files"), entries); err != nil {
+		return err
 	}
 	manifest := Manifest{Format: FormatVersion, CreatedAt: time.Now().UTC(), PostgreSQLMajor: serverMajor, Database: databaseFile, Files: entries}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(temporary, "manifest.json"), append(encoded, '\n'), 0600); err != nil {
+	err = durablefile.WriteExclusive(filepath.Join(temporary, "manifest.json"), 0600, func(file *os.File) error {
+		_, writeErr := file.Write(append(encoded, '\n'))
+		return writeErr
+	}, func(_ string, writeErr error) error { return writeErr })
+	if err != nil {
+		return err
+	}
+	if err = syncPath(temporary); err != nil {
 		return err
 	}
 	if _, err = VerifyContext(ctx, temporary); err != nil {
@@ -353,7 +386,9 @@ func Create(ctx context.Context, destination, databaseURL, files string) (result
 		return err
 	}
 	complete = true
-	return nil
+	// A failure here leaves the published backup in place but not proven
+	// durable, like DurableRename's indeterminate publication.
+	return syncPath(parent)
 }
 
 func copyRegular(ctx context.Context, source, target string) (resultErr error) {
@@ -367,7 +402,64 @@ func copyRegular(ctx context.Context, source, target string) (resultErr error) {
 		return err
 	}
 	_, copyErr := io.Copy(out, contextReader{ctx: ctx, reader: in})
+	if copyErr == nil {
+		copyErr = syncFile(out)
+	}
 	return errors.Join(copyErr, out.Close())
+}
+
+// syncFile and syncPath are replaced by tests to observe or fail durability
+// steps. syncPath persists a directory's entries (a no-op on Windows).
+var syncFile = func(file *os.File) error { return file.Sync() }
+var syncPath = syncDirectory
+
+func syncExistingFile(path string) error {
+	file, err := os.OpenFile(path, syncOpenFlag, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncFile(file), file.Close())
+}
+
+// copyTreeDurably copies entries from source into the existing directory root
+// and syncs every copied file and every directory of the copy, deepest first
+// and root last. Renaming root afterwards then publishes durable bytes and
+// directory entries, so a database restored or recorded after the rename can
+// never commit ahead of the object files it references.
+func copyTreeDurably(ctx context.Context, source, root string, entries []File) error {
+	directories := map[string]struct{}{root: {}}
+	for _, entry := range entries {
+		target := filepath.Join(root, filepath.FromSlash(entry.Path))
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			return err
+		}
+		for directory := filepath.Dir(target); directory != root && directory != filepath.Dir(directory); directory = filepath.Dir(directory) {
+			directories[directory] = struct{}{}
+		}
+		if err := copyRegular(ctx, filepath.Join(source, filepath.FromSlash(entry.Path)), target); err != nil {
+			return err
+		}
+	}
+	ordered := make([]string, 0, len(directories))
+	for directory := range directories {
+		ordered = append(ordered, directory)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		di, dj := strings.Count(ordered[i], string(filepath.Separator)), strings.Count(ordered[j], string(filepath.Separator))
+		if di != dj {
+			return di > dj
+		}
+		return ordered[i] < ordered[j]
+	})
+	for _, directory := range ordered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := syncPath(directory); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Verify validates a backup using a non-cancelable background context.
@@ -514,7 +606,7 @@ func restore(ctx context.Context, directory, databaseURL, files string, execute 
 			return errors.New("restore file directory already exists")
 		}
 		parent := filepath.Dir(files)
-		if err = os.MkdirAll(parent, 0700); err != nil {
+		if err = durablefile.MkdirAll(parent, 0700); err != nil {
 			return err
 		}
 		staging, err := os.MkdirTemp(parent, ".pgbase-files-")
@@ -526,19 +618,18 @@ func restore(ctx context.Context, directory, databaseURL, files string, execute 
 				resultErr = errors.Join(resultErr, os.RemoveAll(staging))
 			}
 		}()
-		for _, entry := range manifest.Files {
-			target := filepath.Join(staging, filepath.FromSlash(entry.Path))
-			if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-				return err
-			}
-			if err = copyRegular(ctx, filepath.Join(directory, "files", filepath.FromSlash(entry.Path)), target); err != nil {
-				return err
-			}
+		// Every object byte and directory entry is durable before pg_restore
+		// can commit rows that reference them.
+		if err = copyTreeDurably(ctx, filepath.Join(directory, "files"), staging, manifest.Files); err != nil {
+			return err
 		}
 		if err = os.Rename(staging, files); err != nil {
 			return err
 		}
 		staging = ""
+		if err = syncPath(parent); err != nil {
+			return errors.Join(err, os.RemoveAll(files))
+		}
 	}
 	archive := filepath.Join(directory, "database.dump")
 	err = execute(ctx, restoreTool, []string{"--dbname", "", "--single-transaction", "--no-owner", "--no-acl", "--exit-on-error", archive}, command.env)

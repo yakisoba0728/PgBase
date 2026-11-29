@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/mailer"
 )
@@ -122,9 +123,11 @@ func (s *Service) RequestPasswordReset(ctx context.Context, email, clientAddress
 	if emailErr != nil {
 		return nil
 	}
-	s.resetQueue.Go(ctx, func(ctx context.Context) {
+	if !s.resetQueue.Go(ctx, func(ctx context.Context) {
 		s.issuePasswordReset(ctx, normalized, now)
-	})
+	}) {
+		s.mailMonitor.Dropped(ctx, "admin_password_reset")
+	}
 	return nil
 }
 
@@ -140,8 +143,10 @@ func (s *Service) WaitForQueuedMail(ctx context.Context) error {
 // issuePasswordReset runs in the reset mail queue and does nothing for an
 // address without an active administrator.
 func (s *Service) issuePasswordReset(ctx context.Context, normalized string, now time.Time) {
+	started := time.Now()
 	raw, err := GenerateToken()
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "admin_password_reset", mailer.StageIssue, uuid.Nil, err, started)
 		return
 	}
 	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
@@ -157,7 +162,13 @@ func (s *Service) issuePasswordReset(ctx context.Context, normalized string, now
 		}
 		return store.CreatePasswordReset(ctx, hashPasswordResetToken(s.tokenSecret, raw), administratorID, now.Add(s.resetTTL))
 	})
+	// An address without an active administrator sends nothing and reports
+	// nothing, exactly like the response the requester already received.
+	if errors.Is(err, ErrInvalidCredentials) {
+		return
+	}
 	if err != nil {
+		s.mailMonitor.Failed(ctx, "admin_password_reset", mailer.StageIssue, uuid.Nil, err, started)
 		return
 	}
 	message := mailer.Message{
@@ -165,7 +176,18 @@ func (s *Service) issuePasswordReset(ctx context.Context, normalized string, now
 		Text: s.resetBaseURL + "/admin/reset-password#token=" + url.QueryEscape(raw),
 	}
 	// The credential remains bounded by expiry and cleanup if delivery fails.
-	_ = s.resetMailer.Send(ctx, message)
+	if err := s.resetMailer.Send(ctx, message); err != nil {
+		s.mailMonitor.Failed(ctx, "admin_password_reset", mailer.StageSend, uuid.Nil, err, started)
+		return
+	}
+	s.mailMonitor.Sent(ctx, started)
+}
+
+// ConfigureMailMonitor reports queued password reset mail that fails or is
+// dropped. Call it before serving requests.
+func (s *Service) ConfigureMailMonitor(monitor *mailer.Monitor) {
+	s.mailMonitor = monitor
+	s.resetQueue.OnPanic(monitor.Panicked)
 }
 
 func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, password string) error {

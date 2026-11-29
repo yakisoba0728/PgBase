@@ -121,6 +121,177 @@ void main() {
     }
   });
 
+  test('public record scope uses the anonymous routes without the bearer', () async {
+    final requests = <http.Request>[];
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient((request) async {
+        requests.add(request);
+        final body = request.url.path.endsWith('/batch')
+            ? '{"results":[]}'
+            : request.method == 'GET' && request.url.path.endsWith('/records')
+            ? '{"items":[]}'
+            : '{"id":"p1"}';
+        return http.Response(
+          body,
+          200,
+          headers: const {
+            'content-type': 'application/json',
+            'etag': '"pgb1.e"',
+          },
+        );
+      }),
+      auth: AuthStore(initialToken: 'user-token'),
+    );
+    final posts = client.records('posts', scope: RecordScope.public);
+    await posts.list();
+    await posts.get('p1', expand: 'author');
+    await posts.create(JsonObject({}), 'idempotency-key-0001');
+    await client.batch(const [], scope: RecordScope.public);
+    await client.batchMultipart(
+      JsonObject({'requests': JsonArray(const [])}),
+      {
+        'cover': UploadSource(
+          open: () => Stream.value(utf8.encode('x')),
+          length: 1,
+          filename: 'cover.png',
+        ),
+      },
+      scope: RecordScope.public,
+    );
+    expect(requests.map((request) => '${request.method} ${request.url.path}'), [
+      'GET /api/v1/public/collections/posts/records',
+      'GET /api/v1/public/collections/posts/records/p1',
+      'POST /api/v1/public/collections/posts/records',
+      'POST /api/v1/public/collections/batch',
+      'POST /api/v1/public/collections/batch',
+    ]);
+    for (final request in requests) {
+      expect(request.headers.containsKey('authorization'), isFalse);
+    }
+    final multipart = requests.last.body;
+    expect(
+      multipart.indexOf('name="requests"'),
+      lessThan(multipart.indexOf('name="cover"')),
+    );
+
+    requests.clear();
+    await client.records('posts').list();
+    await client.batch(const []);
+    expect(requests.map((request) => request.url.path), [
+      '/api/v1/user/collections/posts/records',
+      '/api/v1/user/collections/batch',
+    ]);
+    for (final request in requests) {
+      expect(request.headers['authorization'], 'Bearer user-token');
+    }
+    await expectLater(
+      posts.events().toList(),
+      throwsA(
+        isA<PgBaseProtocolError>().having(
+          (error) => error.code,
+          'code',
+          'unsupported_record_scope',
+        ),
+      ),
+    );
+  });
+
+  test('OAuth unlink, avatar and job run history reach their routes', () async {
+    final requests = <http.Request>[];
+    Future<http.Response> handler(http.Request request) async {
+      requests.add(request);
+      if (request.url.path == '/api/v1/auth/avatar') {
+        return http.Response.bytes(
+          [137, 80, 78, 71],
+          200,
+          headers: const {'content-type': 'image/png'},
+        );
+      }
+      if (request.url.path.endsWith('/runs')) {
+        return http.Response(
+          '{"items":[],"retention":{"maximumRuns":100,"maximumAgeSeconds":60}}',
+          200,
+          headers: const {'content-type': 'application/json'},
+        );
+      }
+      return http.Response('', 204);
+    }
+
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient(handler),
+      auth: AuthStore(initialToken: 'user-token'),
+    );
+    await client.oauthUnlink('google/workspace');
+    expect(await client.avatar(), [137, 80, 78, 71]);
+    final admin = PgBaseAdminClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient(handler),
+    );
+    final page = await admin.jobRuns('job-1', cursor: 'next', limit: 5);
+    expect(page['retention'], isA<JsonObject>());
+    expect(requests.map((request) => '${request.method} ${request.url}'), [
+      'DELETE http://pgbase.test/api/v1/auth/oauth/providers/google%2Fworkspace',
+      'GET http://pgbase.test/api/v1/auth/avatar',
+      'GET http://pgbase.test/api/admin/jobs/job-1/runs?limit=5&cursor=next',
+    ]);
+    expect(requests[0].headers['authorization'], 'Bearer user-token');
+    expect(requests[1].headers['authorization'], 'Bearer user-token');
+  });
+
+  test('single-record reads send expand with the projection', () async {
+    final urls = <Uri>[];
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: MockClient((request) async {
+        urls.add(request.url);
+        return http.Response(
+          '{"id":"note-1"}',
+          200,
+          headers: const {'content-type': 'application/json', 'etag': '"e"'},
+        );
+      }),
+    );
+    final notes = client.records('notes');
+    await notes.get('note-1', fields: 'id,title', expand: 'author');
+    await notes.getWithEtag('note-1', expand: 'author,tags');
+    await notes.get('note-1');
+    expect(urls[0].queryParameters, {'expand': 'author', 'fields': 'id,title'});
+    expect(urls[1].queryParameters, {'expand': 'author,tags'});
+    expect(urls[2].queryParameters, isEmpty);
+  });
+
+  test('rejected password and email changes keep the local session', () async {
+    final operations = <Future<void> Function(PgBaseClient)>[
+      (client) => client.changePassword('wrong', 'replacement'),
+      (client) => client.confirmEmailChange('expired'),
+    ];
+    for (final operation in operations) {
+      for (final status in [400, 401, 403, 409, 429, 503]) {
+        final client = PgBaseClient(
+          Uri.parse('http://pgbase.test'),
+          httpClient: MockClient(
+            (_) async => http.Response(
+              '{"error":{"code":"rejected"}}',
+              status,
+              headers: const {'content-type': 'application/json'},
+            ),
+          ),
+          auth: AuthStore(initialToken: 'kept'),
+        );
+        await expectLater(
+          operation(client),
+          throwsA(
+            isA<PgBaseError>().having((error) => error.status, 'status', status),
+          ),
+        );
+        // A 5xx leaves the outcome unknown, so the session is dropped.
+        expect(client.auth.token, status >= 500 ? isNull : 'kept');
+      }
+    }
+  });
+
   test(
     'record reads cancel duplicates through body consumption, including query',
     () async {

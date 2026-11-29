@@ -4,12 +4,15 @@ export class AdminAPIError extends Error {
     code;
     details;
     retryAfter;
-    constructor(status, code, details = {}, retryAfter) {
+    requestId;
+    /** `requestId` is the server's request ID (error envelope or `X-Request-ID`), for matching the server request log. */
+    constructor(status, code, details = {}, retryAfter, requestId) {
         super(code);
         this.status = status;
         this.code = code;
         this.details = details;
         this.retryAfter = retryAfter;
+        this.requestId = requestId;
         this.name = "AdminAPIError";
     }
 }
@@ -128,6 +131,8 @@ export class PgBaseAdminClient {
     operation(id, signal) { return this.request(`/api/admin/schema-operations/${encodeURIComponent(id)}`, {}, signal); }
     exportSchema(signal) { return this.request("/api/admin/schema/export", {}, signal); }
     exportSchemaJSON(signal) { return this.requestText("/api/admin/schema/export", {}, signal); }
+    /** Record and profile type declarations for the live schema, as `pgbase schema types` writes them. */
+    schemaTypes(language = "ts", signal) { return this.requestText(`/api/admin/schema/types?lang=${language}`, {}, signal); }
     async previewSchemaImport(document, signal) {
         return this.previewSchemaImportJSON(JSON.stringify(document), signal);
     }
@@ -160,6 +165,18 @@ export class PgBaseAdminClient {
     jobs(signal) { return this.request("/api/admin/jobs", {}, signal); }
     configureJob(id, schedule, enabled, signal, timezone) { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ schedule, enabled, ...(timezone === undefined ? {} : { timezone }) }) }, signal); }
     queueJob(id, signal) { return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/run`, { method: "POST" }, signal); }
+    /**
+     * One job's runs, newest first; pass the previous page's `nextCursor` as
+     * `cursor`. The route is absent (404) when the process runs no job worker.
+     */
+    jobRuns(id, options = {}, signal) {
+        const query = new URLSearchParams();
+        if (options.limit !== undefined)
+            query.set("limit", String(options.limit));
+        if (options.cursor !== undefined)
+            query.set("cursor", options.cursor);
+        return this.request(`/api/admin/jobs/${encodeURIComponent(id)}/runs${query.size ? `?${query}` : ""}`, {}, signal);
+    }
     fileStorageSettings(signal) { return this.request("/api/admin/storage/files", {}, signal); }
     updateFileStorage(input, signal) { return this.request("/api/admin/storage/files", { method: "PUT", body: JSON.stringify(input) }, signal); }
     async testFileStorage(signal) { await this.request("/api/admin/storage/files/test", { method: "POST" }, signal); }
@@ -266,7 +283,8 @@ export class PgBaseAdminClient {
                 this.#generation++;
             }
             const data = body;
-            throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined);
+            const requestId = typeof data?.error?.requestId === "string" && data.error.requestId ? data.error.requestId : response.headers.get("X-Request-ID") ?? undefined;
+            throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined, requestId);
         }
         return body;
     }

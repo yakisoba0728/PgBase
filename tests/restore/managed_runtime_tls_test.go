@@ -52,7 +52,14 @@ func TestStockImageBackupToolsVerifyTLS(t *testing.T) {
 	}
 	command := func(tool, host, ca, database string, arguments ...string) (string, error) {
 
-		args := []string{"run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16777216,mode=1777", "--network", network, "--volume", directory + ":/tls:ro", "--volume", output + ":/backup", "--env", "PGHOST=" + host, "--env", "PGPORT=5432", "--env", "PGUSER=" + databaseUser, "--env", "PGPASSWORD=runtime-local-only", "--env", "PGDATABASE=" + database, "--env", "PGSSLMODE=verify-full", "--env", "PGSSLROOTCERT=/tls/" + ca, "--entrypoint", "/opt/pgbase/postgresql/18/bin/" + tool, image}
+		root := []string{"--env", "PGSSLROOTCERT=/tls/" + ca}
+		if ca == "system" {
+			// pgbase maps verify-full without sslrootcert to the system store,
+			// which the image's libpq reads from SSL_CERT_FILE.
+			root = []string{"--env", "PGSSLROOTCERT=system", "--env", "SSL_CERT_FILE=/tls/ca.crt"}
+		}
+		args := append([]string{"run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16777216,mode=1777", "--network", network, "--volume", directory + ":/tls:ro", "--volume", output + ":/backup", "--env", "PGHOST=" + host, "--env", "PGPORT=5432", "--env", "PGUSER=" + databaseUser, "--env", "PGPASSWORD=runtime-local-only", "--env", "PGDATABASE=" + database, "--env", "PGSSLMODE=verify-full"}, root...)
+		args = append(args, "--entrypoint", "/opt/pgbase/postgresql/18/bin/"+tool, image)
 		return dockerRun(ctx, time.Minute, append(args, arguments...)...)
 	}
 	for _, test := range []struct{ host, ca, reason string }{{"postgres", "wrong-ca.crt", "certificate verify failed"}, {"wronghost", "ca.crt", "does not match host name"}} {
@@ -63,6 +70,12 @@ func TestStockImageBackupToolsVerifyTLS(t *testing.T) {
 	}
 	if out, err := command("pg_dump", "postgres", "ca.crt", sourceDatabase, "--format=custom", "--no-owner", "--no-acl", "--schema=app", "--file=/backup/database.dump"); err != nil {
 		t.Fatalf("verified TLS pg_dump: %v %s", err, out)
+	}
+	if out, err := command("pg_dump", "postgres", "system", sourceDatabase, "--format=custom", "--schema=app", "--file=/backup/system.dump"); err != nil {
+		t.Fatalf("verified TLS pg_dump through the system trust store: %v %s", err, out)
+	}
+	if out, err := command("pg_dump", "wronghost", "system", sourceDatabase, "--format=custom", "--schema=app", "--file=/backup/rejected.dump"); err == nil || !strings.Contains(out, "does not match host name") {
+		t.Fatalf("system trust store skipped hostname verification: %v %s", err, out)
 	}
 	if out, err := command("pg_restore", "postgres", "ca.crt", restoredDatabase, "--dbname=", "--single-transaction", "--no-owner", "--no-acl", "--exit-on-error", "/backup/database.dump"); err != nil {
 		t.Fatalf("verified TLS pg_restore: %v %s", err, out)

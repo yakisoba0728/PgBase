@@ -350,7 +350,19 @@ func (s *Service) upload(ctx context.Context, principal identity.Subject, input 
 	}
 	if len(thumbnail) != 0 {
 		file.ThumbnailKey = "thumbnails/" + uuid.NewString()
-		if err := s.objects.Put(ctx, file.ThumbnailKey, bytes.NewReader(thumbnail)); err != nil {
+		// Record the key on the pending row before writing it, as the original
+		// object's key already is. SweepPending, failUpload and a record or
+		// field deletion then always find the thumbnail, even if this process
+		// dies between the Put and the ready transaction.
+		tag, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.record_files SET thumbnail_object_key=$2 WHERE id=$1 AND status='pending'`, file.ID, file.ThumbnailKey)
+		if err == nil && tag.RowsAffected() != 1 {
+			err = ErrNotFound
+		}
+		if err != nil {
+			s.failUpload(context.WithoutCancel(ctx), file)
+			return File{}, err
+		}
+		if err := putObject(ctx, s.objects, file.ThumbnailKey, bytes.NewReader(thumbnail), int64(len(thumbnail))); err != nil {
 			s.failUpload(context.WithoutCancel(ctx), file)
 			return File{}, err
 		}
@@ -739,6 +751,7 @@ type countingReader struct {
 	maximum int64
 	count   int64
 	err     error
+	eof     bool
 }
 
 func (r *countingReader) Read(buffer []byte) (int, error) {
@@ -752,6 +765,9 @@ func (r *countingReader) Read(buffer []byte) (int, error) {
 	}
 	n, err := r.reader.Read(buffer)
 	r.count += int64(n)
+	if errors.Is(err, io.EOF) {
+		r.eof = true
+	}
 	if r.count > r.maximum {
 		r.err = ErrTooLarge
 		return n, r.err

@@ -130,7 +130,9 @@ func pocketBaseBlankStored(kind FieldType, value string) bool {
 }
 
 func validateExistingFiles(ctx context.Context, tx pgx.Tx, collectionID uuid.UUID, oldName string, field Field) error {
-	rows, err := tx.Query(ctx, `select record_id,size_bytes,content_type from pgbase_meta.record_files where collection_id=$1 and field_name=$2 and status='ready' order by record_id`, collectionID, oldName)
+	// An auth collection's user files are owned by its realm (auth_collection_id),
+	// and the realm takes the field's new options too, so they are checked alike.
+	rows, err := tx.Query(ctx, `select coalesce(f.record_id,f.auth_user_id),f.size_bytes,f.content_type from pgbase_meta.record_files f where f.field_name=$2 and f.status='ready' and (f.collection_id=$1 or f.auth_collection_id=(select a.id from pgbase_meta.auth_collections a join pgbase_meta.collections c on c.name=a.name and c.collection_type='auth' where c.id=$1)) order by 1`, collectionID, oldName)
 	if err != nil {
 		return err
 	}
