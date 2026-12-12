@@ -349,6 +349,17 @@ func (c *extensionHostPolicy) safePath(name string, allowMissing bool) (string, 
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errors.New("symlink escapes filesystem root")
 	}
+	if check != path {
+		// EvalSymlinks can leave a Windows junction as the last component.
+		// The existing ancestor of a new file must resolve to a directory.
+		info, err := os.Lstat(real)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", errors.New("filesystem parent is not a directory")
+		}
+	}
 	return path, nil
 }
 func (c *extensionHostPolicy) glob(raw json.RawMessage) (json.RawMessage, error) {
@@ -358,11 +369,19 @@ func (c *extensionHostPolicy) glob(raw json.RawMessage) (json.RawMessage, error)
 	if err := decodeExtensionInput(raw, &q); err != nil {
 		return nil, err
 	}
-	pattern, err := c.safePath(q.Path, true)
+	// A wildcard is not a valid Windows filename. Check the literal prefix
+	// before expansion, then resolve every match under the root below.
+	pattern := filepath.Clean(q.Path)
+	prefix, suffix := pattern, ""
+	if meta := strings.IndexAny(pattern, "*?["); meta >= 0 {
+		prefix, _ = filepath.Split(pattern[:meta])
+		suffix = pattern[len(prefix):]
+	}
+	base, err := c.safePath(prefix, true)
 	if err != nil {
 		return nil, err
 	}
-	values, err := filepath.Glob(pattern)
+	values, err := filepath.Glob(filepath.Join(base, suffix))
 	if err != nil {
 		return nil, err
 	}

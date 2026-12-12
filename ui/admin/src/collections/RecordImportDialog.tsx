@@ -76,7 +76,7 @@ interface Loaded {
 }
 
 /** The toolbar's "Import JSON" action: picks a records export and opens its preview. */
-export function RecordImport({ collection, disabled }: { collection: Collection; disabled?: boolean }) {
+export function RecordImportDialog({ collection, disabled }: { collection: Collection; disabled?: boolean }) {
   const t = useT();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [busy, setBusy] = useState(false);

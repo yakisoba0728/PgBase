@@ -209,8 +209,11 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
-      - name: Test native Windows self-update and CLI integration
-        run: go test -count=1 ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup
+      - name: Test Windows self-update, CLI, file handling and extensions
+        run: >-
+          go test -count=1
+          ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup
+          ./internal/config ./internal/publicsite ./internal/usermigrate ./internal/jsvm ./pgbase ./tools/devmail
 
   integration:
     name: PostgreSQL integration / ${{ matrix.postgres.version }}${{ matrix.postgres.shard && format(' / {0}', matrix.postgres.shard) || '' }}

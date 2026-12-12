@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,12 +212,12 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 
 // defaultSSLRootCert mirrors pgx's trust-root resolution for a verifying
 // sslmode without sslrootcert, so pg_dump/pg_restore trust the same roots as
-// serve: an inherited PGSSLROOTCERT, then ~/.postgresql/root.crt (left for
-// libpq to find itself), then the system store. libpq 16+ understands
+// serve: an inherited PGSSLROOTCERT, then the platform's default root.crt
+// (left for libpq to find itself), then the system store. libpq 16+ understands
 // "system"; the runtime image points it at the Go TLS bundle via SSL_CERT_FILE.
 // libpq accepts "system" only with verify-full and rejects it for verify-ca
 // ("weak sslmode ... may not be used with sslrootcert=system"), so verify-ca
-// never falls back to it and keeps libpq's ~/.postgresql/root.crt default.
+// never falls back to it and keeps libpq's default.
 func defaultSSLRootCert(mode string) string {
 	if inherited := os.Getenv("PGSSLROOTCERT"); inherited != "" {
 		return inherited
@@ -224,8 +225,16 @@ func defaultSSLRootCert(mode string) string {
 	if mode != "verify-full" {
 		return ""
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		if _, err := os.Stat(filepath.Join(home, ".postgresql", "root.crt")); err == nil {
+	var certDir string
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			certDir = filepath.Join(appData, "postgresql")
+		}
+	} else if home, err := os.UserHomeDir(); err == nil {
+		certDir = filepath.Join(home, ".postgresql")
+	}
+	if certDir != "" {
+		if _, err := os.Stat(filepath.Join(certDir, "root.crt")); err == nil {
 			return ""
 		}
 	}

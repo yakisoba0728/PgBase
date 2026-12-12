@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 	"github.com/yakisoba0728/PgBase/internal/schema"
 )
 
@@ -242,7 +243,7 @@ func (r *AutoRecorder) materialize(filename string, source []byte) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := os.Link(temporaryPath, path); err != nil {
+	if err := durablefile.PublishExclusive(temporaryPath, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			existing, readErr := os.ReadFile(path)
 			if readErr == nil && bytes.Equal(existing, source) {
@@ -251,16 +252,7 @@ func (r *AutoRecorder) materialize(filename string, source []byte) error {
 		}
 		return fmt.Errorf("publish automatic user migration source: %w", err)
 	}
-	directory, err := os.Open(r.directory)
-	if err != nil {
-		return err
-	}
-	err = directory.Sync()
-	closeErr := directory.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return nil
 }
 
 func boundedSourceError(err error) string {

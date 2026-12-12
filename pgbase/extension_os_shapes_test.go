@@ -13,9 +13,6 @@ import (
 )
 
 func TestPocketBaseOSShapesUseRootedRealHostEffects(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("echo fixture unavailable")
-	}
 	root, bundleDir := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "input.bin"), []byte{0, 1, 127, 128, 255}, 0600); err != nil {
 		t.Fatal(err)
@@ -23,11 +20,13 @@ func TestPocketBaseOSShapesUseRootedRealHostEffects(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "folder"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("input.bin", filepath.Join(root, "link")); err != nil {
+	if runtime.GOOS == "windows" {
+		extensionDirectoryLink(t, root, "link", "folder")
+	} else if err := os.Symlink("input.bin", filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
 	manifest := `{"format":"pgbase.scripts/v1","routes":[{"method":"GET","pattern":"/os","access":"public","handler":{"module":"route.js","export":"run"},"capabilities":["os"]}]}`
-	source := `exports.run=()=>{const info=$os.stat("input.bin"),entries=$os.readDir("."),cmd=$os.cmd("echo","deferred"),before=$os.readFile("input.bin"),output=cmd.output(),root=$os.openRoot(".");const nested=root.fs().readFile("input.bin");root.close();let closed=false;try{root.fs().stat("input.bin")}catch(e){closed=true}return {regular:entries.find(e=>e.name()==="input.bin").isFile(),directory:entries.find(e=>e.name()==="folder").isFile(),symlink:entries.find(e=>e.name()==="link").isFile(),name:info.name(),size:info.size(),dir:info.isDir(),entry:entries[0].name(),bytes:Array.from(before),nested:Array.from(nested),command:Array.from(output),isCommand:cmd instanceof Command,temp:$os.tempDir(),closed}}`
+	source := `exports.run=()=>{const info=$os.stat("input.bin"),entries=$os.readDir("."),cmd=$os.cmd("echo","-test.run=^TestExtensionEcho$","deferred"),before=$os.readFile("input.bin"),output=cmd.output(),root=$os.openRoot(".");const nested=root.fs().readFile("input.bin");root.close();let closed=false;try{root.fs().stat("input.bin")}catch(e){closed=true}return {regular:entries.find(e=>e.name()==="input.bin").isFile(),directory:entries.find(e=>e.name()==="folder").isFile(),symlink:entries.find(e=>e.name()==="link").isFile(),name:info.name(),size:info.size(),dir:info.isDir(),entry:entries[0].name(),bytes:Array.from(before),nested:Array.from(nested),command:Array.from(output),isCommand:cmd instanceof Command,temp:$os.tempDir(),closed}}`
 	for name, data := range map[string]string{"pgbase.scripts.json": manifest, "route.js": source} {
 		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
@@ -42,7 +41,7 @@ func TestPocketBaseOSShapesUseRootedRealHostEffects(t *testing.T) {
 		t.Fatalf("%v unwrap=%v", err, errors.Unwrap(err))
 	}
 	t.Cleanup(func() { _ = engine.Close(context.Background()) })
-	options, err := (PocketBaseCompatibilityOptions{FilesystemRoot: root, Commands: map[string]string{"echo": "/bin/echo"}}).normalized()
+	options, err := (PocketBaseCompatibilityOptions{FilesystemRoot: root, Commands: map[string]string{"echo": extensionTestExecutable(t)}}).normalized()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,14 +59,17 @@ func TestPocketBaseOSShapesUseRootedRealHostEffects(t *testing.T) {
 }
 
 func TestPocketBaseOSRejectsUnlistedCommandAndCancelledInvocation(t *testing.T) {
-	options, _ := (PocketBaseCompatibilityOptions{FilesystemRoot: t.TempDir(), Commands: map[string]string{"echo": "/bin/echo"}}).normalized()
+	options, err := (PocketBaseCompatibilityOptions{FilesystemRoot: t.TempDir(), Commands: map[string]string{"echo": extensionTestExecutable(t)}}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
 	adapter := newExtensionHostPolicy(options)
 	if _, err := adapter.call(t.Context(), "os.cmd", []byte(`{"name":"sh","args":["-c","exit 0"]}`)); err == nil {
 		t.Fatal("unlisted command executed")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	raw, err := adapter.call(ctx, "os.cmd", []byte(`{"name":"echo","args":["cancelled"]}`))
+	raw, err := adapter.call(ctx, "os.cmd", []byte(`{"name":"echo","args":["-test.run=^TestExtensionEcho$","cancelled"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

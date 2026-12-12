@@ -140,6 +140,10 @@ func (inbox *mailInbox) receive(connection net.Conn) {
 	}
 }
 
+func isMessageFile(entry os.DirEntry) bool {
+	return !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 && strings.HasSuffix(entry.Name(), ".txt")
+}
+
 func (inbox *mailInbox) save(message string) error {
 	inbox.mu.Lock()
 	defer inbox.mu.Unlock()
@@ -157,7 +161,7 @@ func (inbox *mailInbox) save(message string) error {
 	}
 	var names []string
 	for _, entry := range entries {
-		if !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 && strings.HasSuffix(entry.Name(), ".txt") {
+		if isMessageFile(entry) {
 			names = append(names, entry.Name())
 		}
 	}
@@ -190,7 +194,7 @@ func (inbox *mailInbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		messages := make([]string, 0, len(entries))
 		for index := len(entries) - 1; index >= 0; index-- {
 			entry := entries[index]
-			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(entry.Name(), ".txt") {
+			if !isMessageFile(entry) {
 				continue
 			}
 			body, err := os.ReadFile(filepath.Join(inbox.directory, entry.Name()))

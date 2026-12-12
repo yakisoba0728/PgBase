@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -636,7 +637,9 @@ func resolveModulePath(base, requested string) string {
 	if !strings.HasPrefix(requested, "./") && !strings.HasPrefix(requested, "../") {
 		return virtualRoot + "/__invalid__"
 	}
-	cleaned := path.Clean(path.Join(base, requested))
+	// goja_nodejs derives the parent with filepath.Dir. Only that host path
+	// needs conversion; module specifiers always use forward slashes.
+	cleaned := path.Join(filepath.ToSlash(base), requested)
 	if cleaned == virtualRoot || strings.HasPrefix(cleaned, virtualRoot+"/") {
 		return cleaned
 	}

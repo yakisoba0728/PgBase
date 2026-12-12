@@ -98,7 +98,8 @@ exports.create = function(input) {
   const record = pgbase.records.create({collection:"tasks", input:{amount:pgbase.exact(input.amount)}});
   return helper.response(record, calls);
 };`)
-	writeFile(t, directory, "lib/helper.js", `exports.response = (record, calls) => ({record, calls});`)
+	writeFile(t, directory, "lib/helper.js", `exports.response = require("./response").wrap;`)
+	writeFile(t, directory, "lib/response.js", `exports.wrap = (record, calls) => ({record, calls});`)
 	bundle, err := jsvm.LoadBundle(directory)
 	if err != nil {
 		t.Fatal(err)

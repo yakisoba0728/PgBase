@@ -3,10 +3,37 @@ package main
 import (
 	"bytes"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestPlatformSkipsStayOnTheDeclaredOS(t *testing.T) {
+	path := filepath.Join("..", "..", "tests", "go-test-skip-allowlist.tsv")
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			list, err := readAllowlist(path, goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := strings.NewReader(`{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/schema","Test":"FuzzRelationNameDeterminismAndLimits/invalid_utf8"}
+{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/backup","Test":"TestSafeTreeRejectsSymlinks"}
+{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/backup","Test":"TestSafeTreeRejectsSymlinksOther"}`)
+			got, err := unexpectedSkips(stream, io.Discard, list)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if goos == "windows" {
+				want = 1
+			}
+			if len(got) != want || !strings.HasSuffix(got[len(got)-1], "\tTestSafeTreeRejectsSymlinksOther") {
+				t.Fatalf("unexpected skips on %s: %v", goos, got)
+			}
+		})
+	}
+}
 
 func mustPattern(t *testing.T, expression string) *regexp.Regexp {
 	t.Helper()

@@ -18,6 +18,15 @@ func Rename(source, destination string) error {
 	return SyncDirectory(filepath.Dir(destination))
 }
 
+// PublishExclusive publishes a synced temporary file without replacing an
+// existing destination. The caller must clean up the temporary name if left.
+func PublishExclusive(source, destination string) error {
+	if err := os.Link(source, destination); err != nil {
+		return err
+	}
+	return SyncDirectory(filepath.Dir(destination))
+}
+
 // SyncDirectory persists changes to directory entries.
 func SyncDirectory(path string) error {
 	directory, err := os.Open(path)

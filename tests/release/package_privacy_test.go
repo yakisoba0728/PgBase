@@ -2,10 +2,11 @@ package release
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 func TestPackagePrivacyGateFailsClosed(t *testing.T) {
@@ -30,9 +31,9 @@ printf '%s' "$MOCK_STATUS"
 	}
 	script := filepath.Join(repositoryRoot(t), "scripts", "support", "validate-private-package.sh")
 	run := func(mode, status, body string) error {
-		cmd := exec.Command(script, mode, "yakisoba0728", "PgBase", filepath.Join(temporary, mode+"-evidence.json"))
+		cmd := testsupport.BashCommand(script, mode, "yakisoba0728", "PgBase", filepath.Join(temporary, mode+"-evidence.json"))
 		cmd.Env = append(os.Environ(),
-			"PATH="+temporary+":"+os.Getenv("PATH"),
+			testsupport.BashTestBin(temporary),
 			"GH_TOKEN="+strings.Repeat("super-secret", 7000),
 			"MOCK_STATUS="+status,
 			"MOCK_BODY="+body,

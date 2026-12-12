@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -34,7 +35,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	allowlist, err := readAllowlist(*allowlistPath)
+	allowlist, err := readAllowlist(*allowlistPath, runtime.GOOS)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "testskip: %v\n", err)
 		os.Exit(2)
@@ -53,7 +54,7 @@ func main() {
 	}
 }
 
-func readAllowlist(path string) ([]allowlistedSkip, error) {
+func readAllowlist(path, goos string) ([]allowlistedSkip, error) {
 	contents, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read allowlist: %w", err)
@@ -67,12 +68,18 @@ func readAllowlist(path string) ([]allowlistedSkip, error) {
 			continue
 		}
 		fields := strings.Split(line, "\t")
+		if len(fields) > 4 {
+			return nil, fmt.Errorf("allowlist line %d has unexpected columns", lineNumber)
+		}
 		if len(fields) < 2 || strings.TrimSpace(fields[0]) == "" || strings.TrimSpace(fields[1]) == "" {
 			return nil, fmt.Errorf("allowlist line %d must contain package and test regexp separated by a tab", lineNumber)
 		}
 		pattern, err := regexp.Compile(strings.TrimSpace(fields[1]))
 		if err != nil {
 			return nil, fmt.Errorf("allowlist line %d test regexp: %w", lineNumber, err)
+		}
+		if len(fields) == 4 && strings.TrimSpace(fields[3]) != goos {
+			continue
 		}
 		result = append(result, allowlistedSkip{
 			packagePath: strings.TrimSpace(fields[0]),

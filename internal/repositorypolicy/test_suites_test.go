@@ -3,11 +3,12 @@ package repositorypolicy
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 func TestIntegrationSuiteRejectsMissingAdminURLBeforeInvokingGo(t *testing.T) {
@@ -19,7 +20,7 @@ func TestIntegrationSuiteRejectsMissingAdminURLBeforeInvokingGo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command := exec.Command("bash", filepath.Join(root, "scripts", "test-go-integration.sh"))
+	command := testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(withoutEnvironment(os.Environ(), "PGBASE_TEST_ADMIN_URL"),
 		"PATH="+fakeBin,
 		"PGBASE_FAKE_GO_MARKER="+marker,
@@ -46,7 +47,7 @@ func TestIntegrationSuiteAcceptsOnlyPackagePathsFromItsEnvironment(t *testing.T)
 		t.Fatal(err)
 	}
 
-	command := exec.Command("bash", filepath.Join(root, "scripts", "test-go-integration.sh"))
+	command := testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(os.Environ(),
 		"PATH="+fakeBin,
 		"PGBASE_FAKE_GO_MARKER="+marker,
@@ -68,7 +69,7 @@ func TestIntegrationSuiteAcceptsOnlyPackagePathsFromItsEnvironment(t *testing.T)
 		t.Fatalf("Go test invocation does not use selected packages: %q", arguments)
 	}
 
-	command = exec.Command("bash", filepath.Join(root, "scripts", "test-go-integration.sh"))
+	command = testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(os.Environ(),
 		"PATH="+fakeBin,
 		"PGBASE_TEST_ADMIN_URL=postgres://test",
@@ -97,9 +98,9 @@ exit 99
 		t.Fatal(err)
 	}
 	shardMarker := filepath.Join(t.TempDir(), "go-arguments")
-	command = exec.Command("bash", filepath.Join(root, "scripts", "test-go-integration.sh"))
+	command = testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(os.Environ(),
-		"PATH="+fakeBin+":/usr/bin:/bin",
+		testsupport.BashTestBin(fakeBin),
 		"PGBASE_FAKE_GO_MARKER="+shardMarker,
 		"PGBASE_TEST_ADMIN_URL=postgres://test",
 		"PGBASE_INTEGRATION_PACKAGES=",

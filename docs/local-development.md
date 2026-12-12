@@ -20,3 +20,11 @@ Do not run two copies on the same ports. If a port is already occupied, stop the
 To change the admin UI, use `npm ci`, `npm run dev` in `ui/admin`; run `npm run build` to refresh the embedded production assets before rebuilding PgBase. The SDK and browser example are under `sdk/typescript` and `examples`. The CORS origin of the local example is `http://127.0.0.1:5173`.
 
 This setup has no public domain, TLS termination, cloud deployment, real OAuth client credentials, or production email delivery. Use locally configured mock providers to develop OAuth flows. Jobs and Go mutation hooks are configured through the embedding API; see [local jobs](local-jobs.md).
+
+## Running the unit tests
+
+Run `scripts/test-go-unit.sh -count=1` from the repository root in Bash. The release tests run local scripts against fake commands and require `jq` on `PATH`. The unit suite does not need PostgreSQL or a running Docker daemon.
+
+On Windows, use a Git checkout, Git for Windows and a native `jq.exe`. Run the script in Git Bash or use `go test -count=1 ./...` in PowerShell. The script also checks that every skipped test is expected on the current platform. Two file symlink tests require permission to create symbolic links. The directory junction tests run without that privilege.
+
+Use Node 24 for the administrator UI. In `ui/admin`, run `npm ci --ignore-scripts`, `npm run typecheck`, `npm test` and `npm run build`. The build refreshes the files embedded in the Go binary.

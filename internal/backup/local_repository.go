@@ -98,6 +98,10 @@ func (r *LocalRepository) List(ctx context.Context) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return r.readReceipts(paths)
+}
+
+func (r *LocalRepository) readReceipts(paths []string) ([]Entry, error) {
 	entries := []Entry{}
 	for _, path := range paths {
 		var entry Entry
