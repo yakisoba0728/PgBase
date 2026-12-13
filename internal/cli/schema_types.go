@@ -147,8 +147,14 @@ func writeSchemaOutput(filename string, contents io.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
-	return durablefile.Rename(tmp, filename)
+	if err := durablefile.Rename(tmp, filename); err != nil {
+		// A directory sync can fail after the rename has consumed the temporary file.
+		if cleanupErr := os.Remove(tmp); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+			return errors.Join(err, cleanupErr)
+		}
+		return err
+	}
+	return nil
 }
 
 var errSchemaOutputIsInput = errors.New("--out and --schema must refer to different files, including redirected streams")

@@ -88,7 +88,7 @@ func TestGenerateSnapshotSourceIsDeterministicAndBuilds(t *testing.T) {
 	writeMigrationTestModule(t, module, "generated.snapshot.test")
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = module
-	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4")
+	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.5")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("generated snapshot migration does not build: %v\n%s", err, output)
 	}
@@ -165,7 +165,7 @@ func TestGenerateSameSecondDifferentNamesBuildTogether(t *testing.T) {
 	writeMigrationTestModule(t, module, "generated.test")
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = module
-	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4")
+	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.5")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("generated migrations do not build: %v\n%s", err, output)
 	}

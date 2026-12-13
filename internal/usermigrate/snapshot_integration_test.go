@@ -207,7 +207,7 @@ func TestGeneratedMigrationUpDown(t *testing.T) {
 	}
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = root
-	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4", "PGBASE_EXTERNAL_DATABASE_URL="+testutil.NewDatabase(t))
+	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.5", "PGBASE_EXTERNAL_DATABASE_URL="+testutil.NewDatabase(t))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("external generated migration failed against PostgreSQL: %v\n%s", err, output)
 	}
@@ -289,7 +289,7 @@ func TestIrreversibleDown(t *testing.T) {
 	}
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = root
-	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4", "PGBASE_EXTERNAL_DATABASE_URL="+testutil.NewDatabase(t))
+	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.5", "PGBASE_EXTERNAL_DATABASE_URL="+testutil.NewDatabase(t))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("external irreversible migration failed against PostgreSQL: %v\n%s", err, output)
 	}
