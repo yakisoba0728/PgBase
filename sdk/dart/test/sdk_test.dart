@@ -1088,7 +1088,7 @@ void main() {
       final source = UploadSource(
         open: () => Stream<List<int>>.value(utf8.encode('N7 file payload')),
         length: utf8.encode('N7 file payload').length,
-        filename: 'n7.txt',
+        filename: r'C:\fakepath\n7.txt',
         contentType: 'text/plain',
       );
       final files = pgbase.files(
@@ -1105,7 +1105,10 @@ void main() {
         request.headers['x-pgbase-file-sha256'],
         'a9bb9324beb099ff2565a182f26b9db2d184b652b5a7cc664cb5fa8357d84190',
       );
-      expect(utf8.decode(request.body), contains('N7 file payload'));
+      final body = utf8.decode(request.body);
+      expect(body, contains('N7 file payload'));
+      expect(body, contains('name="file"; filename="n7.txt"'));
+      expect(body.toLowerCase(), contains('content-type: text/plain'));
       expect(
         utf8.decode(await files.download(file.id, 'download-token')),
         'N7 file payload',

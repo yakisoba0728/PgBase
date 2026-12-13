@@ -6,8 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 const (
@@ -166,7 +169,7 @@ func TestReleaseCandidateValidationAcceptsOnlyDigestAndCanonicalVersionPairs(t *
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			command := exec.Command("bash", script, test.candidate, test.version)
+			command := testsupport.BashCommand(script, test.candidate, test.version)
 			err := command.Run()
 			if test.valid && err != nil {
 				t.Fatalf("valid candidate rejected: %v", err)
@@ -234,7 +237,7 @@ func TestReleasePromotionMapsPrereleaseChannelsAndRejectsInvalidInputsBeforeRegi
 
 func runReleaseTagPolicy(tag, expectedVersion string) (string, string, error) {
 	root := filepath.Join("..", "..")
-	command := exec.Command("bash", filepath.Join(root, "scripts", "support", "release-tag-policy.sh"), tag, expectedVersion)
+	command := testsupport.BashCommand(filepath.Join(root, "scripts", "support", "release-tag-policy.sh"), tag, expectedVersion)
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr
@@ -333,9 +336,9 @@ func (r *fakeRegistry) promoteWithCandidate(tag, expectedVersion, candidate stri
 	if strings.Contains(candidate, "@") {
 		r.setVersioned(candidate, candidate[strings.LastIndex(candidate, "@")+1:], expectedVersion)
 	}
-	command := exec.Command("bash", r.promotePath, releaseImage, tag, candidate, expectedVersion)
+	command := testsupport.BashCommand(r.promotePath, releaseImage, tag, candidate, expectedVersion)
 	command.Env = append(os.Environ(),
-		"PATH="+r.fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		testsupport.BashTestBin(r.fakeBin),
 		"PGBASE_FAKE_REGISTRY_LOG="+r.logPath,
 		"PGBASE_FAKE_REGISTRY_STATE="+r.directory,
 		"PGBASE_FAKE_INSPECT_ERROR="+r.inspectError,
@@ -405,9 +408,18 @@ func fakeRegistryKey(ref string) string {
 func TestReleasePolicyScriptsAreExecutable(t *testing.T) {
 	root := filepath.Join("..", "..", "scripts", "support")
 	for _, name := range []string{"release-tag-policy.sh", "promote-release-image.sh", "validate-release-candidate.sh"} {
-		info, err := os.Stat(filepath.Join(root, name))
+		path := filepath.Join(root, name)
+		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if runtime.GOOS == "windows" {
+			// NTFS does not expose Unix executable bits through os.Stat.
+			entry, err := exec.Command("git", "ls-files", "--stage", "--", filepath.ToSlash(path)).Output()
+			if err != nil || !bytes.HasPrefix(entry, []byte("100755 ")) {
+				t.Errorf("%s is not tracked as executable: %q (%v)", name, entry, err)
+			}
+			continue
 		}
 		if info.Mode()&0o111 == 0 {
 			t.Errorf("%s is not executable (mode %s)", name, fmt.Sprintf("%#o", info.Mode().Perm()))

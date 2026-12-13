@@ -42,12 +42,35 @@ final class Frames extends http.BaseClient {
 }
 
 final class BufferingClient extends http.BaseClient {
+  int sends = 0;
+
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    sends++;
     await request.finalize().toBytes();
     return http.StreamedResponse(const Stream.empty(), 204);
   }
 }
+
+const _recordId = '01900000-0000-7000-8000-000000000001';
+
+JsonObject _attachmentBatch(Iterable<String> names) => JsonObject({
+  'requests': JsonArray([
+    JsonObject({
+      'method': const JsonString('POST'),
+      'url': const JsonString('/api/v1/collections/batch_documents/records'),
+      'headers': JsonObject({
+        'Idempotency-Key': const JsonString('multipart-record-0001'),
+      }),
+      'body': JsonObject({
+        'title': const JsonString('with file'),
+        'attachment': JsonArray([
+          for (final name in names) JsonObject({r'$file': JsonString(name)}),
+        ]),
+      }),
+    }),
+  ]),
+});
 
 final class PausedClient extends http.BaseClient {
   StreamSubscription<List<int>>? body;
@@ -274,6 +297,212 @@ void main() {
     await sending;
     expect(produced, 100);
   });
+  test('multipart sends only the filename for local paths', () async {
+    final bodies = <String>[];
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      auth: AuthStore(initialToken: 'user-token'),
+      httpClient: MockClient((request) async {
+        expect(request.headers['authorization'], 'Bearer user-token');
+        expect(request.url.path, '/api/v1/user/collections/batch');
+        bodies.add(utf8.decode(request.bodyBytes));
+        return http.Response(
+          '{"results":[{"status":201,"body":{"id":"$_recordId"}}]}',
+          200,
+          headers: const {'content-type': 'application/json'},
+        );
+      }),
+    );
+    addTearDown(client.close);
+    UploadSource file(String name) => UploadSource(
+      open: () => Stream.value([65]),
+      length: 1,
+      filename: name,
+      contentType: 'text/plain',
+    );
+
+    final files = {
+      'cover': file(r'C:\fakepath\cover note.txt'),
+      'notes': file(r'\\server\share\docs/노트.txt'),
+      'report': file('/tmp/report.txt'),
+      'plain': file('plain.txt'),
+    };
+    final batch = _attachmentBatch(files.keys);
+    await client.batchMultipart(batch, files);
+    final body = bodies.single;
+    expect(body, contains('name="requests"'));
+    expect(body, contains(utf8.decode(encodeExactJson(batch))));
+    expect(
+      body.indexOf('name="requests"'),
+      lessThan(body.indexOf('name="cover"')),
+    );
+    expect(
+      'content-type: text/plain'.allMatches(body.toLowerCase()),
+      hasLength(4),
+    );
+    expect(body, contains('name="cover"; filename="cover note.txt"'));
+    expect(body, contains('name="notes"; filename="노트.txt"'));
+    expect(body, contains('name="report"; filename="report.txt"'));
+    expect(body, contains('name="plain"; filename="plain.txt"'));
+  });
+
+  test('invalid filenames fail before hashing or opening any part', () async {
+    final httpClient = BufferingClient();
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: httpClient,
+    );
+    addTearDown(client.close);
+    UploadSource file(String name) => UploadSource(
+      open: () => fail('unexpected file read'),
+      length: 1,
+      filename: name,
+      contentType: 'text/plain',
+    );
+    final invalid = throwsA(
+      isA<PgBaseProtocolError>().having(
+        (error) => error.code,
+        'code',
+        'invalid_file_input',
+      ),
+    );
+    for (final name in ['', 'C:\\folder\\', '/tmp/', r'\\server\share/']) {
+      await expectLater(
+        client.files('notes', _recordId).upload('attachment', file(name)),
+        invalid,
+      );
+      final files = {'first': file('valid.txt'), 'second': file(name)};
+      await expectLater(
+        client.batchMultipart(_attachmentBatch(files.keys), files),
+        invalid,
+      );
+    }
+    expect(httpClient.sends, 0);
+  });
+
+  test('cancelled and closed uploads never open the hash source', () async {
+    final httpClient = BufferingClient();
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: httpClient,
+    );
+    addTearDown(client.close);
+    final files = client.files('notes', _recordId);
+    final source = UploadSource(
+      open: () => fail('unexpected file read'),
+      length: 1,
+      filename: 'notes.txt',
+      contentType: 'text/plain',
+    );
+    final cancelled = CancellationToken()..cancel();
+    await expectLater(
+      files.upload('attachment', source, cancellation: cancelled),
+      throwsA(isA<PgBaseCancellation>()),
+    );
+    client.close();
+    await expectLater(
+      files.upload('attachment', source),
+      throwsA(isA<PgBaseCancellation>()),
+    );
+    expect(httpClient.sends, 0);
+  });
+
+  test('a synchronous open failure reaches the multipart caller', () async {
+    final httpClient = BufferingClient();
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: httpClient,
+    );
+    addTearDown(client.close);
+    final error = StateError('cannot open file');
+    final source = UploadSource(
+      open: () => throw error,
+      length: 1,
+      filename: 'notes.txt',
+      contentType: 'text/plain',
+    );
+    await expectLater(
+      client.files('notes', _recordId).upload('attachment', source),
+      throwsA(same(error)),
+    );
+    expect(httpClient.sends, 0);
+    final files = {'notes': source};
+    await expectLater(
+      client.batchMultipart(_attachmentBatch(files.keys), files),
+      throwsA(same(error)),
+    );
+    expect(httpClient.sends, 1);
+  });
+
+  for (final phase in ['hash', 'upload', 'batch']) {
+    for (final close in [false, true]) {
+      final action = close ? 'close' : 'external cancellation';
+      test('$action stops a stalled multipart $phase read', () async {
+        final started = Completer<void>();
+        final cleanup = Completer<void>();
+        var stops = 0;
+        final source = StreamController<List<int>>(
+          onListen: started.complete,
+          onCancel: () {
+            stops++;
+            return cleanup.future;
+          },
+        );
+        final cancellation = CancellationToken();
+        final httpClient = BufferingClient();
+        final client = PgBaseClient(
+          Uri.parse('http://pgbase.test'),
+          httpClient: httpClient,
+          auth: AuthStore(initialToken: 'user-token'),
+        );
+        addTearDown(client.close);
+        var opens = 0;
+        final stalledRead = phase == 'hash' ? 1 : 2;
+        final file = UploadSource(
+          open: () =>
+              ++opens == stalledRead ? source.stream : Stream.value([65]),
+          length: 1,
+          filename: r'C:\fakepath\notes.txt',
+          contentType: 'text/plain',
+        );
+        final files = {'first': file, 'second': file, 'third': file};
+        final sending = phase == 'batch'
+            ? client.batchMultipart(
+                _attachmentBatch(files.keys),
+                files,
+                cancellation: cancellation,
+              )
+            : client
+                  .files('notes', _recordId)
+                  .upload('attachment', file, cancellation: cancellation);
+        final result = expectLater(
+          sending,
+          throwsA(isA<PgBaseCancellation>()),
+        );
+        await started.future.timeout(const Duration(seconds: 2));
+        try {
+          expect(opens, stalledRead);
+          if (close) {
+            client.close();
+            expect(cancellation.isCancelled, isFalse);
+          } else {
+            cancellation.cancel();
+          }
+          await result.timeout(const Duration(seconds: 2));
+          client.close();
+          cancellation.cancel();
+          expect(httpClient.sends, phase == 'hash' ? 0 : 1);
+          expect(opens, stalledRead);
+          expect(stops, 1);
+          expect(source.hasListener, isFalse);
+        } finally {
+          cleanup.complete();
+          await source.close();
+        }
+      });
+    }
+  }
+
   test('raw upload cancels during browser style prebuffering', () async {
     final source = StreamController<List<int>>();
     final cancellation = CancellationToken();

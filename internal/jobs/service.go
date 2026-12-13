@@ -50,22 +50,40 @@ type Registry struct {
 func NewRegistry() *Registry { return &Registry{handlers: make(map[string]Handler)} }
 
 func (r *Registry) Register(name string, handler Handler) error {
+	return r.registerAfter(name, handler, nil)
+}
+
+// Reserve a name while its schedule is persisted. Readers skip the nil
+// reservation so a failed registration can never run a previously stored job.
+func (r *Registry) registerAfter(name string, handler Handler, prepare func() error) error {
 	if strings.TrimSpace(name) == "" || handler == nil {
 		return fmt.Errorf("register job handler: %w", ErrInvalidSchedule)
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if _, exists := r.handlers[name]; exists {
+		r.mu.Unlock()
 		return fmt.Errorf("register %q: %w", name, ErrDuplicateHandler)
 	}
+	if prepare != nil {
+		r.handlers[name] = nil
+		r.mu.Unlock()
+		err := prepare()
+		r.mu.Lock()
+		if err != nil {
+			delete(r.handlers, name)
+			r.mu.Unlock()
+			return err
+		}
+	}
 	r.handlers[name] = handler
+	r.mu.Unlock()
 	return nil
 }
 
 func (r *Registry) Unregister(name string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.handlers[name]; !ok {
+	if r.handlers[name] == nil {
 		return false
 	}
 	delete(r.handlers, name)
@@ -75,16 +93,18 @@ func (r *Registry) Unregister(name string) bool {
 func (r *Registry) handler(name string) (Handler, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	handler, ok := r.handlers[name]
-	return handler, ok
+	handler := r.handlers[name]
+	return handler, handler != nil
 }
 
 func (r *Registry) names() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	names := make([]string, 0, len(r.handlers))
-	for name := range r.handlers {
-		names = append(names, name)
+	for name, handler := range r.handlers {
+		if handler != nil {
+			names = append(names, name)
+		}
 	}
 	return names
 }
@@ -122,6 +142,12 @@ func (s *Service) Schedule(ctx context.Context, name, schedule string) error {
 	return s.ScheduleInTimezone(ctx, name, schedule, "UTC")
 }
 
+// Match strings.TrimSpace on older rows. PostgreSQL btrim defaults to just
+// ASCII space, so supply the Unicode White_Space characters explicitly.
+const schedulePadding = " \t\r\n\v\f\u0085\u00a0\u1680" +
+	"\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" +
+	"\u2028\u2029\u202f\u205f\u3000"
+
 func (s *Service) ScheduleInTimezone(ctx context.Context, name, schedule, timezone string) error {
 	if name == ManagedBackupName {
 		return ErrNotManageable
@@ -136,19 +162,18 @@ func (s *Service) ScheduleInTimezone(ctx context.Context, name, schedule, timezo
 	if err != nil {
 		return err
 	}
+	schedule, timezone = strings.TrimSpace(schedule), strings.TrimSpace(timezone)
+	const unchanged = `btrim(pgbase_meta.scheduled_jobs.schedule,$6)=excluded.schedule
+	 AND btrim(pgbase_meta.scheduled_jobs.timezone,$6)=excluded.timezone`
 	result, err := s.pool.Exec(ctx, `INSERT INTO pgbase_meta.scheduled_jobs(id,name,schedule,timezone,next_run_at)
 	 VALUES($1,$2,$3,$4,COALESCE($5::timestamptz,statement_timestamp())) ON CONFLICT (name) DO UPDATE SET
-	 enabled=true,next_run_at=CASE WHEN pgbase_meta.scheduled_jobs.schedule=excluded.schedule
-	 AND pgbase_meta.scheduled_jobs.timezone=$4 THEN pgbase_meta.scheduled_jobs.next_run_at ELSE excluded.next_run_at END,
-	 attempts=CASE WHEN pgbase_meta.scheduled_jobs.schedule=excluded.schedule
-	 AND pgbase_meta.scheduled_jobs.timezone=$4 THEN pgbase_meta.scheduled_jobs.attempts ELSE 0 END,
-	 last_scheduled_at=CASE WHEN pgbase_meta.scheduled_jobs.schedule=excluded.schedule
-	 AND pgbase_meta.scheduled_jobs.timezone=$4 THEN pgbase_meta.scheduled_jobs.last_scheduled_at ELSE NULL END,
-	 last_error=CASE WHEN pgbase_meta.scheduled_jobs.schedule=excluded.schedule
-	 AND pgbase_meta.scheduled_jobs.timezone=$4 THEN pgbase_meta.scheduled_jobs.last_error ELSE NULL END,
+	 enabled=true,next_run_at=CASE WHEN `+unchanged+` THEN pgbase_meta.scheduled_jobs.next_run_at ELSE excluded.next_run_at END,
+	 attempts=CASE WHEN `+unchanged+` THEN pgbase_meta.scheduled_jobs.attempts ELSE 0 END,
+	 last_scheduled_at=CASE WHEN `+unchanged+` THEN pgbase_meta.scheduled_jobs.last_scheduled_at ELSE NULL END,
+	 last_error=CASE WHEN `+unchanged+` THEN pgbase_meta.scheduled_jobs.last_error ELSE NULL END,
 	 schedule=excluded.schedule,timezone=$4,lease_token=NULL,lease_until=NULL,
 	 fence_generation=pgbase_meta.scheduled_jobs.fence_generation+1,updated_at=clock_timestamp()
-	 WHERE pgbase_meta.scheduled_jobs.lease_until IS NULL OR pgbase_meta.scheduled_jobs.lease_until<clock_timestamp()`, uuid.New(), name, schedule, timezone, next)
+	 WHERE pgbase_meta.scheduled_jobs.lease_until IS NULL OR pgbase_meta.scheduled_jobs.lease_until<clock_timestamp()`, uuid.New(), name, schedule, timezone, next, schedulePadding)
 	if err != nil {
 		return err
 	}
@@ -294,12 +319,26 @@ func (s *Service) runManagedBackup(ctx context.Context, claim claimedJob, handle
 	err := invoke(runCtx, handler, claim.Job)
 	stopHeartbeat()
 	<-stopped
-	return errors.Join(err, context.Cause(runCtx))
+	// A final renewal can lose the lease while the handler is returning.
+	if cause := context.Cause(runCtx); cause != nil && !errors.Is(err, cause) {
+		return errors.Join(err, cause)
+	}
+	return err
 }
 
+// A plain UPDATE can evaluate its time predicate before waiting for a lock.
+// Lock the matching generation first, then check expiry against the DB clock.
+const lockClaimSQL = `WITH locked_claim AS MATERIALIZED (
+ SELECT id,lease_until FROM pgbase_meta.scheduled_jobs
+ WHERE id=$1 AND lease_token=$2 AND fence_generation=$3 FOR UPDATE
+), live_claim AS (
+ SELECT id FROM locked_claim WHERE lease_until>clock_timestamp()
+)`
+
 func (s *Service) renewBackupLease(ctx context.Context, claim claimedJob) error {
-	result, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET lease_until=clock_timestamp()+make_interval(secs=>$4)
- WHERE id=$1 AND lease_token=$2 AND fence_generation=$3 AND lease_until>clock_timestamp()`, claim.ID, claim.token, claim.FenceGeneration, leaseDuration.Seconds())
+	result, err := s.pool.Exec(ctx, lockClaimSQL+`
+ UPDATE pgbase_meta.scheduled_jobs SET lease_until=clock_timestamp()+make_interval(secs=>$4)
+ WHERE id=(SELECT id FROM live_claim)`, claim.ID, claim.token, claim.FenceGeneration, leaseDuration.Seconds())
 	if err != nil {
 		return err
 	}
@@ -375,23 +414,23 @@ func (s *Service) complete(ctx context.Context, claim claimedJob, runErr error) 
 	// update. A worker whose lease was lost or replaced still finishes its run
 	// row, as superseded, without touching the job's current state.
 	if runErr == nil {
-		_, err = s.pool.Exec(ctx, `WITH job AS (UPDATE pgbase_meta.scheduled_jobs SET lease_token=NULL,lease_until=NULL,
-	 next_run_at=COALESCE($3::timestamptz,clock_timestamp()+make_interval(secs=>$4)),
-	 last_scheduled_at=$5,attempts=0,last_error=NULL,last_finished_at=clock_timestamp(),updated_at=clock_timestamp()
-	 WHERE id=$1 AND lease_token=$2 AND fence_generation=$6 AND lease_until>clock_timestamp() RETURNING id
+		_, err = s.pool.Exec(ctx, lockClaimSQL+`, job AS (UPDATE pgbase_meta.scheduled_jobs SET lease_token=NULL,lease_until=NULL,
+	 next_run_at=COALESCE($4::timestamptz,clock_timestamp()+make_interval(secs=>$5)),
+	 last_scheduled_at=$6,attempts=0,last_error=NULL,last_finished_at=clock_timestamp(),updated_at=clock_timestamp()
+	 WHERE id=(SELECT id FROM live_claim) RETURNING id
 	) UPDATE pgbase_meta.scheduled_job_runs SET finished_at=clock_timestamp(),
 	 status=CASE WHEN EXISTS (SELECT 1 FROM job) THEN 'succeeded' ELSE 'superseded' END
-	 WHERE id=$7 AND job_id=$1 AND status='running'`, claim.ID, claim.token, next, schedule.interval.Seconds(), claim.ScheduledAt, claim.FenceGeneration, claim.runID)
+	 WHERE id=$7 AND job_id=$1 AND status='running'`, claim.ID, claim.token, claim.FenceGeneration, next, schedule.interval.Seconds(), claim.ScheduledAt, claim.runID)
 	} else {
 		// The SQL bounds retries at five minutes, keeps failure text bounded, and
 		// fences stale workers that lost a lease while their handler was running.
-		_, err = s.pool.Exec(ctx, `WITH job AS (UPDATE pgbase_meta.scheduled_jobs SET lease_token=NULL,lease_until=NULL,
+		_, err = s.pool.Exec(ctx, lockClaimSQL+`, job AS (UPDATE pgbase_meta.scheduled_jobs SET lease_token=NULL,lease_until=NULL,
  next_run_at=clock_timestamp()+make_interval(secs=>LEAST(300,power(2,LEAST(attempts,8))::integer)),
- last_error=left($3,1024),last_finished_at=clock_timestamp(),updated_at=clock_timestamp()
- WHERE id=$1 AND lease_token=$2 AND fence_generation=$4 AND lease_until>clock_timestamp() RETURNING id
-) UPDATE pgbase_meta.scheduled_job_runs SET finished_at=clock_timestamp(),error=left($3,1024),
+ last_error=left($4,1024),last_finished_at=clock_timestamp(),updated_at=clock_timestamp()
+ WHERE id=(SELECT id FROM live_claim) RETURNING id
+) UPDATE pgbase_meta.scheduled_job_runs SET finished_at=clock_timestamp(),error=left($4,1024),
  status=CASE WHEN EXISTS (SELECT 1 FROM job) THEN 'failed' ELSE 'superseded' END
- WHERE id=$5 AND job_id=$1 AND status='running'`, claim.ID, claim.token, jobErrorText(runErr), claim.FenceGeneration, claim.runID)
+ WHERE id=$5 AND job_id=$1 AND status='running'`, claim.ID, claim.token, claim.FenceGeneration, jobErrorText(runErr), claim.runID)
 	}
 	if err != nil {
 		return err
@@ -408,12 +447,20 @@ func jobErrorText(err error) string {
 }
 
 func invoke(ctx context.Context, handler Handler, job Job) (err error) {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("job handler panic: %v", recovered)
 		}
 	}()
-	return handler(ctx, job)
+	if err := handler(ctx, job); err != nil {
+		return err
+	}
+	// A handler may stop on ctx.Done without returning an error. Keep the
+	// interrupted occurrence eligible for retry instead of advancing it.
+	return context.Cause(ctx)
 }
 
 // ParseSchedule deliberately supports only @every durations. Durations are

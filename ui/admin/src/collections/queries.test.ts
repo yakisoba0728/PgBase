@@ -4,7 +4,8 @@ import * as api from "../api/records";
 import { advanceSession } from "../api/http";
 import { translate, type MessageKey } from "../i18n";
 import type { Collection, CollectionField } from "../api/collections";
-import { countText, addToLists, replaceInLists, pooled, recordsListQuery, recordsQuery, recordFilesQuery, thumbnailLifetime, tokenExpiry } from "./queries";
+import { countText, addToLists, replaceInLists, pooled, recordsListQuery, recordsQuery, recordQuery, recordFilesQuery, thumbnailLifetime, tokenExpiry } from "./queries";
+import { expandFor } from "./relation";
 
 describe("pooled", () => {
   it("runs at most four tasks at once and skips tasks cancelled while queued", async () => {
@@ -90,6 +91,24 @@ it("resets filtered lists instead of inserting a row outside their predicate", a
 const field = (name: string, type: CollectionField["type"]) => ({ id: name, name, columnName: name, type, required: false, unique: false, indexed: false, ordinal: 0, hidden: false }) as CollectionField;
 const collection = (fields: CollectionField[]): Collection => ({ id: "c1", name: "notes", tableName: "notes", fields, createdAt: "" });
 
+it.each([true, false])("keeps list and detail expansion compatible with a legacy expand field (present: %s)", async (legacy) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const schema = collection([field("owner", "relation"), field(legacy ? "expand" : "title", "text")]);
+  const list = vi.spyOn(api, "listRecords").mockResolvedValue({ items: [] });
+  const get = vi.spyOn(api, "getRecord").mockResolvedValue({ record: { id: "r1" }, etag: "v1" });
+  try {
+    await client.fetchInfiniteQuery(recordsListQuery(schema, "", "", ["owner"]));
+    await client.fetchQuery(recordQuery(schema.name, "r1", expandFor(schema)));
+    expect(list.mock.calls[0][1]?.expand).toBe(legacy ? undefined : "owner");
+    expect(list.mock.calls[0][1]?.fields).toBe(legacy ? "id,owner" : "expand,id,owner");
+    expect(get.mock.calls[0][2]?.expand).toBe(legacy ? undefined : "owner");
+  } finally {
+    list.mockRestore();
+    get.mockRestore();
+    client.clear();
+  }
+});
+
 it("asks for file metadata only when the collection has a file field", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const spy = vi.spyOn(api, "listRecords").mockResolvedValue({ items: [] });
@@ -112,6 +131,17 @@ it("projects grid values and file metadata to visible fields", async () => {
   await client.fetchInfiniteQuery(recordsListQuery(schema, "", "", ["title"]));
   expect(spy).toHaveBeenLastCalledWith("notes", expect.objectContaining({ fields: "id,title", files: undefined, fileFields: undefined }));
   spy.mockRestore();
+  client.clear();
+});
+
+it("replaces the value of a real expand field in the rows used for export after a save", () => {
+  const client = new QueryClient();
+  const key = recordsQuery("notes", "", "", "").queryKey;
+  const page = { items: [{ id: "a", expand: { owner: { id: "old" } } }] };
+  client.setQueryData(key, { pages: [page], pageParams: [undefined] });
+  const saved = { id: "a", expand: { owner: { id: "new" } } };
+  replaceInLists(client, "notes", saved);
+  expect(client.getQueryData<{ pages: typeof page[] }>(key)?.pages[0].items[0]).toEqual(saved);
   client.clear();
 });
 

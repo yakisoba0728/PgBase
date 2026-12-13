@@ -73,7 +73,8 @@ export interface SchemaDocumentAuthCollection {
 
 export interface SchemaDocument {
   format: "pgbase.schema/v1";
-  collections: SchemaDocumentCollection[];
+  /** Empty exports and deletion-only previews can have a null collection list. */
+  collections: SchemaDocumentCollection[] | null;
   authCollections?: SchemaDocumentAuthCollection[];
   /** Plan deletion of catalog collections absent from `collections`. */
   deleteMissing?: boolean;

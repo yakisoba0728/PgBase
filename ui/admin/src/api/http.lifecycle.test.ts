@@ -117,6 +117,29 @@ describe("request session lifetime", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("still reports an administrator change when a delete stops during recovery", async () => {
+    const stop = new AbortController();
+    onCsrfRejected(async () => { stop.abort(); return "b"; }, () => administrator);
+    const fetchMock = vi.fn(async () => csrfRejected());
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(request("DELETE", "/records/r1", { retrySignal: stop.signal })).rejects.toMatchObject({ code: "session_changed" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the result of a delete already resent when the caller stops", async () => {
+    const stop = new AbortController();
+    const answer = deferred<Response>();
+    const sent = deferred<void>();
+    const fetchMock = vi.fn().mockResolvedValueOnce(csrfRejected()).mockImplementationOnce(() => { sent.resolve(); return answer.promise; });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = request("DELETE", "/records/r1", { retrySignal: stop.signal });
+    await sent.promise;
+    stop.abort();
+    answer.resolve(new Response(null, { status: 204 }));
+    await expect(pending).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls[1][1].signal).toBeUndefined();
+  });
+
   it("does not publish a retry that completes after a session change", async () => {
     const answer = deferred<Response>();
     const retryStarted = deferred<void>();

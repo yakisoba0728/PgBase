@@ -9,9 +9,10 @@
 //   await records.create(PostsCreate(title: 'Hello').toJson(), idempotencyKey);
 //
 // Record values use the server's wire types: bigint is a BigInt, numeric is an
-// ExactDecimal, timestamps are DateTime, relations are record IDs. A value of
-// the wrong shape throws PgBaseProtocolError. Optional create values that are
-// null are omitted from the request body.
+// ExactDecimal, timestamps are DateTime, relations are record IDs. Pass full
+// responses to fromJson. A missing required key or a value of the wrong shape
+// throws PgBaseProtocolError. A single relation can be null even when required.
+// Optional create values that are null are omitted from the request body.
 
 // ignore_for_file: type=lint, unused_element
 
@@ -136,8 +137,8 @@ final class PostStatsRecord2 {
         id: _pgbRequired(json, 'id', _pgbString),
         createdAt: _pgbRequired(json, 'created_at', _pgbDate),
         updatedAt: _pgbRequired(json, 'updated_at', _pgbDate),
-        author: _pgbOptional(json, 'author', _pgbString),
-        total: _pgbOptional(json, 'total', _pgbBigInt),
+        author: _pgbRequiredNullable(json, 'author', _pgbString),
+        total: _pgbRequiredNullable(json, 'total', _pgbBigInt),
         raw: json,
       );
 
@@ -181,7 +182,7 @@ final class PostsRecord {
     this.meta,
     required this.place,
     this.venue,
-    required this.author,
+    this.author,
     required this.editors,
     this.secret,
     this.classField,
@@ -195,24 +196,24 @@ final class PostsRecord {
         updatedAt: _pgbRequired(json, 'updated_at', _pgbDate),
         title: _pgbRequired(json, 'title', _pgbString),
         slug: _pgbRequired(json, 'slug', _pgbString),
-        body: _pgbOptional(json, 'body', _pgbString),
+        body: _pgbRequiredNullable(json, 'body', _pgbString),
         status: _pgbRequired(json, 'status', _pgbString),
-        tags: _pgbOptional(json, 'tags', _pgbStrings),
+        tags: _pgbRequiredNullable(json, 'tags', _pgbStrings),
         views: _pgbRequired(json, 'views', _pgbInt),
-        bigCount: _pgbOptional(json, 'big_count', _pgbBigInt),
+        bigCount: _pgbRequiredNullable(json, 'big_count', _pgbBigInt),
         price: _pgbRequired(json, 'price', _pgbDecimal),
-        featured: _pgbOptional(json, 'featured', _pgbBool),
-        publishedAt: _pgbOptional(json, 'published_at', _pgbDate),
+        featured: _pgbRequiredNullable(json, 'featured', _pgbBool),
+        publishedAt: _pgbRequiredNullable(json, 'published_at', _pgbDate),
         touched: _pgbRequired(json, 'touched', _pgbDate),
-        externalId: _pgbOptional(json, 'external_id', _pgbString),
-        meta: _pgbOptional(json, 'meta', _pgbJson),
+        externalId: _pgbRequiredNullable(json, 'external_id', _pgbString),
+        meta: _pgbRequiredNullable(json, 'meta', _pgbJson),
         place: _pgbRequired(json, 'place', _pgbGeoPoint),
-        venue: _pgbOptional(json, 'venue', _pgbGeoPoint),
-        author: _pgbRequired(json, 'author', _pgbString),
+        venue: _pgbRequiredNullable(json, 'venue', _pgbGeoPoint),
+        author: _pgbRequiredNullable(json, 'author', _pgbString),
         editors: _pgbRequired(json, 'editors', _pgbStrings),
         secret: _pgbOptional(json, 'secret', _pgbString),
-        classField: _pgbOptional(json, 'class', _pgbString),
-        int2: _pgbOptional(json, 'int', _pgbInt),
+        classField: _pgbRequiredNullable(json, 'class', _pgbString),
+        int2: _pgbRequiredNullable(json, 'int', _pgbInt),
         raw: json,
       );
 
@@ -256,7 +257,7 @@ final class PostsRecord {
   /// geoPoint.
   final PgBaseGeoPoint? venue;
   /// relation to `users`.
-  final String author;
+  final String? author;
   /// relation to `users` (multiple).
   final List<String> editors;
   /// password. Hidden: only administrators receive it.
@@ -374,7 +375,7 @@ final class UsersRecord {
         createdAt: _pgbRequired(json, 'created_at', _pgbDate),
         updatedAt: _pgbRequired(json, 'updated_at', _pgbDate),
         email: _pgbRequired(json, 'email', _pgbString),
-        name: _pgbOptional(json, 'name', _pgbString),
+        name: _pgbRequiredNullable(json, 'name', _pgbString),
         raw: json,
       );
 
@@ -482,6 +483,7 @@ final class MembersProfile {
 final class MembersProfileInput {
   const MembersProfileInput({
     required this.displayName,
+    required this.inviteCode,
     this.age,
     this.karma,
     this.balance,
@@ -497,6 +499,8 @@ final class MembersProfileInput {
 
   /// text.
   final String displayName;
+  /// text. Hidden from profile responses.
+  final String inviteCode;
   /// integer.
   final int? age;
   /// bigint.
@@ -522,6 +526,7 @@ final class MembersProfileInput {
 
   pgb.JsonObject toJson() => pgb.JsonObject({
         'display_name': pgb.JsonString(displayName),
+        'invite_code': pgb.JsonString(inviteCode),
         if (age != null) 'age': pgb.JsonNumber('${age!}'),
         if (karma != null) 'karma': pgb.JsonNumber('${karma!}'),
         if (balance != null) 'balance': pgb.JsonNumber(balance!.value),
@@ -582,8 +587,19 @@ T _pgbRequired<T>(
   T Function(pgb.JsonValue, String) decode,
 ) {
   final value = json[key];
-  if (value == null || value is pgb.JsonNull) _pgbInvalid(key);
+  // A missing key is invalid. Only the JSON field decoder accepts JsonNull.
+  if (value == null) _pgbInvalid(key);
   return decode(value, key);
+}
+
+T? _pgbRequiredNullable<T>(
+  pgb.JsonObject json,
+  String key,
+  T Function(pgb.JsonValue, String) decode,
+) {
+  final value = json[key];
+  if (value == null) _pgbInvalid(key);
+  return value is pgb.JsonNull ? null : decode(value, key);
 }
 
 T? _pgbOptional<T>(

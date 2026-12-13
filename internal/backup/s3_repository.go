@@ -219,6 +219,9 @@ func (r *S3Repository) List(ctx context.Context) ([]Entry, error) {
 				}
 				return nil, getErr
 			}
+			if entry.isStorageProbe() {
+				continue
+			}
 			if _, headErr := r.archiveMetadata(ctx, id); headErr != nil {
 				if errors.Is(headErr, ErrNotFound) {
 					continue
@@ -236,11 +239,15 @@ func (r *S3Repository) List(ctx context.Context) ([]Entry, error) {
 	return entries, nil
 }
 
+func (r *S3Repository) removeArchive(ctx context.Context, id string) error {
+	return r.remove(ctx, r.key(id, ".tar.gz"))
+}
+
 func (r *S3Repository) Delete(ctx context.Context, id string) error {
 	if _, err := r.Get(ctx, id); err != nil {
 		return err
 	}
-	if err := r.remove(ctx, r.key(id, ".tar.gz")); err != nil {
+	if err := r.removeArchive(ctx, id); err != nil {
 		return err
 	}
 	return r.remove(ctx, r.key(id, ".json"))
@@ -266,7 +273,7 @@ func (r *S3Repository) Discard(ctx context.Context, id string) error {
 	if receiptErr != nil && !errors.Is(receiptErr, ErrNotFound) && !errors.Is(receiptErr, ErrInvalidStorage) {
 		return receiptErr
 	}
-	archiveErr := r.remove(ctx, r.key(id, ".tar.gz"))
+	archiveErr := r.removeArchive(ctx, id)
 	if archiveErr != nil || !ownedReceipt {
 		return archiveErr
 	}

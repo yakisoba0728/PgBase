@@ -46,6 +46,9 @@ func TestManagedBackupStartupAllowsRepairWithPendingS3Publication(t *testing.T) 
 		"/backup-bucket/" + id + ".json":   metadata,
 		"/backup-bucket/" + id + ".tar.gz": archive,
 	}
+	// S3 returns the user metadata supplied on PUT when a probe reads
+	// back its archive to verify ownership. The existing backup predates it.
+	objectMetadata := make(map[string]http.Header)
 	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.Header.Get("Authorization"), "Credential=repaired-key/") {
 			w.WriteHeader(http.StatusForbidden)
@@ -60,6 +63,9 @@ func TestManagedBackupStartupAllowsRepairWithPendingS3Publication(t *testing.T) 
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			for name, values := range objectMetadata[r.URL.Path] {
+				w.Header()[name] = values
+			}
 			_, _ = w.Write(data)
 		case http.MethodPut:
 			data, err := io.ReadAll(r.Body)
@@ -68,8 +74,16 @@ func TestManagedBackupStartupAllowsRepairWithPendingS3Publication(t *testing.T) 
 				return
 			}
 			objects[r.URL.Path] = data
+			headers := make(http.Header)
+			for name, values := range r.Header {
+				if strings.HasPrefix(strings.ToLower(name), "x-amz-meta-") {
+					headers[name] = values
+				}
+			}
+			objectMetadata[r.URL.Path] = headers
 		case http.MethodDelete:
 			delete(objects, r.URL.Path)
+			delete(objectMetadata, r.URL.Path)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -123,4 +137,9 @@ func TestManagedBackupStartupAllowsRepairWithPendingS3Publication(t *testing.T) 
 	repaired := managedJSON[backup.StorageSettings](t, http.MethodPut, path, update, cookie, csrf, http.StatusOK)
 	managedBytes(t, http.MethodPost, path+"/test", nil, "", cookie, csrf, http.StatusNoContent)
 	assertReceipt("committed", repaired.Revision)
+	objectsMu.Lock()
+	defer objectsMu.Unlock()
+	if len(objects) != 2 || string(objects["/backup-bucket/"+id+".tar.gz"]) != string(archive) || string(objects["/backup-bucket/"+id+".json"]) != string(metadata) {
+		t.Error("storage repair leaked a probe or changed the pending backup")
+	}
 }

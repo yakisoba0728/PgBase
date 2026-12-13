@@ -11,6 +11,8 @@ export type CollectionTypes = { record: RecordData; create: RecordData };
 export type CollectionTypeMap = { [collection: string]: CollectionTypes };
 /** The create input a typed collection accepts: its generated create type plus mutation modifiers. */
 export type CollectionCreateInput<E extends CollectionTypes> = E["create"] & RecordModifiers;
+/** A PATCH can omit any writable field. Its ID always comes from the URL. */
+export type RecordUpdateInput<I> = [I] extends [never] ? never : Partial<Omit<I, "id">> & RecordModifiers & { id?: never };
 /** Values accepted by [PgBaseClient.filter] placeholder substitution. */
 export type FilterParams = Record<string, unknown>;
 
@@ -119,6 +121,11 @@ export type BatchResult<T extends RecordData = RecordData> = { eventId: string; 
 export type BatchHTTPRequest<T extends RecordData = RecordData> = { method: "POST" | "PATCH" | "PUT" | "DELETE"; url: string; body?: Partial<T> & RecordModifiers; headers?: Record<string,string> };
 export type BatchHTTPResult<T extends RecordData = RecordData> = { status: number; headers?: Record<string,string>; body?: T; eventId: string; etag?: string; version?: number };
 export type BatchFilePart = { blob: Blob; filename: string };
+/** File fields are absent from generated record types. Only multipart batches can bind file parts. */
+export type BatchFileReference = { $file: string; $replaces?: string };
+export type BatchMultipartRequest<T extends RecordData = RecordData> = Omit<BatchHTTPRequest<T>, "body"> & {
+  body?: NonNullable<BatchHTTPRequest<T>["body"]> | Record<string, BatchFileReference | { $file: string }[]>;
+};
 export type FileInfo = { id: string; field: string; filename: string; contentType: string; size: number; thumbnail: boolean; protected?: boolean; publicUrl?: string };
 export type MFAChallenge = { challengeToken: string; expiresAt: string };
 /** Enabled sign-in methods for one explicit public auth collection. */

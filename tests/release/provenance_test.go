@@ -3,17 +3,18 @@ package release
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 func TestPhaseProvenanceSeparatesHistoricalSourceFromPackagingWorkflow(t *testing.T) {
 	source := strings.Repeat("a", 40)
 	workflow := strings.Repeat("b", 40)
 	output := filepath.Join(t.TempDir(), "provenance.json")
-	cmd := exec.Command(filepath.Join(repositoryRoot(t), "scripts/support/create-release-provenance.sh"), output, "v0.0.7-rc.0", source)
+	cmd := testsupport.BashCommand(filepath.Join(repositoryRoot(t), "scripts/support/create-release-provenance.sh"), output, "v0.0.7-rc.0", source)
 	cmd.Env = append(os.Environ(), "GITHUB_REPOSITORY=yakisoba0728/PgBase", "GITHUB_SHA="+workflow,
 		"GITHUB_REF=refs/heads/main", "GITHUB_WORKFLOW_REF=yakisoba0728/PgBase/.github/workflows/release-phase-image.yml@refs/heads/main",
 		"GITHUB_RUN_ID=123", "GITHUB_RUN_ATTEMPT=2", "GITHUB_SERVER_URL=https://github.com")

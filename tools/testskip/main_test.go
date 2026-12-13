@@ -3,10 +3,57 @@ package main
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestAllowlistRejectsAmbiguousPlatformColumns(t *testing.T) {
+	for name, row := range map[string]string{
+		"empty package":     "\texample.test/pkg\t^TestOne$\twindows",
+		"empty platform":    "example.test/pkg\t^TestOne$\treason\t",
+		"blank platform":    "example.test/pkg\t^TestOne$\treason\t  ",
+		"extra empty field": "example.test/pkg\t^TestOne$\treason\twindows\t",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "allowlist.tsv")
+			if err := os.WriteFile(path, []byte("  # comment\r\n"+row+"\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readAllowlist(path, "linux"); err == nil || !strings.Contains(err.Error(), "line 2") {
+				t.Fatalf("invalid allowlist row accepted or misreported: %v", err)
+			}
+		})
+	}
+}
+
+func TestPlatformSkipsStayOnTheDeclaredOS(t *testing.T) {
+	path := filepath.Join("..", "..", "tests", "go-test-skip-allowlist.tsv")
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			list, err := readAllowlist(path, goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := strings.NewReader(`{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/schema","Test":"FuzzRelationNameDeterminismAndLimits/invalid_utf8"}
+{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/backup","Test":"TestSafeTreeRejectsSymlinks"}
+{"Action":"skip","Package":"github.com/yakisoba0728/PgBase/internal/backup","Test":"TestSafeTreeRejectsSymlinksOther"}`)
+			got, err := unexpectedSkips(stream, io.Discard, list)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if goos == "windows" {
+				want = 1
+			}
+			if len(got) != want || !strings.HasSuffix(got[len(got)-1], "\tTestSafeTreeRejectsSymlinksOther") {
+				t.Fatalf("unexpected skips on %s: %v", goos, got)
+			}
+		})
+	}
+}
 
 func mustPattern(t *testing.T, expression string) *regexp.Regexp {
 	t.Helper()

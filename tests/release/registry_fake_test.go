@@ -3,11 +3,12 @@ package release
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 // The promotion primitive is only meaningful against a registry that answers
@@ -20,7 +21,11 @@ state="$PGBASE_FAKE_REGISTRY_STATE"
 log="$PGBASE_FAKE_REGISTRY_LOG"
 
 reference_key() {
-	printf '%s' "$1" | tr '/:@' '___'
+	# Match referenceKey without starting a separate process for every read.
+	local ref="$1"
+	ref="${ref//\//_}"
+	ref="${ref//:/_}"
+	printf '%s' "${ref//@/_}"
 }
 
 if [[ "${1:-}" != "buildx" || "${2:-}" != "imagetools" ]]; then
@@ -43,10 +48,10 @@ inspect)
 			printf '{"linux/amd64":{"config":{"Labels":{}}}}\n'
 			exit 0
 		fi
-		printf '{"linux/amd64":{"config":{"Labels":{"org.opencontainers.image.version":%s}}}}\n' "$(cat "$version_entry")"
+		printf '{"linux/amd64":{"config":{"Labels":{"org.opencontainers.image.version":%s}}}}\n' "$(<"$version_entry")"
 		exit 0
 	fi
-	printf '{"digest":"%s","mediaType":"application/vnd.oci.image.manifest.v1+json"}\n' "$(cat "$entry")"
+	printf '{"digest":"%s","mediaType":"application/vnd.oci.image.manifest.v1+json"}\n' "$(<"$entry")"
 	exit 0
 	;;
 create)
@@ -100,10 +105,10 @@ type registryEvent struct {
 }
 
 type fakeRegistry struct {
-	t         *testing.T
-	stateDir  string
-	logPath   string
-	pathValue string
+	t        *testing.T
+	stateDir string
+	logPath  string
+	binDir   string
 
 	candidateVersion   string
 	dropCreatedVersion bool
@@ -128,7 +133,7 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 	}
 	return &fakeRegistry{
 		t: t, stateDir: stateDir, logPath: logPath,
-		pathValue: binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		binDir: binDir,
 	}
 }
 
@@ -214,9 +219,9 @@ func (r *fakeRegistry) run(script string, arguments ...string) (string, error) {
 		}
 		r.writeVersion(arguments[2], candidateVersion)
 	}
-	command := exec.Command(filepath.Join(repositoryRoot(r.t), "scripts", "support", script), arguments...)
+	command := testsupport.BashCommand(filepath.Join(repositoryRoot(r.t), "scripts", "support", script), arguments...)
 	command.Env = append(os.Environ(),
-		"PATH="+r.pathValue,
+		testsupport.BashTestBin(r.binDir),
 		"PGBASE_FAKE_REGISTRY_STATE="+r.stateDir,
 		"PGBASE_FAKE_REGISTRY_LOG="+r.logPath,
 	)

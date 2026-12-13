@@ -472,7 +472,9 @@ func decodeGeoPoint(field schema.Field, raw json.RawMessage) (any, error) {
 	for _, name := range []string{"lon", "lat"} {
 		member, ok := members[name]
 		var coordinate float64
-		if !ok || json.Unmarshal(member, &coordinate) != nil || math.IsNaN(coordinate) || math.IsInf(coordinate, 0) {
+		// Unmarshalling JSON null into a float64 succeeds and leaves zero,
+		// which would silently move the point onto the equator or meridian.
+		if !ok || bytes.Equal(bytes.TrimSpace(member), []byte("null")) || json.Unmarshal(member, &coordinate) != nil || math.IsNaN(coordinate) || math.IsInf(coordinate, 0) {
 			return nil, validation(field.Name, "type_mismatch")
 		}
 		coordinates[name] = coordinate

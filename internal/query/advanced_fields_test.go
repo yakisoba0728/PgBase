@@ -16,7 +16,7 @@ func TestGeoPointCodecBoundaries(t *testing.T) {
 			t.Fatalf("decode %s: %v", raw, err)
 		}
 	}
-	for _, raw := range []string{`{"lon":0,"lat":0}`, `{"lon":181,"lat":0}`, `{"lon":0,"lat":91}`, `{"lon":1}`, `{"lon":1,"lat":2,"alt":3}`, `{"lon":"1","lat":2}`} {
+	for _, raw := range []string{`{"lon":0,"lat":0}`, `{"lon":181,"lat":0}`, `{"lon":0,"lat":91}`, `{"lon":1}`, `{"lon":1,"lat":2,"alt":3}`, `{"lon":"1","lat":2}`, `{"lon":null,"lat":2}`, `{"lon":1,"lat":null}`} {
 		if _, err := decodeFieldValue(field, json.RawMessage(raw)); err == nil {
 			t.Fatalf("decode %s succeeded", raw)
 		}

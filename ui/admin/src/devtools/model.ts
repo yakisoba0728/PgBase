@@ -9,9 +9,9 @@ import { dangerousStatement, diffPlan, type ChangeItem } from "../schema/draft";
 // ---------------------------------------------------------------------------
 
 /** The export without the skipped collections; auth realms stay, since import refuses to drop them. */
-export function pickCollections(document: SchemaDocument, skip: string[]): SchemaDocument {
-  if (skip.length === 0) return document;
-  return { ...document, collections: document.collections.filter((collection) => !skip.includes(collection.name)) };
+export function pickCollections(document: SchemaDocument, skip: string[]) {
+  const collections = document.collections ?? [];
+  return { ...document, collections: skip.length ? collections.filter((collection) => !skip.includes(collection.name)) : collections };
 }
 
 interface ImportSection {
@@ -21,22 +21,20 @@ interface ImportSection {
   danger: boolean;
 }
 
-/** One section per collection; an auth registration step repeats its collection and is folded in.
- * A collection absent from the normalized document is being deleted. */
+/** New collections are created with scalar fields first. Show the final definition
+ * with all the SQL steps, leaving the approved document untouched. */
 export function importSections(preview: SchemaImportPreview, catalog: Collection[]): ImportSection[] {
-  const kept = new Set([...preview.document.collections, ...(preview.document.authCollections ?? [])].map((entry) => entry.name));
+  const kept = new Set([...(preview.document.collections ?? []), ...(preview.document.authCollections ?? [])].map((entry) => entry.name));
   const sections = new Map<string, ImportSection>();
   for (const change of preview.changes) {
     const name = change.definition.name;
-    const sql = change.sql ?? [];
     const known = sections.get(name);
-    if (known) {
-      known.sql.push(...sql);
-      known.danger ||= sql.some(dangerousStatement);
-      continue;
-    }
-    const items = diffPlan(catalog.find((collection) => collection.name === name), kept.has(name) ? change.definition : undefined);
-    sections.set(name, { name, items, sql: [...sql], danger: items.some((item) => item.danger) || sql.some(dangerousStatement) });
+    // A registration-only step carries no replacement fields or DDL.
+    if (known && !change.sql?.length && !change.definition.fields?.length && !change.definition.indexes?.length) continue;
+    const sql = [...(known?.sql ?? []), ...(change.sql ?? [])];
+    const next = kept.has(name) ? { ...change.definition, fields: change.definition.fields ?? [] } : undefined;
+    const items = diffPlan(catalog.find((collection) => collection.name === name), next);
+    sections.set(name, { name, items, sql, danger: items.some((item) => item.danger) || sql.some(dangerousStatement) });
   }
   return [...sections.values()];
 }

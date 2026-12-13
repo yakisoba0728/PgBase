@@ -69,6 +69,23 @@ export async function typedRecords(): Promise<void> {
   const textID: NotesCreate = { id: "CaseSensitive01", text: "an exact text ID" };
   await typed.records("notes").create(textID, "typed-create-0007");
   await posts.update("id", { price: "10.00" }, "\"etag\"");
+  const visibleAuthor: string | null = post.author;
+  void visibleAuthor;
+  await posts.updateWithETag("id", { author: "author", external_id: null, "views+": 1 }, "\"etag\"");
+  // @ts-expect-error a required relation can be hidden on read but cannot be cleared.
+  await posts.update("id", { author: null }, "\"etag\"");
+  // @ts-expect-error the ETag variant has the same write contract.
+  await posts.updateWithETag("id", { author: null }, "\"etag\"");
+  // @ts-expect-error generated fields cannot be updated.
+  await posts.update("id", { touched: "2026-01-01T00:00:00Z" }, "\"etag\"");
+  // @ts-expect-error a text identity can be set on create only.
+  await typed.records("notes").update("id", { id: "new-id" }, "\"etag\"");
+  const part = { blob: new Blob(["file"], { type: "text/plain" }), filename: "cover.txt" };
+  await typed.batchMultipart<PostsRecord>([
+    { method: "PATCH", url: "/api/v1/user/collections/posts/records/id", body: { title: "new", cover: { $file: "cover" } } },
+  ], { cover: part });
+  // @ts-expect-error JSON requests cannot reference multipart file parts.
+  await typed.batchRequests<PostsRecord>([{ method: "PATCH", url: "/posts/id", body: { cover: { $file: "cover" } } }]);
 
   const stats = typed.records("post_stats");
   assertType<Equal<typeof stats, Records<PostStatsRecord2, never>>>();
@@ -77,6 +94,8 @@ export async function typedRecords(): Promise<void> {
   void total;
   // @ts-expect-error a view has no create input.
   await stats.create({}, "typed-create-0008");
+  // @ts-expect-error a view cannot be updated either.
+  await stats.update("id", {}, "\"etag\"");
 
   const profile = await typed.realm("members").profile<AuthRealms["members"]["profile"]>();
   const displayName: string = profile.display_name;

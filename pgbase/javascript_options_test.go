@@ -64,8 +64,9 @@ func TestJavaScriptHooksBypassRequiresOperatorOptIn(t *testing.T) {
 
 func TestJavaScriptHostPolicyHasOneOwnerAndNormalizesIdempotently(t *testing.T) {
 	root := t.TempDir()
+	command := extensionTestExecutable(t)
 	legacy := JavaScriptOptions{Directory: root, PocketBaseCompatibility: PocketBaseCompatibilityOptions{
-		FilesystemRoot: root, HTTPAllowedOrigins: []string{"https://example.test"}, Commands: map[string]string{"echo": "/bin/echo"},
+		FilesystemRoot: root, HTTPAllowedOrigins: []string{"https://example.test"}, Commands: map[string]string{"echo": command},
 	}}
 	normalized, err := legacy.normalized()
 	canonicalRoot, pathErr := filepath.EvalSymlinks(root)
@@ -77,7 +78,7 @@ func TestJavaScriptHostPolicyHasOneOwnerAndNormalizesIdempotently(t *testing.T) 
 	}
 	legacy.PocketBaseCompatibility.Commands["echo"] = "/unapproved"
 	legacy.PocketBaseCompatibility.HTTPAllowedOrigins[0] = "https://unapproved.test"
-	if normalized.Host.Commands["echo"] != "/bin/echo" || normalized.Host.HTTPAllowedOrigins[0] != "https://example.test" {
+	if normalized.Host.Commands["echo"] != command || normalized.Host.HTTPAllowedOrigins[0] != "https://example.test" {
 		t.Fatal("normalized host policy retained caller-owned configuration")
 	}
 	if _, err := normalized.normalized(); err != nil {

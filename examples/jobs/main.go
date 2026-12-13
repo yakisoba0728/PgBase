@@ -23,8 +23,8 @@ func main() {
 		Name:     "example-cleanup",
 		Schedule: pgbase.JobSchedule(time.Minute),
 		Handler: func(ctx context.Context, run pgbase.JobRun) error {
-			// Store run.RunKey() with an external effect before performing it.
-			// That makes a retry after a crash harmless.
+			// Use run.OccurrenceKey() as the idempotency key for an external
+			// effect. It stays stable on retry. Each attempt has its own RunKey().
 			log.Printf("cleanup job %s fence %d", run.Name, run.FenceGeneration)
 			return ctx.Err()
 		},

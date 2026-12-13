@@ -23,6 +23,8 @@ export interface RequestOptions {
   query?: Query;
   body?: unknown;
   signal?: AbortSignal;
+  /** Stop a CSRF retry without cancelling a request already in flight. */
+  retrySignal?: AbortSignal;
   headers?: Record<string, string>;
   /** Outlives the page (a sign-out followed at once by a reload or tab close). */
   keepalive?: boolean;
@@ -85,7 +87,7 @@ export function captureSessionScope() {
 
 // The scope includes body decoding, not just arrival of the response headers.
 // A CSRF rejection is safe to retry once, but only in the original session.
-async function withCsrfRecovery<T>(attempt: () => Promise<T>): Promise<T> {
+async function withCsrfRecovery<T>(attempt: () => Promise<T>, retrySignal?: AbortSignal): Promise<T> {
   const scope: RequestScope = { generation, administrator: identity() };
   try {
     return await inScope(scope, attempt);
@@ -106,6 +108,8 @@ async function withCsrfRecovery<T>(attempt: () => Promise<T>): Promise<T> {
     const renewed = await inScope(scope, () => flight.promise);
     if (renewed === null) throw error;
     if (renewed !== scope.administrator) throw sessionChanged();
+    // The first attempt was definitively refused. Preserve that result if the caller stopped.
+    if (retrySignal?.aborted) throw error;
     return inScope(scope, attempt);
   }
 }
@@ -228,7 +232,7 @@ export function requestWithHeaders<T>(
     if (text === "") return { data: undefined as T, headers: response.headers };
     try { return { data: parseJson(text) as T, headers: response.headers }; }
     catch { throw new ApiError(response.status, "invalid_response", "Response body is not valid JSON"); }
-  });
+  }, options.retrySignal);
 }
 
 export async function request<T>(

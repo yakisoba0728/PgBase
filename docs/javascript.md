@@ -65,9 +65,13 @@ The source root contains `pgbase.scripts.json`:
 
 `pgbase.scripts/v2` selects the native `require("pgbase")` runtime without external-product globals. Existing `pgbase.scripts/v1` manifests explicitly select the legacy adapter, including `$app`, `Record`, and other legacy globals. Validation, invocation, and frozen watch snapshots preserve the same runtime selection.
 
-Handlers are synchronous CommonJS exports. A module may `require("pgbase")` or a relative `.js`/`.json` file from the immutable bundle. There is no npm/package lookup, filesystem fallback, remote import, ESM loader, `process`, Node core module, browser DOM, network client, timer, event loop, or Promise support. Relative imports, JSON modules, and CommonJS cycles are supported. Source maps do not fetch files or URLs.
+Handlers are synchronous CommonJS exports. A module may `require("pgbase")` or a relative `.js`, `.json` or `.ts` file from the immutable bundle. Use forward slashes and match the file's case even on Windows. CommonJS imports check the exact name first, then append `.js`, `.json` and `.ts` in that order. Migration validation checks each `require()` in the same order. The bundle loader transpiles TypeScript to CommonJS without type checking.
 
-The loader rejects absolute/traversing paths, symlinks, special files, missing exports, unknown manifest fields, and route or migration ID conflicts. Each source file is at most 1 MiB; a bundle is at most 8 MiB and 128 source files. The deterministic digest covers the manifest and every loaded source byte. Runtime values and module globals are fresh for each root invocation.
+Manifest entry points and dependency declarations retain their historical order of `.js`, `.ts`, then `.json` when the extension is omitted. If both `config.json` and `config.ts` exist, the manifest name `config` selects TypeScript while `require("./config")` loads JSON. Use explicit extensions when names overlap. Keep existing migration declarations unchanged to preserve their checksums.
+
+There is no npm/package lookup, filesystem fallback, remote import, ESM loader, `process`, Node core module, browser DOM, network client, timer, event loop, or Promise support. Relative imports, JSON modules, and CommonJS cycles are supported. Source maps do not fetch files or URLs.
+
+The loader rejects absolute/traversing paths, symlinks, special files, missing exports, unknown manifest fields, and route or migration ID conflicts. The manifest may start with a UTF-8 byte order mark. Each input module is at most 1 MiB. The bundle allows 128 modules and up to 8 MiB of sources both before and after TypeScript transformation. The runtime digest covers the manifest and executable modules. Watch snapshots use a separate digest of the original sources, so even a comment-only TypeScript edit refreshes the snapshot. Reloading compiles each original TypeScript module once. Runtime values and module globals are fresh for each root invocation.
 
 When upgrading a v1 bundle to v2, keep each already-applied migration and its dependencies unchanged and set that migration’s `"runtimeFormat": "pgbase.scripts/v1"`. This preserves its historical checksummed envelope and uses legacy bindings for validation, Up, and Down. Omitted `runtimeFormat` defaults to the bundle format; new v2 migrations use native bindings. Changing an applied migration’s runtime format changes its checksum and is rejected by the ledger.
 
@@ -89,6 +93,25 @@ Generate the native TypeScript declaration with `pgbase js types [FILE]` (`sdk/j
 | `exact` | `exact(value)` | Preserves a JSON number lexeme that cannot be represented safely by a JavaScript `number`, including large integers and decimals. |
 
 Host arguments and results use a strict JSON codec. `undefined`, cycles, non-finite numbers, unsupported objects, and integers outside JavaScript's safe range are rejected. Omit optional properties instead of assigning `undefined`. Use `pgbase.exact("9007199254740993.125")` for exact output and keep exact input values as the opaque exact-number object supplied by PgBase.
+
+## Legacy local file paths
+
+With a v1 manifest, the `os` capability and an operator-configured `Host.FilesystemRoot`, `$os.getwd()` and `$os.tempDir()` both return the configured root. Use `$filepath.join()` to build host paths and `$os.dirFS(root)` to read within a directory.
+
+The native `require("pgbase").filesystem` API interprets paths relative to the configured root, even when the name starts with a drive or root separator. Pass a relative name such as `assets/logo.png` when sharing a path between the two APIs.
+
+```js
+const assets = $os.dirFS($filepath.join($os.getwd(), "assets"));
+for (const entry of assets.readDir()) {
+  if (!entry.isFile()) continue;
+  const bytes = assets.readFile(entry.name());
+  // bytes is a Uint8Array. entry.info() returns the file metadata.
+}
+```
+
+`dirFS.readFile()` now returns the same byte array as `$os.readFile()`. Remove any manual Base64 decoding from older scripts. `dirFS.readDir()` now returns `DirEntry` objects like `$os.readDir()`. Call `entry.name()` and `entry.isDir()` instead of reading raw properties.
+
+`$filepath.glob(pattern)` uses the `os` capability and returns paths relative to the configured root. `$filepath.walk(root)` and `$filepath.walkDir(root)` use the `filesystem` capability. Both return paths relative to the directory being walked, omit that directory itself and use forward slashes in the result. The `dirFS` methods `walk()` and `walkDir()` use the `os` capability and accept an optional subdirectory.
 
 ## Extension object storage
 

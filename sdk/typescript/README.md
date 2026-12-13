@@ -41,9 +41,27 @@ await client.batchMultipart(requests, files, { scope: "public" });
 
 The scope maps to `/api/v1/public/collections/...` and never sends the `Authorization` header, even when a user is signed in, because the anonymous routes refuse one. `batchMultipart` always sends the `requests` part before the file parts, as anonymous batches require. The default scope stays `"user"`. Record event streams (`events()`) are user-only and reject with `unsupported_record_scope`; guests subscribe through `client.realtime.subscribe`.
 
+## File uploads
+
+`files(collection, recordID).upload(field, blob, filename)` and `batchMultipart` send only the part of each filename after the last `/` or `\`. For example, `C:\fakepath\(final).txt` becomes `(final).txt`. Set the Blob's media type to match its contents, for example `new Blob(["hello"], { type: "text/plain" })`.
+
+An empty name or a path ending in either separator fails locally. `upload` rejects with `invalid_file` before reading the Blob. `batchMultipart` throws `invalid_batch_file` before sending the batch.
+
 ## Protected file downloads
 
 `files(collection, recordID).mintDownloadToken(fileID)` returns a short-lived token, and `download(fileID, token, variant?, signal?)` fetches the bytes as a `Blob` with the current bearer. The download URL from `downloadURL` still needs that bearer, so it works with `fetch` but not as a plain `<img src>`, `<a href>` or `window.open` target; for display use `URL.createObjectURL(await files.download(fileID, token))`, and for files of a public field use `FileInfo.publicUrl`. Errors map like other requests, including `503 file_busy` with `retryAfter`, and a download that finishes after an auth change rejects with `session_changed`. Identical concurrent downloads do not cancel each other.
+
+## Request bodies
+
+Low-level `send` defaults string bodies to `application/json` and preserves an explicit `Content-Type`. When sending JSON bytes in a `Uint8Array` or `ArrayBuffer`, set the header yourself. For `FormData`, omit it so `fetch` can supply the multipart boundary.
+
+```ts
+await client.send("/api/v1/user/collections/notes/records", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: new TextEncoder().encode(JSON.stringify({ title: "Hello" })),
+});
+```
 
 ## Request cancellation
 
@@ -161,7 +179,11 @@ await posts.create({ title: "Hello", price: "9.99" }, "create-post-0001"); // ch
 const profile = await client.realm("members").profile<AuthRealms["members"]["profile"]>();
 ```
 
-`records(name)` infers the record type for every name in the map, and `create` takes the generated create input (plus the `field+`/`+field`/`field-` modifiers). Views map to `create: never`, so a create call on a view does not compile. Names outside the map, explicit `records<T>(name)` calls and a client constructed without the type parameter keep the untyped `RecordData` API, so existing code compiles unchanged. Regenerate the file whenever the schema changes, for example in CI from an exported document with `--schema pgbase-schema.json`; the server's wire types are documented in `docs/schema-import-export.md`. Administrator tools can download the same file with `adminClient.schemaTypes("ts")`.
+`records(name)` infers the record type for each name in the map. `create` takes the generated create input plus the `field+`, `+field` and `field-` modifiers. `update` and `updateWithETag` accept a subset of those writable fields and the current ETag. Pass the record ID as the first argument and omit it from the patch. For example, a required relation can be `null` in a response when its target is hidden. A patch can omit that relation or supply an ID, but cannot set it to `null`. Views map to `create: never`, which rules out both creates and updates.
+
+File fields are omitted from generated record types. For a multipart batch, `batchMultipart<PostsRecord>` accepts a file reference such as `body: { cover: { $file: "part1" } }` with a matching entry in the files map.
+
+Names outside the map and clients constructed without the type parameter default to `RecordData`. You can also supply a record type explicitly with `records<T>(name)`. Regenerate the file whenever the schema changes, for example in CI from an exported document with `--schema pgbase-schema.json`. The server's wire types are documented in `docs/schema-import-export.md`. Administrator tools can download the same file with `adminClient.schemaTypes("ts")`.
 
 ## Text record identities
 

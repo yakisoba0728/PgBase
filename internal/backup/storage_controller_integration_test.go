@@ -38,6 +38,77 @@ func (*blockingRepository) Get(context.Context, string) (Entry, error) { return 
 func (*blockingRepository) Delete(context.Context, string) error       { return ErrNotFound }
 func (*blockingRepository) Discard(context.Context, string) error      { return nil }
 
+func TestCanceledLocalPublicationClearsOnlyItsOwnUnusedFence(t *testing.T) {
+	ctx := t.Context()
+	pool, err := database.Open(ctx, testutil.NewDatabase(t), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err = migrate.New(pool, nil).Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	local := NewLocalRepository(t.TempDir())
+	controller, err := NewStorageController(ctx, pool, bytes.Repeat([]byte("k"), 32), local, StorageConfig{Driver: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		priorFence  bool
+		archive     bool
+		wantPending bool
+	}{
+		{name: "new"},
+		{name: "retry", priorFence: true, wantPending: true},
+		{name: "orphaned archive", archive: true, wantPending: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			id := uuid.NewString()
+			if test.priorFence {
+				if _, err := pool.Exec(ctx, `insert into pgbase_meta.backup_storage_operations(backup_id,settings_revision,status) values($1,1,'pending')`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.archive {
+				if err := os.WriteFile(local.archive(id), []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Cancel at the end of the copy, after the controller's INSERT but
+			// before the temporary file can be published.
+			upload, cancel := context.WithCancel(ctx)
+			defer cancel()
+			err := controller.Publish(upload, Entry{ID: id}, cancelingArchiveReader{cancel})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled upload = %v", err)
+			}
+			if err := controller.RecoverPending(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var total, pending int
+			if err := pool.QueryRow(ctx, `select count(*), count(*) filter (where status='pending')
+ from pgbase_meta.backup_storage_operations where backup_id=$1`, id).Scan(&total, &pending); err != nil {
+				t.Fatal(err)
+			}
+			if total != pending || (pending == 1) != test.wantPending {
+				t.Fatalf("operation rows = %d, pending = %d, want pending = %v", total, pending, test.wantPending)
+			}
+			if test.archive {
+				if raw, err := os.ReadFile(local.archive(id)); err != nil || string(raw) != "old" {
+					t.Fatalf("orphaned archive = %q, %v", raw, err)
+				}
+				if err := controller.Delete(ctx, id); err != nil || !local.publicationAbsent(id) {
+					t.Fatalf("first delete of orphaned archive = %v", err)
+				}
+				if err := pool.QueryRow(ctx, `select count(*) from pgbase_meta.backup_storage_operations where backup_id=$1`, id).Scan(&total); err != nil || total != 0 {
+					t.Fatalf("operation rows after first delete = %d, err = %v", total, err)
+				}
+			}
+		})
+	}
+}
+
 func TestBackupStorageControllerS3SettingsProbeAndTransitionFence(t *testing.T) {
 	endpoint := os.Getenv("PGBASE_TEST_S3_ENDPOINT")
 	if endpoint == "" {

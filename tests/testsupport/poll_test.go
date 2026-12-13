@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,29 +24,26 @@ func TestPollRetriesUntilTheConditionSucceeds(t *testing.T) {
 }
 
 func TestPollStopsImmediatelyWhenItsParentIsCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	started := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- Poll(ctx, time.Hour, time.Hour, time.Minute, func(context.Context) (bool, error) {
-			close(started)
-			return false, errors.New("still waiting")
-		})
-	}()
-	<-started
-	startedAt := time.Now()
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- Poll(ctx, time.Hour, time.Hour, time.Minute, func(context.Context) (bool, error) {
+				return false, errors.New("still waiting")
+			})
+		}()
+		// Wait for Poll to block on its retry timer before canceling.
+		synctest.Wait()
+		startedAt := time.Now()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("Poll() error = %v, want context.Canceled", err)
 		}
-		if elapsed := time.Since(startedAt); elapsed > 100*time.Millisecond {
+		if elapsed := time.Since(startedAt); elapsed != 0 {
 			t.Fatalf("Poll() cancellation took %s", elapsed)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("Poll did not stop after parent cancellation")
-	}
+	})
 }
 
 func TestPollReturnsDeadlineAndLastAttemptError(t *testing.T) {

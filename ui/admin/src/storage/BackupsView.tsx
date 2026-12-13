@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { JobProgress } from "../components/JobProgress";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Facts } from "../components/Facts";
 import { RiAddLine, RiArchive2Line, RiDownload2Line, RiErrorWarningLine, RiHistoryLine, RiUpload2Line } from "@remixicon/react";
 import { backupDownloadPath, createBackup, deleteBackup, restoreBackup, uploadBackup, type BackupEntry } from "../api/backups";
@@ -18,12 +18,13 @@ import { toast } from "../components/Toast";
 import { useT, type Translate } from "../i18n";
 import { useTimeFormat } from "../app/format";
 import { useSearchState } from "../app/search";
+import { createStore } from "../app/store";
 import { Link } from "react-router";
 import { trackOperation } from "../app/operations";
 import { settingsQuery } from "../system/queries";
-import { BackupJobStrip, useJobBusy, useShownJob } from "./BackupJob";
+import { BackupJobStrip, backupWriteKey, useBackupJob } from "./BackupJob";
 import { formatBytes } from "../app/format";
-import { backupJobQuery, backupStorageQuery, backupsQuery, useBackupsConsole } from "./queries";
+import { backupJobQuery, backupStorageQuery, backupsQuery, runningBackupJobsQuery, useBackupsConsole } from "./queries";
 import "../styles/storage.css";
 
 const offTextId = "backups-off-text";
@@ -37,70 +38,113 @@ function locationText(t: Translate, settings: BackupStorageSettings | undefined)
   return `s3://${settings.bucket}${settings.prefix ? `/${settings.prefix}` : ""}`;
 }
 
+function useBackupStartError() {
+  const t = useT();
+  const queryClient = useQueryClient();
+  return async (error: unknown, scope: ReturnType<typeof captureSessionScope>) => {
+    if (!scope.isCurrent()) return;
+    toast(errorText(t, error), "danger");
+    // The server may have started the job. Keep the mutation pending through a fresh read, even if an earlier read is in flight.
+    await queryClient.cancelQueries({ queryKey: runningBackupJobsQuery.queryKey });
+    if (!scope.isCurrent()) return;
+    // Preserve the original error. useBackupJob keeps writes locked if this read fails too.
+    await queryClient.fetchQuery({ ...runningBackupJobsQuery, staleTime: 0 }).catch(() => undefined);
+  };
+}
+
+// Keep cancellation and progress with the mutation so a newly mounted
+// toolbar can reconnect while the original upload is still in flight.
+const uploadKey = [...backupWriteKey, "upload"] as const;
+interface ArchiveUpload {
+  file: File;
+  scope: ReturnType<typeof captureSessionScope>;
+  controller: AbortController;
+  progress: ReturnType<typeof createStore<number>>;
+}
+
+function UploadProgress({ upload }: { upload: ArchiveUpload }) {
+  const t = useT();
+  const fraction = upload.progress.use();
+  return (
+    <JobProgress
+      title={t("storage.backups.upload")}
+      state="running"
+      detail={t("storage.backups.uploading", { name: upload.file.name, size: formatBytes(upload.file.size) })}
+      done={fraction}
+      total={1}
+      action={<Button size="sm" variant="secondary" onClick={() => upload.controller.abort()}>{t("common.cancel")}</Button>}
+    />
+  );
+}
+
 /** Header actions: start a backup or upload an archive; a started job goes into the URL. */
 export function BackupsActions() {
   const t = useT();
   const queryClient = useQueryClient();
-  const { update } = useSearchState();
-  const busy = useJobBusy();
+  const { params, update } = useSearchState();
+  const { off, listed } = useBackupsConsole();
+  const { busy } = useBackupJob(listed);
+  const onStartError = useBackupStartError();
+  const selection = params.get("backup");
+  // Opening and then closing another archive is a new choice, even when both URLs end up with no selection.
+  const selectionVersion = useRef(0);
+  useLayoutEffect(() => { selectionVersion.current++; }, [selection]);
   // Kept in place, disabled, pointing at the screen's explanation of why.
-  const { off } = useBackupsConsole();
   const reason = off ? { title: t("storage.backups.offTitle"), "aria-describedby": offTextId } : {};
 
   const create = useMutation({
+    mutationKey: backupWriteKey,
     mutationFn: (scope: ReturnType<typeof captureSessionScope>) => scope.run(createBackup),
     onSuccess: (started, scope) => {
       if (!scope.isCurrent()) return;
       queryClient.setQueryData(backupJobQuery(started.id).queryKey, started);
       trackOperation({ kind: "backup", id: started.id, subject: started.backupId });
-      update({ job: started.id });
     },
-    onError: (error, scope) => { if (scope.isCurrent()) toast(errorText(t, error), "danger"); },
+    onError: onStartError,
   });
-  const abort = useRef<AbortController | null>(null);
-  const [fraction, setFraction] = useState(0);
+  const activeUpload = useMutationState({
+    filters: { mutationKey: uploadKey, exact: true, status: "pending" },
+    select: (mutation) => mutation.state.variables as ArchiveUpload,
+  }).find((item) => item.scope.isCurrent());
   const upload = useMutation({
-    mutationFn: ({ file, scope }: { file: File; scope: ReturnType<typeof captureSessionScope> }) => scope.run(() => {
-      const controller = new AbortController();
-      abort.current = controller;
-      setFraction(0);
-      return uploadBackup(file, controller.signal, (progress) => { if (scope.isCurrent()) setFraction(progress); });
-    }),
-    onSuccess: (entry, { scope }) => {
+    mutationKey: uploadKey,
+    mutationFn: ({ file, scope, controller, progress }: ArchiveUpload) => scope.run(() =>
+      uploadBackup(file, controller.signal, (value) => { if (scope.isCurrent()) progress.set(value); })),
+    onSuccess: (_entry, { scope }) => {
       if (!scope.isCurrent()) return;
       toast(t("storage.backups.uploaded"));
-      update({ backup: entry.id });
     },
-    onError: (error, { scope }) => {
+    onError: (error, { scope, controller }) => {
       if (!scope.isCurrent()) return;
-      if (abort.current?.signal.aborted) toast(t("storage.backups.uploadCanceled"), "info");
+      if (controller.signal.aborted) toast(t("storage.backups.uploadCanceled"), "info");
       else toast(errorText(t, error), "danger");
     },
     // A cancel or failure after the body was sent may still have stored the archive: list what the server has.
     onSettled: (_entry, _error, { scope }) => { if (scope.isCurrent()) return queryClient.invalidateQueries({ queryKey: backupsQuery.queryKey }); },
   });
   const onFile = ([file]: File[]) => {
-    if (!file) return;
-    if (!/\.(tar\.gz|tgz)$/i.test(file.name)) toast(t("storage.backups.uploadOnly"), "danger");
-    else upload.mutate({ file, scope: captureSessionScope() });
+    if (!file || queryClient.isMutating({ mutationKey: backupWriteKey })) return;
+    if (!/\.(tar\.gz|tgz)$/i.test(file.name)) return toast(t("storage.backups.uploadOnly"), "danger");
+    const version = selectionVersion.current;
+    upload.mutate({ file, scope: captureSessionScope(), controller: new AbortController(), progress: createStore(0) }, {
+      // Only the screen that started the upload may select it, and only if the user has not moved on.
+      onSuccess: (entry, { scope }) => {
+        if (scope.isCurrent() && selectionVersion.current === version) update({ backup: entry.id });
+      },
+    });
   };
 
   return (
     <>
-      <RefreshButton queryKey={backupsQuery.queryKey} />
-      {upload.isPending && upload.variables ? (
-        <JobProgress
-          title={t("storage.backups.upload")}
-          state="running"
-          detail={t("storage.backups.uploading", { name: upload.variables.file.name, size: formatBytes(upload.variables.file.size) })}
-          done={fraction}
-          total={1}
-          action={<Button size="sm" variant="secondary" onClick={() => abort.current?.abort()}>{t("common.cancel")}</Button>}
-        />
+      <RefreshButton queryKey={["backups"]} />
+      {activeUpload ? (
+        <UploadProgress upload={activeUpload} />
       ) : (
         <FileButton size="sm" icon={RiUpload2Line} accept=".tar.gz,.tgz,application/gzip" disabled={busy || off} {...reason} onFiles={onFile}>{t("storage.backups.upload")}</FileButton>
       )}
-      <Button size="sm" icon={RiAddLine} data-new loading={create.isPending} disabled={busy || off} {...reason} onClick={() => create.mutate(captureSessionScope())}>{t("storage.backups.create")}</Button>
+      <Button size="sm" icon={RiAddLine} data-new loading={create.isPending} disabled={busy || off} {...reason} onClick={() => create.mutate(captureSessionScope(), {
+        onSuccess: (started, scope) => { if (scope.isCurrent()) update({ job: started.id }); },
+      })}>{t("storage.backups.create")}</Button>
     </>
   );
 }
@@ -115,8 +159,7 @@ export function BackupsView() {
   const storage = useQuery({ ...backupStorageQuery, enabled: listed });
   const openId = params.get("backup");
   const open = backups.data?.find((item) => item.id === openId);
-  const jobId = useShownJob();
-  const busy = useJobBusy();
+  const { id: jobId, busy } = useBackupJob(listed);
   const close = () => update({ backup: null });
   const location = locationText(t, storage.data);
   const q = params.get("q") ?? "";
@@ -180,9 +223,10 @@ export function BackupsView() {
 
   let pane = null;
   if (open) pane = <BackupPane key={open.id} backup={open} location={location} jobRunning={busy} onClose={close} />;
-  // The full list is loaded, so an archive missing from it once it settles does not exist (an upload arrives with the refetch).
-  else if (openId && backups.data && !backups.isFetching) pane = <EmptyState icon={RiErrorWarningLine}>{t("common.notFound")}</EmptyState>;
-  else if (openId && !backups.isError) pane = <Skeleton variant="pane" />;
+  // A failed refresh leaves an older list, which cannot establish that the selected archive is missing.
+  else if (openId && backups.isSuccess && !backups.isFetching) {
+    pane = <EmptyState icon={RiErrorWarningLine} action={<Button variant="secondary" onClick={close}>{t("common.close")}</Button>}>{t("common.notFound")}</EmptyState>;
+  } else if (openId && !backups.isError) pane = <Skeleton variant="pane" />;
   return <SplitView list={list} paneLabel={t("storage.backups.detail")} onClose={close} pane={pane} />;
 }
 
@@ -210,28 +254,27 @@ function BackupPane({ backup, location, jobRunning, onClose }: { backup: BackupE
   const queryClient = useQueryClient();
   const { update } = useSearchState();
   const [dialog, setDialog] = useState<"delete" | "restore" | null>(null);
+  const onStartError = useBackupStartError();
 
   const remove = useMutation({
+    mutationKey: backupWriteKey,
     mutationFn: (scope: ReturnType<typeof captureSessionScope>) => scope.run(() => deleteBackup(backup.id)),
     onSuccess: (_result, scope) => {
       if (!scope.isCurrent()) return;
       toast(t("storage.backups.deleted"));
-      setDialog(null);
-      update({ backup: null });
       void queryClient.invalidateQueries({ queryKey: backupsQuery.queryKey });
     },
     onError: (error, scope) => { if (scope.isCurrent()) toast(errorText(t, error), "danger"); },
   });
   const restore = useMutation({
+    mutationKey: backupWriteKey,
     mutationFn: (scope: ReturnType<typeof captureSessionScope>) => scope.run(() => restoreBackup(backup.id)),
     onSuccess: (started, scope) => {
       if (!scope.isCurrent()) return;
       queryClient.setQueryData(backupJobQuery(started.id).queryKey, started);
       trackOperation({ kind: "restore", id: started.id, subject: started.backupId });
-      setDialog(null);
-      update({ job: started.id, backup: null });
     },
-    onError: (error, scope) => { if (scope.isCurrent()) toast(errorText(t, error), "danger"); },
+    onError: onStartError,
   });
   const name = fileName(backup);
   const typed = { phrase: name, label: t("common.typeToConfirm", { name }) };
@@ -259,9 +302,13 @@ function BackupPane({ backup, location, jobRunning, onClose }: { backup: BackupE
         <Button variant="secondary" icon={RiHistoryLine} disabled={jobRunning} onClick={() => setDialog("restore")}>{t("storage.backups.restore")}</Button>
       </footer>
       <ConfirmDialog open={dialog === "delete"} danger title={t("storage.backups.deleteTitle")} message={t("storage.backups.deleteText")} confirmLabel={t("storage.backups.delete")}
-        busy={remove.isPending} typed={typed} onConfirm={() => remove.mutate(captureSessionScope())} onCancel={() => setDialog(null)} />
+        busy={remove.isPending} confirmDisabled={jobRunning} typed={typed} onConfirm={() => remove.mutate(captureSessionScope(), {
+          onSuccess: (_result, scope) => { if (scope.isCurrent()) onClose(); },
+        })} onCancel={() => setDialog(null)} />
       <ConfirmDialog open={dialog === "restore"} danger title={t("storage.backups.restoreTitle")} message={t("storage.backups.restoreLead")} confirmLabel={t("storage.backups.restore")}
-        busy={restore.isPending} typed={typed} onConfirm={() => restore.mutate(captureSessionScope())} onCancel={() => setDialog(null)}>
+        busy={restore.isPending} confirmDisabled={jobRunning} typed={typed} onConfirm={() => restore.mutate(captureSessionScope(), {
+          onSuccess: (started, scope) => { if (scope.isCurrent()) update({ job: started.id, backup: null }); },
+        })} onCancel={() => setDialog(null)}>
         <ul className="storage-steps">
           <li>{t("storage.backups.restoreStep1")}</li>
           <li>{t("storage.backups.restoreStep2", { time: created })}</li>

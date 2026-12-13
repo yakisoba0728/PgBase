@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -44,17 +45,27 @@ func TestJavaScriptLocalSystemServesRootedFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(external, "outside.txt"), []byte("outside"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(external, "outside.txt"), filepath.Join(files, "outside.txt")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(external, "thumb.png"), filepath.Join(files, "escape-thumb.png")); err != nil {
-		t.Fatal(err)
+	linkedThumb := "escape-thumb.png"
+	if runtime.GOOS == "windows" {
+		target, err := filepath.Rel(files, external)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extensionDirectoryLink(t, files, "external", target)
+		linkedThumb = "external/thumb.png"
+	} else {
+		if err := os.Symlink(filepath.Join(external, "outside.txt"), filepath.Join(files, "outside.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(external, "thumb.png"), filepath.Join(files, linkedThumb)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	manifest := `{"format":"pgbase.scripts/v1","routes":[{"method":"GET","pattern":"/extensions/local/file","access":"public","handler":{"module":"route.js","export":"run"},"capabilities":["filesystem"],"streamResponse":true},{"method":"HEAD","pattern":"/extensions/local/file","access":"public","handler":{"module":"route.js","export":"run"},"capabilities":["filesystem"],"streamResponse":true},{"method":"POST","pattern":"/extensions/local/thumb","access":"public","handler":{"module":"route.js","export":"thumb"},"capabilities":["filesystem"]},{"method":"GET","pattern":"/extensions/local/bad-serve","access":"public","handler":{"module":"route.js","export":"badServe"},"capabilities":["filesystem"],"streamResponse":true},{"method":"POST","pattern":"/extensions/local/bad-thumb","access":"public","handler":{"module":"route.js","export":"badThumb"},"capabilities":["filesystem"]},{"method":"POST","pattern":"/extensions/local/symlink-thumb","access":"public","handler":{"module":"route.js","export":"symlinkThumb"},"capabilities":["filesystem"]}]}`
 	if err := os.WriteFile(filepath.Join(dir, "pgbase.scripts.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "route.js"), []byte(`const fs=()=>$filesystem.local("assets");exports.run=(e)=>fs().serve(e.response,e.request,e.query.thumb?"image-thumb.png":"asset.txt",e.query.thumb?"image-thumb.png":"asset.txt");exports.thumb=()=>{fs().createThumb("image.png","image-thumb.png","1x1");return {status:204}};exports.badServe=(e)=>fs().serve(e.response,e.request,"../asset.txt","asset.txt");exports.badThumb=()=>{fs().createThumb("../image.png","image-thumb.png","1x1");return {status:204}};exports.symlinkThumb=()=>{fs().createThumb("image.png","escape-thumb.png","1x1");return {status:204}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "route.js"), []byte(`const fs=()=>$filesystem.local("assets");exports.run=(e)=>fs().serve(e.response,e.request,e.query.thumb?"image-thumb.png":"asset.txt",e.query.thumb?"image-thumb.png":"asset.txt");exports.thumb=()=>{fs().createThumb("image.png","image-thumb.png","1x1");return {status:204}};exports.badServe=(e)=>fs().serve(e.response,e.request,"../asset.txt","asset.txt");exports.badThumb=()=>{fs().createThumb("../image.png","image-thumb.png","1x1");return {status:204}};exports.symlinkThumb=()=>{fs().createThumb("image.png","`+linkedThumb+`","1x1");return {status:204}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fixture := newPublicUsersAppOptions(t, false, func(options *Options) {
@@ -91,5 +102,8 @@ func TestJavaScriptLocalSystemServesRootedFile(t *testing.T) {
 		if response.Code < http.StatusInternalServerError {
 			t.Fatalf("%s %s status=%d", request.method, request.path, response.Code)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(external, "thumb.png")); !os.IsNotExist(err) {
+		t.Fatalf("external thumbnail should not exist: %v", err)
 	}
 }

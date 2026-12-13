@@ -1,12 +1,33 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 )
+
+// Accept a Windows editor's leading BOM at the file boundary. Check the
+// bytes before encoding/json silently replaces invalid UTF-8 in strings.
+func utf8JSONInput(data []byte) ([]byte, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("JSON input is not valid UTF-8")
+	}
+	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), nil
+}
+
+func streamMatchesFile(stream io.Writer, info os.FileInfo) bool {
+	file, ok := stream.(*os.File)
+	if !ok || !info.Mode().IsRegular() {
+		return false
+	}
+	target, err := file.Stat()
+	return err == nil && os.SameFile(info, target)
+}
 
 // Terminal is the interactive half of a CLI invocation's standard input. It
 // exists so a test can script an interactive session without a controlling

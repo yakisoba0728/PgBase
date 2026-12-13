@@ -233,3 +233,42 @@ func TestUnchangedJobSchedulePreservesPendingOccurrence(t *testing.T) {
 		t.Fatalf("unchanged schedule replaced pending occurrence: old=%s retry=%v err=%v", old.ScheduledAt, retry, err)
 	}
 }
+
+func TestSchedulePaddingDoesNotReplacePendingOccurrence(t *testing.T) {
+	ctx := t.Context()
+	pool := jobsTestPool(t)
+	service := NewService(pool, nil, nil)
+	const schedule, zone = "\t@every 1h\r\n", "\u3000UTC \u00a0"
+	if err := service.Register(ctx, "padded", schedule, zone, true, func(context.Context, Job) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := service.claim(ctx)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim = %+v, %v", claims, err)
+	}
+	old := claims[0]
+	if old.Schedule != "@every 1h" || old.timezone != "UTC" {
+		t.Fatalf("stored schedule = %q %q", old.Schedule, old.timezone)
+	}
+	if err := service.complete(ctx, old, errors.New("retry")); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a definition saved before whitespace was trimmed. The console
+	// sends trimmed values even when an administrator only disables the job.
+	if _, err := pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET schedule=$2,timezone=$3 WHERE id=$1`, old.ID, schedule, zone); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ConfigureJob(ctx, old.ID, old.Schedule, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ScheduleInTimezone(ctx, old.Name, schedule, zone); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RequestRun(ctx, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := service.claim(ctx)
+	if err != nil || len(retry) != 1 || !retry[0].ScheduledAt.Equal(old.ScheduledAt) || retry[0].Schedule != old.Schedule || retry[0].timezone != old.timezone {
+		t.Fatalf("padding replaced pending occurrence: old=%+v retry=%+v err=%v", old, retry, err)
+	}
+}

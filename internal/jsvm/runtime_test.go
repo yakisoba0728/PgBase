@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,76 @@ func TestRuntimeTranspilesTypeScriptAndInitializesEveryVM(t *testing.T) {
 	}
 	if initialized.Load() < 2 {
 		t.Fatalf("initializer calls=%d", initialized.Load())
+	}
+}
+
+func TestRuntimeResolvesExtensionlessImportsLikeTheBundle(t *testing.T) {
+	directory := t.TempDir()
+	writeFile(t, directory, "pgbase.scripts.json", `{"format":"pgbase.scripts/v2","routes":[{"method":"GET","pattern":"/imports","access":"public","handler":{"module":"routes/main","export":"run"}}]}`)
+	writeFile(t, directory, "routes/main.json", `{"kind":"data"}`)
+	writeFile(t, directory, "routes/main.ts", `
+import { label } from "../lib/typed";
+export function run() {
+  return [label(), require("../lib/typed") === require("../lib/typed.ts"),
+          require("../lib/preferred").kind, require("../lib/preferred.ts").kind,
+          require("../lib/old.ts").kind];
+}`)
+	writeFile(t, directory, "lib/typed.ts", `export function label(): string { return require("./data").value; }`)
+	writeFile(t, directory, "lib/data.json", `{"value":"nested"}`)
+	writeFile(t, directory, "lib/preferred.js", `exports.kind = "js";`)
+	writeFile(t, directory, "lib/preferred.json", `{"kind":"json"}`)
+	writeFile(t, directory, "lib/preferred.ts", `export const kind = "ts";`)
+	writeFile(t, directory, "lib/preferred.ts.js", `exports.kind = "wrong";`)
+	writeFile(t, directory, "lib/old.ts.js", `exports.kind = "double";`)
+	bundle, err := jsvm.LoadBundle(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := jsvm.NewRuntime(bundle, jsvm.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	output, err := runtime.Invoke(t.Context(), jsvm.Invocation{Handler: bundle.Manifest().Routes[0].Handler})
+	if err != nil || string(output) != `["nested",true,"js","ts","double"]` {
+		t.Fatalf("output=%s err=%v", output, err)
+	}
+}
+
+func TestMigrationPreservesJSONResolutionBeforeTypeScript(t *testing.T) {
+	directory := t.TempDir()
+	writeFile(t, directory, "migration.js", `exports.up = () => require("./config").kind; exports.down = () => ({});`)
+	writeFile(t, directory, "config.ts", `export const kind = "ts";`)
+	writeFile(t, directory, "config.json", `{"kind":"json"}`)
+	manifest := func(dependencies string) {
+		writeFile(t, directory, "pgbase.scripts.json", `{"format":"pgbase.scripts/v1","migrations":[{"id":"202609100033_config","module":"migration.js","up":"up","down":"down","dependencies":`+dependencies+`}]}`)
+	}
+	manifest(`["config","config.json"]`)
+	bundle, err := jsvm.LoadBundle(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, envelope, err := bundle.MigrationBundle("202609100033_config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config.ts", "config.json", "migration.js"} {
+		if !strings.Contains(string(envelope), `"path":"`+name+`"`) {
+			t.Fatalf("historical migration checksum input is missing %q: %s", name, envelope)
+		}
+	}
+	runtime, err := jsvm.NewRuntime(frozen, jsvm.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
+	output, err := runtime.Invoke(t.Context(), jsvm.Invocation{Handler: jsvm.HandlerRef{Module: "migration.js", Export: "up"}})
+	if err != nil || string(output) != `"json"` {
+		t.Fatalf("frozen migration output=%s err=%v", output, err)
+	}
+	manifest(`["config.ts"]`)
+	if _, err := jsvm.LoadBundle(directory); err == nil || !strings.Contains(err.Error(), `undeclared dependency "config.json"`) {
+		t.Fatalf("migration must declare the module selected by require: %v", err)
 	}
 }
 
@@ -98,7 +169,8 @@ exports.create = function(input) {
   const record = pgbase.records.create({collection:"tasks", input:{amount:pgbase.exact(input.amount)}});
   return helper.response(record, calls);
 };`)
-	writeFile(t, directory, "lib/helper.js", `exports.response = (record, calls) => ({record, calls});`)
+	writeFile(t, directory, "lib/helper.js", `exports.response = require("./response").wrap;`)
+	writeFile(t, directory, "lib/response.js", `exports.wrap = (record, calls) => ({record, calls});`)
 	bundle, err := jsvm.LoadBundle(directory)
 	if err != nil {
 		t.Fatal(err)

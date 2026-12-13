@@ -6,19 +6,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
+
+func newTestHandler(t *testing.T, root string, spa bool) *Handler {
+	t.Helper()
+	h, err := New(root, spa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return h
+}
 
 func TestHandlerServesAssetsAndSPAWithoutServingMissingAssets(t *testing.T) {
 	root := t.TempDir()
 	writeSiteFile(t, root, "index.html", "<html>app</html>")
 	writeSiteFile(t, root, "assets/app-01234567.js", "console.log(1)")
-	h, err := New(root, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newTestHandler(t, root, true)
 	for _, test := range []struct {
 		method, target string
 		status         int
@@ -88,10 +100,7 @@ func TestHandlerRevalidatesHyphenatedPages(t *testing.T) {
 	for _, name := range names {
 		writeSiteFile(t, root, name, "content")
 	}
-	h, err := New(root, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newTestHandler(t, root, false)
 	for _, name := range names {
 		response := httptest.NewRecorder()
 		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/"+name, nil))
@@ -108,19 +117,12 @@ func TestHandlerRejectsTraversalAndEscapingSymlinks(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Symlink(outside, filepath.Join(root, "escape.txt")); err != nil {
-			t.Fatal(err)
-		}
+	targets := []string{"/../secret.txt", "/%2e%2e/secret.txt", "/%5Csecret.txt"}
+	if testsupport.TrySymlink(t, outside, filepath.Join(root, "escape.txt")) {
+		targets = append(targets, "/escape.txt")
 	}
-	h, err := New(root, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range []string{"/../secret.txt", "/%2e%2e/secret.txt", "/%5Csecret.txt", "/escape.txt"} {
-		if target == "/escape.txt" && runtime.GOOS == "windows" {
-			continue
-		}
+	h := newTestHandler(t, root, true)
+	for _, target := range targets {
 		response := httptest.NewRecorder()
 		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
 		if response.Code != http.StatusNotFound || response.Body.String() == "secret" {
@@ -135,10 +137,7 @@ func TestHandlerDoesNotUseSPAFallbackForExistingDirectoryWithoutIndex(t *testing
 	if err := os.Mkdir(filepath.Join(root, "assets"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h, err := New(root, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newTestHandler(t, root, true)
 	for _, target := range []string{"/assets", "/assets/"} {
 		response := httptest.NewRecorder()
 		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
@@ -149,9 +148,6 @@ func TestHandlerDoesNotUseSPAFallbackForExistingDirectoryWithoutIndex(t *testing
 }
 
 func TestHandlerNeverServesOutsideFileWhileSymlinkIsReplaced(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires privileges on Windows")
-	}
 	root := t.TempDir()
 	writeSiteFile(t, root, "safe.txt", "safe")
 	outside := filepath.Join(t.TempDir(), "secret.txt")
@@ -159,13 +155,10 @@ func TestHandlerNeverServesOutsideFileWhileSymlinkIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, "switch.txt")
-	if err := os.Symlink("safe.txt", link); err != nil {
-		t.Fatal(err)
+	if !testsupport.TrySymlink(t, "safe.txt", link) {
+		t.Skip("symlink creation requires privileges on Windows")
 	}
-	h, err := New(root, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newTestHandler(t, root, false)
 
 	done := make(chan struct{})
 	var swaps sync.WaitGroup

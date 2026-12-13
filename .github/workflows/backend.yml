@@ -73,7 +73,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: ${{ vars.PGBASE_CI_RUNNER == '' }}
           cache-dependency-path: go.sum
 
@@ -107,7 +107,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: ${{ vars.PGBASE_CI_RUNNER == '' }}
           cache-dependency-path: go.sum
 
@@ -172,7 +172,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
           cache-dependency-path: go.sum
 
@@ -205,12 +205,27 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
           cache-dependency-path: go.sum
 
-      - name: Test native Windows self-update and CLI integration
-        run: go test -count=1 ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup
+      - name: Test Windows self-update, CLI, file handling and extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset PGBASE_TEST_ADMIN_URL
+          set +e
+          go test -json -count=1 \
+            ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup \
+            ./internal/config ./internal/publicsite ./internal/usermigrate ./internal/jsvm ./internal/jobs ./pgbase \
+            ./tools/devmail ./tools/testskip ./tests/testsupport |
+            go run ./tools/testskip -allowlist tests/go-test-skip-allowlist.tsv
+          pipeline_status=("${PIPESTATUS[@]}")
+          set -e
+          if (( pipeline_status[0] != 0 )); then
+            exit "${pipeline_status[0]}"
+          fi
+          exit "${pipeline_status[1]}"
 
   integration:
     name: PostgreSQL integration / ${{ matrix.postgres.version }}${{ matrix.postgres.shard && format(' / {0}', matrix.postgres.shard) || '' }}
@@ -275,7 +290,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: ${{ vars.PGBASE_CI_RUNNER == '' }}
           cache-dependency-path: go.sum
 
@@ -469,7 +484,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
           cache-dependency-path: go.sum
 

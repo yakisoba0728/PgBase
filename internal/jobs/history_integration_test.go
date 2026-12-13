@@ -178,6 +178,74 @@ func TestRunHistoryRetentionBoundsRowsPerJobAndAge(t *testing.T) {
 	}
 }
 
+func TestRunHistoryAgeRetentionPreservesOnlyTheLiveAttempt(t *testing.T) {
+	ctx := t.Context()
+	pool := jobsTestPool(t)
+	service := NewServiceWithOptions(pool, nil, nil, Options{RunRetention: 10 * time.Second})
+	noop := func(context.Context, Job) error { return nil }
+	if err := service.Register(ctx, "long-running", "@every 1h", "UTC", true, noop); err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.claim(ctx)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("claim = %+v, %v", first, err)
+	}
+	id := first[0].ID
+	expire := func() {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire()
+	fresh, err := service.claim(ctx)
+	if err != nil || len(fresh) != 1 {
+		t.Fatalf("reclaim = %+v, %v", fresh, err)
+	}
+	// Both attempts have exceeded the age limit, but only one has a live lease.
+	if _, err := pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_job_runs SET started_at=clock_timestamp()-interval '20 seconds' WHERE job_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Register(ctx, "short", "@every 1h", "UTC", true, noop); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, err := service.ListRuns(ctx, id, 0, "")
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != fresh[0].runID || page.Items[0].Status != RunRunning {
+		t.Fatalf("after another job finished = %+v, %v", page.Items, err)
+	}
+	expire()
+	// Model a renewal whose UPDATE ran in time but has not committed when a
+	// second session reads the old (now expired) deadline.
+	renewal, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer renewal.Rollback(context.Background())
+	if _, err := renewal.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	service.pruneRuns(pruneCtx, id)
+	if err := pruneCtx.Err(); err != nil {
+		t.Fatalf("retention blocked on a renewal: %v", err)
+	}
+	if err := renewal.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status := runStatuses(t, service, id); status != RunRunning {
+		t.Fatalf("lost active run during renewal: %q", status)
+	}
+	expire()
+	service.pruneRuns(ctx, id)
+	if status := runStatuses(t, service, id); status != "" {
+		t.Fatalf("after expiry = %s", status)
+	}
+}
+
 func jobID(t *testing.T, service *Service, name string) uuid.UUID {
 	t.Helper()
 	items, err := service.ListJobs(context.Background())

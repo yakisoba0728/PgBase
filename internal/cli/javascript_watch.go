@@ -172,7 +172,7 @@ func createJavaScriptSnapshot(ctx context.Context, options *pgbase.JavaScriptOpt
 	if err != nil {
 		return watchedJavaScriptSnapshot{}, err
 	}
-	digest := bundle.Digest()
+	digest := bundle.SnapshotDigest()
 	if slices.Contains(ignoredDigests, digest) {
 		return watchedJavaScriptSnapshot{digest: digest}, nil
 	}

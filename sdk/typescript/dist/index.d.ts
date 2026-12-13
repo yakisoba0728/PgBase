@@ -4,7 +4,7 @@ export { RealtimeService } from "./realtime.js";
 import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
-import type { UserSession, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
+import type { UserSession, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordUpdateInput, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchResult, BatchHTTPRequest, BatchMultipartRequest, BatchHTTPResult, BatchFilePart, FileInfo, AuthMethods, OAuthStart } from "./types.js";
 export * from "./admin.js";
 export { browserAuthStorage } from "./state-storage.js";
 export type { AuthState, AuthStateStorage, StorageEventSource } from "./state-storage.js";
@@ -87,7 +87,7 @@ export declare class PgBaseClient<C extends CollectionTypeMap = Record<never, ne
         results: BatchHTTPResult<T>[];
     }>;
     /** The `requests` part is always sent before the file parts, as anonymous batches require. */
-    batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string, BatchFilePart>, options?: AbortSignal | {
+    batchMultipart<T extends RecordData = RecordData>(requests: BatchMultipartRequest<T>[], files: Record<string, BatchFilePart>, options?: AbortSignal | {
         signal?: AbortSignal;
         scope?: RecordScope;
     }): Promise<{
@@ -192,8 +192,8 @@ export declare class Records<T extends RecordData, I = RecordMutation<T>> {
     /** Sends a JSON object verbatim; retry an uncertain create with the same body and key. */
     createJSON(recordJSON: string, idempotencyKey: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordJSONResult>;
     /** Returns the response body. Use updateWithETag to detect an ID-only committed write. */
-    update(id: string, data: Partial<T> & RecordModifiers, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T>;
-    updateWithETag(id: string, data: Partial<T> & RecordModifiers, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>>;
+    update(id: string, data: RecordUpdateInput<I>, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T>;
+    updateWithETag(id: string, data: RecordUpdateInput<I>, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>>;
     /** Sends a record update JSON object verbatim with the current record ETag. */
     updateJSON(id: string, recordJSON: string, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordJSONResult>;
     remove(id: string, etag: string, signal?: AbortSignal): Promise<void>;

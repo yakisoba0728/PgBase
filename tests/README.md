@@ -8,7 +8,11 @@ scripts/test-go-unit.sh -count=1
 
 The command clears `PGBASE_TEST_ADMIN_URL`, excludes files guarded by the
 `integration` build tag, and rejects every named skip that is not listed in
-`go-test-skip-allowlist.tsv`.
+`go-test-skip-allowlist.tsv`. Each row lists the package, test name regular
+expression and reason, separated by tabs. An optional fourth column limits
+the exception to a single GOOS (for example, `windows`). Omit that column
+entirely for a cross-platform exception. The native Windows job checks its
+selected packages with the same skip validator.
 
 Run the complete PostgreSQL suite with an administrator URL that can create
 and drop isolated databases:

@@ -477,13 +477,20 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 		}
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			method := r.Header.Get("Access-Control-Request-Method")
-			if !allowedCORSMethod(method) || !allowedCORSHeaders(r.Header.Get("Access-Control-Request-Headers")) {
+			download := isManagedFileDownload(method, r.URL.Path)
+			if (!download && !allowedCORSMethod(method)) || !allowedCORSHeaders(r.Header.Get("Access-Control-Request-Headers"), download) {
 				writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "cors_forbidden", Message: "Origin is not allowed"})
 				return
 			}
-			setCORSHeaders(w, origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-PgBase-CSRF, Idempotency-Key, If-Match, Last-Event-ID, X-PgBase-File-Size, X-PgBase-File-SHA256, PgBase-Operation-ID")
+			setCORSHeaders(w, origin, download)
+			methods := "GET, POST, PUT, PATCH, DELETE"
+			headers := "Content-Type, Authorization, X-CSRF-Token, X-PgBase-CSRF, Idempotency-Key, If-Match, Last-Event-ID, X-PgBase-File-Size, X-PgBase-File-SHA256, PgBase-Operation-ID"
+			if download {
+				methods = "GET, HEAD"
+				headers += ", Range"
+			}
+			w.Header().Set("Access-Control-Allow-Methods", methods)
+			w.Header().Set("Access-Control-Allow-Headers", headers)
 			// Without Max-Age a browser caches the preflight for five seconds,
 			// so nearly every Bearer or JSON call would pay an extra round
 			// trip. 7200 seconds is the most Chromium honors.
@@ -491,14 +498,18 @@ func corsMiddleware(origins []string, next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		setCORSHeaders(w, origin)
+		setCORSHeaders(w, origin, isManagedFileDownload(r.Method, r.URL.Path))
 		next.ServeHTTP(w, r)
 	})
 }
 
-func setCORSHeaders(w http.ResponseWriter, origin string) {
+func setCORSHeaders(w http.ResponseWriter, origin string, download bool) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Expose-Headers", "ETag, Location, Idempotency-Replayed, PgBase-Compatibility, PgBase-Operation-ID, Retry-After")
+	exposed := "ETag, Location, Idempotency-Replayed, PgBase-Compatibility, PgBase-Operation-ID, Retry-After"
+	if download {
+		exposed += ", Accept-Ranges, Content-Range, Content-Disposition"
+	}
+	w.Header().Set("Access-Control-Expose-Headers", exposed)
 }
 
 func allowedCORSMethod(method string) bool {
@@ -510,7 +521,7 @@ func allowedCORSMethod(method string) bool {
 	}
 }
 
-func allowedCORSHeaders(raw string) bool {
+func allowedCORSHeaders(raw string, download bool) bool {
 	if raw == "" {
 		return true
 	}
@@ -518,6 +529,10 @@ func allowedCORSHeaders(raw string) bool {
 		switch strings.ToLower(strings.TrimSpace(header)) {
 		case "content-type", "authorization", "x-csrf-token", "x-pgbase-csrf", "idempotency-key", "if-match", "last-event-id", "x-pgbase-file-size", "x-pgbase-file-sha256",
 			"pgbase-operation-id":
+		case "range":
+			if !download {
+				return false
+			}
 		default:
 			return false
 		}

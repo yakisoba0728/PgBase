@@ -1,4 +1,4 @@
-import { captureSessionScope, request, requestBlob, requestWithHeaders, stringifyJson, upload } from "./http";
+import { ApiError, captureSessionScope, request, requestBlob, requestWithHeaders, stringifyJson, upload } from "./http";
 
 // Contracts mirror internal/api/record_handlers.go, batch_handlers.go and file_handlers.go.
 // An administrator cookie session uses /api/v1/collections/... for records (the
@@ -146,22 +146,44 @@ export function updateRecord(
   );
 }
 
-export async function deleteRecord(collection: string, id: string, options: { ifMatch?: string; matchFilter?: string } = {}): Promise<void> {
+export async function deleteRecord(
+  collection: string,
+  id: string,
+  options: { ifMatch?: string; matchFilter?: string; retrySignal?: AbortSignal } = {},
+): Promise<void> {
   await request("DELETE", `${recordsPath(collection)}/${seg(id)}`, {
+    retrySignal: options.retrySignal,
     headers: options.ifMatch ? { "If-Match": options.ifMatch } : undefined,
     ...(options.matchFilter ? { query: { matchFilter: options.matchFilter } } : {}),
   });
 }
 
-/** Deletes `ids` in one atomic batch request (all or none). */
-export async function deleteRecordsBatch(collection: string, ids: string[], matchFilter?: string): Promise<void> {
-  if (matchFilter) {
-    await request("POST", "/api/v1/collections/batch", {
-      body: { operations: ids.map((id) => ({ operation: "delete", collection, id, matchFilter })) },
-    });
-    return;
+interface BatchResult {
+  eventId: string;
+  status?: number;
+  body?: { id?: string };
+  record?: unknown;
+}
+
+// Hooks can replace the submitted operations. A 200 response confirms the
+// transaction, but its results must still match the requested work.
+function confirmBatch(response: { results: BatchResult[] }, count: number, matches: (item: BatchResult, index: number) => boolean) {
+  const results = response?.results;
+  if (!Array.isArray(results) || results.length !== count ||
+      !results.every((item, index) => typeof item?.eventId === "string" && item.eventId !== "" && matches(item, index))) {
+    throw new ApiError(200, "invalid_response", "Batch results did not match the requested operations");
   }
-  await request("POST", "/api/v1/collections/batch", { body: { requests: ids.map((id) => ({ method: "DELETE", url: `${recordsPath(collection)}/${seg(id)}` })) } });
+}
+
+/** Deletes `ids` in one atomic batch request (all or none). */
+export async function deleteRecordsBatch(collection: string, ids: string[], matchFilter?: string, retrySignal?: AbortSignal): Promise<void> {
+  const body = matchFilter
+    ? { operations: ids.map((id) => ({ operation: "delete", collection, id, matchFilter })) }
+    : { requests: ids.map((id) => ({ method: "DELETE", url: `${recordsPath(collection)}/${seg(id)}` })) };
+  const response = await request<{ results: BatchResult[] }>("POST", "/api/v1/collections/batch", { retrySignal, body });
+  // The operations envelope omits status and uses record for writes.
+  confirmBatch(response, ids.length, (item) =>
+    item.status === (matchFilter ? undefined : 204) && item.record === undefined && item.body === undefined);
 }
 
 /** One nested request of the generic batch envelope `{requests:[...]}`. */
@@ -187,7 +209,14 @@ export function importRequest(collection: string, row: Record<string, unknown>, 
 
 /** Sends `requests` as one atomic batch (all or none). Results are projected to ids, keeping the response small. */
 export async function sendRecordBatch(requests: BatchRequest[]): Promise<void> {
-  await request("POST", "/api/v1/collections/batch", { query: { fields: "id" }, body: { requests } });
+  const response = await request<{ results: BatchResult[] }>("POST", "/api/v1/collections/batch", { query: { fields: "id" }, body: { requests } });
+  confirmBatch(response, requests.length, (item, index) => {
+    const sent = requests[index];
+    const id = item.body?.id;
+    if (typeof id !== "string" || id === "") return false;
+    if (sent.method === "PUT") return item.status === 200 && sent.url.endsWith(`/${seg(id)}`);
+    return item.status === 201 && (sent.body.id === undefined || sent.body.id === id);
+  });
 }
 
 // ---------------------------------------------------------------------------

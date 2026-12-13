@@ -6,8 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/google/uuid"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,12 +15,15 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const maximumHostPolicyBytes = 1 << 20
 
 type extensionHostPolicy struct {
 	root                string
+	nativePaths         bool
 	origins             map[string]bool
 	commands            map[string]string
 	environment         map[string]string
@@ -55,6 +58,15 @@ func (c *extensionHostPolicy) allowedURL(target *url.URL) bool {
 }
 
 func (c *extensionHostPolicy) call(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+	if operation, native := strings.CutPrefix(method, "host."); native {
+		// The same policy can serve native and legacy calls concurrently.
+		scoped := *c
+		scoped.nativePaths = true
+		c = &scoped
+		if strings.HasPrefix(operation, "os.") {
+			method = operation
+		}
+	}
 	switch method {
 	case "host.filesystem.read", "host.filesystem.write":
 		var request struct {
@@ -249,6 +261,9 @@ func (c *extensionHostPolicy) call(ctx context.Context, method string, raw json.
 		}
 		return json.Marshal(c.root)
 	case "os.args":
+		if c.arguments == nil {
+			return json.RawMessage("[]"), nil
+		}
 		return json.Marshal(c.arguments)
 	case "os.tempDir":
 		if c.root == "" {
@@ -308,6 +323,21 @@ func (c *extensionHostPolicy) call(ctx context.Context, method string, raw json.
 	}
 }
 
+func (c *extensionHostPolicy) relativePath(name string) string {
+	if !filepath.IsAbs(name) {
+		return name
+	}
+	// Paths built from $os.getwd() or $os.tempDir() already include the
+	// configured root. Other absolute names retain their root-relative meaning.
+	if !c.nativePaths {
+		if rel, err := filepath.Rel(c.root, name); err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
+	}
+	name = filepath.Clean(name)
+	return strings.TrimPrefix(name, filepath.VolumeName(name)+string(filepath.Separator))
+}
+
 func (c *extensionHostPolicy) safePath(name string, allowMissing bool) (string, error) {
 	if c.root == "" {
 		return "", errors.New("filesystem root is not configured")
@@ -316,10 +346,7 @@ func (c *extensionHostPolicy) safePath(name string, allowMissing bool) (string, 
 	if err != nil {
 		return "", err
 	}
-	if filepath.IsAbs(name) {
-		name = strings.TrimPrefix(filepath.Clean(name), filepath.VolumeName(name)+string(filepath.Separator))
-	}
-	path := filepath.Join(c.root, name)
+	path := filepath.Join(c.root, c.relativePath(name))
 	rel, err := filepath.Rel(c.root, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errors.New("path escapes filesystem root")
@@ -349,6 +376,17 @@ func (c *extensionHostPolicy) safePath(name string, allowMissing bool) (string, 
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errors.New("symlink escapes filesystem root")
 	}
+	if check != path {
+		// EvalSymlinks can leave a Windows junction as the last component.
+		// The existing ancestor of a new file must resolve to a directory.
+		info, err := os.Lstat(real)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", errors.New("filesystem parent is not a directory")
+		}
+	}
 	return path, nil
 }
 func (c *extensionHostPolicy) glob(raw json.RawMessage) (json.RawMessage, error) {
@@ -358,31 +396,37 @@ func (c *extensionHostPolicy) glob(raw json.RawMessage) (json.RawMessage, error)
 	if err := decodeExtensionInput(raw, &q); err != nil {
 		return nil, err
 	}
-	pattern, err := c.safePath(q.Path, true)
+	// A wildcard is not a valid Windows filename. Check the literal prefix
+	// before expansion, then resolve every match under the root below.
+	pattern := filepath.Clean(c.relativePath(q.Path))
+	prefix, suffix := pattern, ""
+	if meta := strings.IndexAny(pattern, "*?["); meta >= 0 {
+		prefix, _ = filepath.Split(pattern[:meta])
+		suffix = pattern[len(prefix):]
+	}
+	base, err := c.safePath(prefix, true)
 	if err != nil {
 		return nil, err
 	}
-	values, err := filepath.Glob(pattern)
+	// Only the script's pattern is a glob. The configured directory can
+	// contain literal brackets and other metacharacters.
+	relative, err := filepath.Rel(c.root, filepath.Join(base, suffix))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(values))
+	values, err := fs.Glob(os.DirFS(c.root), filepath.ToSlash(relative))
+	if err != nil {
+		return nil, err
+	}
 	for _, value := range values {
-		logical, err := filepath.Rel(c.root, value)
-		if err != nil {
+		if _, err := c.safePath(filepath.FromSlash(value), false); err != nil {
 			return nil, err
 		}
-		safe, err := c.safePath(logical, false)
-		if err != nil {
-			return nil, err
-		}
-		rel, err := filepath.Rel(c.root, safe)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, filepath.ToSlash(rel))
 	}
-	return json.Marshal(out)
+	if values == nil {
+		values = []string{}
+	}
+	return json.Marshal(values)
 }
 func (c *extensionHostPolicy) walk(raw json.RawMessage) (json.RawMessage, error) {
 	var request struct {

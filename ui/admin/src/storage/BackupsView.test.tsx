@@ -11,9 +11,13 @@ import { setLanguage } from "../i18n";
 import { BackupsActions, BackupsView } from "./BackupsView";
 import * as notifications from "../components/Toast";
 import * as operations from "../app/operations";
-import { backupJobQuery } from "./queries";
+import { backupJobQuery, runningBackupJobsQuery } from "./queries";
 
 const entry: backups.BackupEntry = { id: "20261114-a1", createdAt: "2026-11-14T00:00:00Z", size: 2048, postgresqlMajor: 17 };
+const job: backups.BackupJob = {
+  id: "restore-in-progress", operation: "restore", backupId: entry.id, status: "running",
+  phase: "validating_archive", createdAt: entry.createdAt, updatedAt: entry.createdAt,
+};
 
 function renderAt(search: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -141,9 +145,230 @@ it("restores only after the file name is typed", async () => {
   await waitFor(() => expect(restore).toHaveBeenCalledWith(entry.id));
 });
 
-it("says so when the linked archive does not exist", async () => {
-  renderAt("?backup=missing");
+it("lets the user close the pane when the linked archive does not exist", async () => {
+  const router = renderAt("?backup=missing");
   expect(await screen.findByText("Not found.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(router.state.location.search).toBe(""));
+});
+
+it("does not report a missing archive from a failed refresh and opens it when retry succeeds", async () => {
+  const uploaded = { ...entry, id: "new-upload" };
+  const { router } = renderActions();
+  await screen.findByRole("cell", { name: entry.id });
+  vi.mocked(backups.listBackups).mockRejectedValueOnce(new Error("offline")).mockResolvedValue([entry, uploaded]);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/showing the last loaded data/);
+  await act(async () => { await router.navigate(`/backups?backup=${uploaded.id}`); });
+  expect(screen.queryByText("Not found.")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("heading", { name: uploaded.id })).toBeInTheDocument();
+});
+
+it.each(["unchanged", "selected", "closed"])("respects the archive selection while an upload finishes (%s)", async (choice) => {
+  const uploaded = { ...entry, id: "new-upload" };
+  let finish!: (value: backups.BackupEntry) => void;
+  const upload = vi.spyOn(backups, "uploadBackup").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  const { router } = renderActions();
+  const row = await screen.findByRole("cell", { name: entry.id });
+  fireEvent.change(screen.getByLabelText("Upload archive"), { target: { files: [new File(["gz"], "late.tar.gz")] } });
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Create backup" })).toBeDisabled());
+  if (choice !== "unchanged") {
+    fireEvent.click(row);
+    expect(await screen.findByRole("button", { name: "Restore" })).toBeDisabled();
+    if (choice === "closed") {
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Backup" })).not.toBeInTheDocument());
+    }
+  }
+  vi.mocked(backups.listBackups).mockResolvedValue([entry, uploaded]);
+  finish(uploaded);
+  await screen.findByRole("cell", { name: uploaded.id });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Create backup" })).toBeEnabled());
+  if (choice === "closed") {
+    expect(router.state.location.search).toBe("");
+    expect(screen.queryByRole("region", { name: "Backup" })).not.toBeInTheDocument();
+    return;
+  }
+  const selected = choice === "selected" ? entry.id : uploaded.id;
+  expect(await screen.findByRole("heading", { name: selected })).toBeInTheDocument();
+  expect(router.state.location.search).toBe(`?backup=${selected}`);
+});
+
+it.each(["Delete", "Restore"])("a late %s result leaves the newly opened archive selected", async (label) => {
+  const other = { ...entry, id: "another-archive" };
+  vi.mocked(backups.listBackups).mockResolvedValue([entry, other]);
+  let finish!: (value: backups.BackupJob) => void;
+  const pending = new Promise<backups.BackupJob>((resolve) => { finish = resolve; });
+  const start = label === "Delete" ? vi.spyOn(backups, "deleteBackup").mockReturnValue(pending.then(() => undefined))
+    : vi.spyOn(backups, "restoreBackup").mockReturnValue(pending);
+  vi.spyOn(backups, "getBackupJob").mockResolvedValue(job);
+  const { client, router } = renderActions(`?backup=${entry.id}`);
+  fireEvent.click(await screen.findByRole("button", { name: label }));
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByRole("textbox"), { target: { value: `pgbase-${entry.id}.tar.gz` } });
+  fireEvent.click(dialog.getByRole("button", { name: label }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith(entry.id));
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("cell", { name: other.id }));
+  await screen.findByRole("heading", { name: other.id });
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeDisabled();
+  finish(job);
+  await waitFor(() => expect(client.getMutationCache().getAll().at(-1)?.state.status).toBe("success"));
+  if (label === "Restore") {
+    expect(operations.findOperation("restore")?.id).toBe(job.id);
+    expect(await screen.findByText("Validating the archive")).toBeInTheDocument();
+  } else {
+    await waitFor(() => expect(backups.listBackups).toHaveBeenCalledTimes(2));
+  }
+  expect(router.state.location.search).toBe(`?backup=${other.id}`);
+  expect(screen.getByRole("heading", { name: other.id })).toBeInTheDocument();
+});
+
+it.each(["create", "restore"] as const)("keeps writes locked while recovering a lost %s response", async (operation) => {
+  const started = { ...job, operation };
+  const start = operation === "create" ? vi.spyOn(backups, "createBackup") : vi.spyOn(backups, "restoreBackup");
+  start.mockRejectedValue(new Error("Response lost"));
+  vi.spyOn(notifications, "toast").mockImplementation(() => {});
+  vi.spyOn(backups, "getBackupJob").mockResolvedValue(started);
+  // A read started before the POST cannot establish whether the server accepted it.
+  let finishEarlier!: (jobs: backups.BackupJob[]) => void;
+  const list = vi.mocked(backups.listRunningBackupJobs).mockReturnValueOnce(new Promise((resolve) => { finishEarlier = resolve; }));
+  const { client } = renderActions(`?backup=${entry.id}`);
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+  let discover!: (jobs: backups.BackupJob[]) => void;
+  list.mockReturnValue(new Promise((resolve) => { discover = resolve; }));
+  const create = screen.getByRole("button", { name: "Create backup" });
+  let confirm = create;
+  if (operation === "restore") {
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: `pgbase-${entry.id}.tar.gz` } });
+    confirm = dialog.getByRole("button", { name: "Restore" });
+  }
+  fireEvent.click(confirm);
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  finishEarlier([]);
+  await waitFor(() => expect(create).toBeDisabled());
+  expect(client.isMutating()).toBe(1);
+  expect(confirm).toBeDisabled();
+  fireEvent.click(confirm);
+  expect(start).toHaveBeenCalledTimes(1);
+  discover([started]);
+  await waitFor(() => expect(client.getMutationCache().getAll().at(-1)?.state.status).toBe("error"));
+  await waitFor(() => expect(backups.getBackupJob).toHaveBeenCalled());
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(create).toBeDisabled();
+  expect(confirm).toBeDisabled();
+});
+
+it("keeps writes locked if the check after a lost response fails until refresh confirms no running jobs", async () => {
+  vi.spyOn(backups, "createBackup").mockRejectedValue(new Error("Response lost"));
+  vi.spyOn(notifications, "toast").mockImplementation(() => {});
+  const { client } = renderActions();
+  await waitFor(() => expect(client.getQueryData(runningBackupJobsQuery.queryKey)).toEqual([]));
+  vi.mocked(backups.listRunningBackupJobs).mockRejectedValueOnce(new Error("Offline"));
+  const create = screen.getByRole("button", { name: "Create backup" });
+  fireEvent.click(create);
+  await waitFor(() => expect(client.getMutationCache().getAll().at(-1)?.state.status).toBe("error"));
+  expect(client.getQueryState(runningBackupJobsQuery.queryKey)?.status).toBe("error");
+  await waitFor(() => expect(create).toBeDisabled());
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(create).toBeEnabled());
+  expect(client.getQueryState(runningBackupJobsQuery.queryKey)?.status).toBe("success");
+});
+
+it("disables an already open confirmation when the server reports a running restore", async () => {
+  let discover!: (value: backups.BackupJob[]) => void;
+  vi.mocked(backups.listRunningBackupJobs).mockImplementation(() => new Promise((resolve) => { discover = resolve; }));
+  vi.spyOn(backups, "getBackupJob").mockResolvedValue(job);
+  const restore = vi.spyOn(backups, "restoreBackup").mockResolvedValue(job);
+  renderActions(`?backup=${entry.id}`);
+  fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const text = dialog.getByRole("textbox");
+  fireEvent.change(text, { target: { value: `pgbase-${entry.id}.tar.gz` } });
+  expect(dialog.getByRole("button", { name: "Restore" })).toBeEnabled();
+  discover([job]);
+  await waitFor(() => expect(dialog.getByRole("button", { name: "Restore" })).toBeDisabled());
+  fireEvent.keyDown(text, { key: "Enter" });
+  expect(restore).not.toHaveBeenCalled();
+});
+
+it("discovers a running restore on refresh even while an old completed backup is linked", async () => {
+  const old: backups.BackupJob = { ...job, id: "old", operation: "create", status: "completed", phase: "completed" };
+  vi.spyOn(backups, "getBackupJob").mockImplementation(async (id) => id === old.id ? old : job);
+  renderActions("?job=old");
+  await screen.findByText("Completed");
+  await waitFor(() => expect(backups.listRunningBackupJobs).toHaveBeenCalled());
+  vi.mocked(backups.listRunningBackupJobs).mockResolvedValue([job]);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Validating the archive")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeDisabled();
+  expect(screen.getByLabelText("Upload archive")).toBeDisabled();
+});
+
+it("keeps writes locked after a dropped status request until retry confirms a failed restore", async () => {
+  const read = vi.spyOn(backups, "getBackupJob").mockResolvedValue(job);
+  const { client } = renderActions(`?job=${job.id}`);
+  await screen.findByText("Validating the archive");
+  const offline = new ApiError(503, "unavailable", "Server switching");
+  read.mockRejectedValue(offline);
+  // Simulate the final failed poll without waiting through all the automatic retries.
+  await act(async () => {
+    await expect(client.fetchQuery({ ...backupJobQuery(job.id), retry: false })).rejects.toBe(offline);
+  });
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(screen.getByRole("region", { name: "Restore" })).toHaveAttribute("data-tone", "warning");
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeDisabled();
+  read.mockResolvedValue({ ...job, status: "failed", phase: "interrupted", error: "The process stopped before completion." });
+  fireEvent.click(retry);
+  expect(await screen.findByText("Interrupted by a server stop")).toBeInTheDocument();
+  expect(screen.getByText("The process stopped before completion.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeEnabled();
+});
+
+it.each(["server", "tracked"])("drops a vanished job without navigating away from the selected archive (%s)", async (source) => {
+  const notify = vi.spyOn(notifications, "toast").mockImplementation(() => {});
+  if (source === "server") vi.mocked(backups.listRunningBackupJobs).mockResolvedValueOnce([job]);
+  else operations.trackOperation({ kind: "restore", id: job.id, subject: entry.id });
+  vi.spyOn(backups, "getBackupJob").mockRejectedValue(new ApiError(404, "not_found", "Expired job"));
+  const { client, router } = renderActions(`?backup=${entry.id}`);
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("That job is no longer known to the server.", "danger"));
+  await waitFor(() => expect(screen.queryByText("Waiting for the server…")).not.toBeInTheDocument());
+  await waitFor(() => expect(client.getQueryData(runningBackupJobsQuery.queryKey)).toEqual([]));
+  expect(operations.findOperation("restore")).toBeUndefined();
+  expect(router.state.location.search).toBe(`?backup=${entry.id}`);
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeEnabled();
+  expect(notify).toHaveBeenCalledTimes(1);
+});
+
+it("reconnects to upload progress and cancellation after leaving the backups page", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([
+    { path: "/backups", element: <><BackupsActions /><BackupsView /></> },
+    { path: "/other", element: <p>Other page</p> },
+  ], { initialEntries: ["/backups"] });
+  const upload = vi.spyOn(backups, "uploadBackup").mockImplementation((_file, signal) =>
+    new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")))));
+  const { container } = render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  await screen.findByRole("cell", { name: entry.id });
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [new File(["gz"], "moving.tgz")] } });
+  await screen.findByRole("button", { name: "Cancel" });
+  const [, signal, report] = upload.mock.calls[0];
+  await act(async () => { await router.navigate("/other"); });
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  report!(0.5);
+  await act(async () => { await router.navigate("/backups"); });
+  await screen.findByText("50%");
+  expect(screen.getByRole("button", { name: "Create backup" })).toBeDisabled();
+  act(() => report!(0.75));
+  await screen.findByText("75%");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(signal?.aborted).toBe(true);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Create backup" })).toBeEnabled());
+  expect(upload).toHaveBeenCalledTimes(1);
 });
 
 it("re-reads the archive list after a cancelled upload, since the server may have stored it anyway", async () => {

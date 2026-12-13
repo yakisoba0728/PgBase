@@ -26,8 +26,7 @@ export function SchemaExport() {
 function TypesButton({ lang }: { lang: SchemaTypesLanguage }) {
   const t = useT();
   const download = useMutation({
-    mutationFn: () => downloadSchemaTypes(lang),
-    onSuccess: (blob) => downloadBlob(schemaTypesFileName[lang], blob),
+    mutationFn: async () => downloadBlob(schemaTypesFileName[lang], await downloadSchemaTypes(lang)),
     onError: (error) => toast(errorText(t, error), "danger"),
   });
   return (
@@ -40,15 +39,19 @@ function TypesButton({ lang }: { lang: SchemaTypesLanguage }) {
 function ExportPicker({ schema: loaded }: { schema: SchemaDocument }) {
   const t = useT();
   const { params, update } = useSearchState();
-  // An empty project exports `collections: null`.
-  const data = { ...loaded, collections: loaded.collections ?? [] };
-  const names = data.collections.map((collection) => collection.name);
+  const names = (loaded.collections ?? []).map((collection) => collection.name);
   const skip = (params.get("skip") ?? "").split(",").filter((name) => names.includes(name));
   const setSkip = (next: string[]) => update({ skip: next.join(",") || null });
-  const exported = pickCollections(data, skip);
+  const exported = pickCollections(loaded, skip);
   const text = stringify(exported, null, 2) ?? "";
-  const picked = names.length - skip.length;
-
+  const picked = exported.collections.length;
+  const download = () => {
+    try {
+      downloadJson("pgbase-schema.json", exported);
+    } catch (error) {
+      toast(errorText(t, error), "danger");
+    }
+  };
 
   return (
     <div className="dt-transfer">
@@ -84,7 +87,7 @@ function ExportPicker({ schema: loaded }: { schema: SchemaDocument }) {
             <TypesButton lang="ts" />
             <TypesButton lang="dart" />
             <CopyButton text size="sm" value={text} />
-            <Button size="sm" icon={RiDownloadLine} onClick={() => downloadJson("pgbase-schema.json", exported)}>{t("devtools.download")}</Button>
+            <Button size="sm" icon={RiDownloadLine} onClick={download}>{t("devtools.download")}</Button>
           </div>
         </div>
         <pre className="dt-code mono" tabIndex={0} aria-label={t("devtools.export.document")}>{text}</pre>

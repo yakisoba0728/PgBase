@@ -78,23 +78,31 @@ export const sqlExecutionQuery = (id: string) =>
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Applies (or, with the same identity, resumes) an import and waits briefly for its outcome. */
-export async function runImport(pending: PendingImport): Promise<SchemaImportResult> {
+export async function runImport(pending: PendingImport, resuming = false): Promise<SchemaImportResult> {
   const { document, baseVersion, checksum, identity } = pending;
-  const apply = () => applySchemaImport({ document, baseVersion, checksum }, identity);
-  let result = await apply();
+  const readStatus = async () => {
+    // A missing or unrelated receipt says nothing about the accepted apply.
+    const receipt = await getSchemaImportOperation(identity.operationId).catch(() => undefined);
+    if (!receipt || receipt.operationId !== identity.operationId) throw new Undecided(identity.operationId);
+    return receipt;
+  };
+  const apply = async (resend: boolean) => {
+    try {
+      return await applySchemaImport({ document, baseVersion, checksum }, identity);
+    } catch (error) {
+      if (!resend || !(error instanceof ApiError) || error.status !== 409 || error.code !== "schema_conflict") throw error;
+      // Replaying a failed import returns a conflict instead of its receipt.
+      const receipt = await readStatus();
+      if (receipt.status !== "failed") throw new Undecided(identity.operationId);
+      return receipt;
+    }
+  };
+  let result = await apply(resuming);
   for (let attempt = 0; undecided(result.status); attempt++) {
     if (attempt >= 15) throw new Undecided(identity.operationId);
     await sleep(1000);
     // "unknown" is a claim left before execution: only resending the same request resumes it.
-    if (result.status === "unknown") result = await apply();
-    else {
-      try {
-        result = await getSchemaImportOperation(identity.operationId);
-      } catch {
-        // A failed status read says nothing about the accepted apply.
-        throw new Undecided(identity.operationId);
-      }
-    }
+    result = result.status === "unknown" ? await apply(true) : await readStatus();
   }
   if (result.status === "failed") throw new ApiError(409, "schema_operation_failed", result.failureCode ?? "failed");
   return result;

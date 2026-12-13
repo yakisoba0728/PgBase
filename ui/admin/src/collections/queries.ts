@@ -83,7 +83,7 @@ export function countText(t: Translate, loaded: number, more: boolean, first?: P
   return t(first.totalCapped ? "records.loadedOfAtLeast" : "records.loadedOf", { count: loaded, total: first.totalItems.toLocaleString() });
 }
 
-type ListKey = ["records", string, "list", { filter: string; sort: string; fields?: string }];
+type ListKey = ["records", string, "list", { filter: string; sort: string; fields?: string; expand?: string }];
 
 /**
  * A saved record replaces its loaded row where neither membership nor place can have changed (no filter, the default
@@ -94,9 +94,9 @@ export function replaceInLists(queryClient: QueryClient, collection: string, rec
     const data = query.state.data as InfiniteData<RecordPage> | undefined;
     const row = data?.pages.flatMap((page) => page.items).find((item) => item.id === record.id);
     if (!data || !row) continue;
-    const { filter, sort, fields } = (query.queryKey as ListKey)[3];
-    // A save does not return expand: a changed relation needs the server's labels.
-    const relinked = Object.keys(row.expand ?? {}).some((name) => JSON.stringify(row[name]) !== JSON.stringify(record[name]));
+    const { filter, sort, fields, expand } = (query.queryKey as ListKey)[3];
+    // Only a query that requested relation labels has an expansion envelope. A legacy expand field is ordinary data.
+    const relinked = expand && Object.keys(row.expand ?? {}).some((name) => JSON.stringify(row[name]) !== JSON.stringify(record[name]));
     if (filter || sort || relinked) {
       void queryClient.resetQueries({ queryKey: query.queryKey, exact: true });
       continue;
@@ -105,7 +105,7 @@ export function replaceInLists(queryClient: QueryClient, collection: string, rec
     const values = selected ? Object.fromEntries(Object.entries(record).filter(([field]) => selected.has(field))) : record;
     queryClient.setQueryData<InfiniteData<RecordPage>>(query.queryKey, {
       ...data,
-      pages: data.pages.map((page) => ({ ...page, items: page.items.map((item) => (item.id === record.id ? { ...values, id: record.id, expand: item.expand } : item)) })),
+      pages: data.pages.map((page) => ({ ...page, items: page.items.map((item) => (item.id === record.id ? { ...values, id: record.id, ...(expand ? { expand: item.expand } : {}) } : item)) })),
     });
   }
 }

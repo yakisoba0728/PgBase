@@ -21,19 +21,24 @@ func (s *Service) claim(ctx context.Context) ([]claimedJob, error) {
 }
 
 func TestRunnerClaimsOnceFencesStaleWorkersAndRecoversFailures(t *testing.T) {
-	ctx := context.Background()
 	pool := jobsTestPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	insertJob(t, pool, "once", "@every 1h")
 
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
 	registry := NewRegistry()
-	if err := registry.Register("once", func(context.Context, Job) error {
+	if err := registry.Register("once", func(ctx context.Context, _ Job) error {
 		calls.Add(1)
 		close(started)
-		<-release
-		return nil
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +46,13 @@ func TestRunnerClaimsOnceFencesStaleWorkersAndRecoversFailures(t *testing.T) {
 	second := NewService(pool, registry, nil)
 	done := make(chan error, 1)
 	go func() { done <- first.RunOnce(ctx) }()
-	<-started
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("first pass ended before handler entry: %v", err)
+	case <-ctx.Done():
+		t.Fatal("first handler did not start")
+	}
 	if err := second.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -190,28 +201,92 @@ func TestManagedBackupRenewsLeaseAndRetriesAfterShutdown(t *testing.T) {
 	}
 }
 
+func TestLeaseExpiryWhileWaitingForJobLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := jobsTestPool(t)
+	s := NewService(pool, nil, nil)
+	for _, operation := range []string{"renew", "success", "failure"} {
+		t.Run(operation, func(t *testing.T) {
+			insertJob(t, pool, operation, "@every 1h")
+			claims, err := s.claimNamed(ctx, []string{operation})
+			if err != nil || len(claims) != 1 {
+				t.Fatalf("claim = %v, %v", claims, err)
+			}
+			claim := claims[0]
+			if _, err := pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs
+ SET lease_until=clock_timestamp()+interval '300 milliseconds' WHERE id=$1`, claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.Background())
+			// Hold a row lock without changing its version. PostgreSQL otherwise
+			// rechecks UPDATE conditions on the new row and masks the race.
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM pgbase_meta.scheduled_jobs WHERE id=$1 FOR UPDATE`, claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				switch operation {
+				case "renew":
+					done <- s.renewBackupLease(ctx, claim)
+				case "success":
+					done <- s.complete(ctx, claim, nil)
+				case "failure":
+					done <- s.complete(ctx, claim, errors.New("failure"))
+				}
+			}()
+			if _, err := tx.Exec(ctx, `SELECT pg_sleep(greatest(0,extract(epoch FROM lease_until-clock_timestamp())))
+ FROM pgbase_meta.scheduled_jobs WHERE id=$1`, claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; (err != nil) != (operation == "renew") {
+				t.Fatalf("%s after expiry = %v", operation, err)
+			}
+			var stillExpired bool
+			if err := pool.QueryRow(ctx, `SELECT lease_token=$2 AND lease_until<=clock_timestamp()
+ FROM pgbase_meta.scheduled_jobs WHERE id=$1`, claim.ID, claim.token).Scan(&stillExpired); err != nil || !stillExpired {
+				t.Fatalf("%s changed the expired lease: %v", operation, err)
+			}
+			if operation != "renew" && runStatuses(t, s, claim.ID) != RunSuperseded {
+				t.Fatal("stale completion was not marked superseded")
+			}
+		})
+	}
+}
+
 func TestRunnerTimeoutAndShutdown(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	pool := jobsTestPool(t)
 	insertJob(t, pool, "timeout", "@every 1h")
 	registry := NewRegistry()
-	canceled := make(chan struct{})
 	if err := registry.Register("timeout", func(ctx context.Context, _ Job) error {
 		<-ctx.Done()
-		close(canceled)
-		return ctx.Err()
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	runner := NewService(pool, registry, nil)
-	runner.timeout = 20 * time.Millisecond // execution stays below the fixed one-minute lease.
-	if err := runner.RunOnce(ctx); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("handler did not receive its execution timeout")
+	id := jobID(t, runner, "timeout")
+	// A deadline can expire before the handler starts. Both paths must
+	// record the failed attempt and release its lease for the next retry.
+	for i, timeout := range []time.Duration{20 * time.Millisecond, 0} {
+		runner.timeout = timeout
+		makeDue(t, runner, id)
+		if err := runner.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		page, err := runner.ListRuns(ctx, id, 1, "")
+		if err != nil || len(page.Items) != 1 || page.Items[0].Attempt != i+1 ||
+			page.Items[0].Status != RunFailed || page.Items[0].Error != context.DeadlineExceeded.Error() {
+			t.Fatalf("deadline %s: history=%+v err=%v", timeout, page.Items, err)
+		}
 	}
 
 	stopped, cancel := context.WithCancel(context.Background())
@@ -222,27 +297,37 @@ func TestRunnerTimeoutAndShutdown(t *testing.T) {
 }
 
 func TestIgnoringHandlerMayRunTwiceButStaleCompletionIsFenced(t *testing.T) {
-	ctx := context.Background()
 	pool := jobsTestPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	insertJob(t, pool, "ignores-cancellation", "@every 1h")
 	started := make(chan struct{})
-	release := make(chan struct{})
+	blocked, release := context.WithCancel(ctx)
+	defer release()
 	var calls atomic.Int32
 	registry := NewRegistry()
 	if err := registry.Register("ignores-cancellation", func(context.Context, Job) error {
 		if calls.Add(1) == 1 {
 			close(started)
-			<-release // Deliberately ignores the runner deadline.
+			<-blocked.Done() // Deliberately ignores its own cancellation.
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	first, second := NewService(pool, registry, nil), NewService(pool, registry, nil)
-	first.timeout = 10 * time.Millisecond
+	firstCtx, stopFirst := context.WithCancel(ctx)
+	defer stopFirst()
 	done := make(chan error, 1)
-	go func() { done <- first.RunOnce(ctx) }()
-	<-started
+	go func() { done <- first.RunOnce(firstCtx) }()
+	select {
+	case <-started:
+		stopFirst()
+	case err := <-done:
+		t.Fatalf("first pass ended before handler entry: %v", err)
+	case <-ctx.Done():
+		t.Fatal("first handler did not start")
+	}
 	if _, err := pool.Exec(ctx, `update pgbase_meta.scheduled_jobs set lease_until=clock_timestamp()-interval '1 second' where name='ignores-cancellation'`); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +337,7 @@ func TestIgnoringHandlerMayRunTwiceButStaleCompletionIsFenced(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("calls=%d, want duplicated at-least-once execution", calls.Load())
 	}
-	close(release)
+	release()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +387,7 @@ func TestShutdownCompletesTheInterruptedOrdinaryJob(t *testing.T) {
 	if err := registry.Register("interrupted", func(ctx context.Context, _ Job) error {
 		close(started)
 		<-ctx.Done()
-		return ctx.Err()
+		return nil // Even a clean shutdown did not finish this occurrence.
 	}); err != nil {
 		t.Fatal(err)
 	}

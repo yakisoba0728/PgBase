@@ -90,6 +90,36 @@ func TestInvokeContainsPanicAndPreservesHandlerError(t *testing.T) {
 	}
 }
 
+func TestInvokeSkipsCanceledJobAndPreservesInterruptedOutcome(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := invoke(ctx, func(context.Context, Job) error {
+		t.Fatal("started handler after cancellation")
+		return nil
+	}, Job{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("already canceled job = %v", err)
+	}
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	if err := invoke(ctx, func(context.Context, Job) error {
+		cancel()
+		return nil
+	}, Job{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted job = %v", err)
+	}
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	want := errors.New("could not finish write")
+	if err := invoke(ctx, func(context.Context, Job) error {
+		cancel()
+		return want
+	}, Job{}); !errors.Is(err, want) {
+		t.Fatalf("interrupted handler error = %v", err)
+	}
+}
+
 func TestRegistryRejectsDuplicateNames(t *testing.T) {
 	registry := NewRegistry()
 	handler := func(context.Context, Job) error { return nil }
@@ -98,6 +128,26 @@ func TestRegistryRejectsDuplicateNames(t *testing.T) {
 	}
 	if err := registry.Register("cleanup", handler); !errors.Is(err, ErrDuplicateHandler) {
 		t.Fatalf("duplicate registration error = %v", err)
+	}
+}
+
+func TestRegistryDoesNotPublishAnUncommittedHandler(t *testing.T) {
+	registry := NewRegistry()
+	handler := func(context.Context, Job) error { return nil }
+	err := registry.registerAfter("cleanup", handler, func() error {
+		if _, found := registry.handler("cleanup"); found || len(registry.names()) != 0 {
+			t.Fatal("worker can claim the job before its schedule is ready")
+		}
+		if err := registry.Register("cleanup", handler); !errors.Is(err, ErrDuplicateHandler) {
+			t.Fatalf("reservation lost: %v", err)
+		}
+		return context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("registration error = %v", err)
+	}
+	if err := registry.Register("cleanup", handler); err != nil {
+		t.Fatalf("failed registration kept its reservation: %v", err)
 	}
 }
 

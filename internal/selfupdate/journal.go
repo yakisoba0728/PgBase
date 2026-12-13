@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 const journalName = "journal.json"
@@ -135,7 +137,7 @@ func writeExclusiveAtomic(path string, mode os.FileMode, write func(*os.File) er
 	if err != nil {
 		return err
 	}
-	return publishExclusive(temporary, path)
+	return durablefile.PublishExclusive(temporary, path)
 }
 
 func checksumBytes(data []byte) string {

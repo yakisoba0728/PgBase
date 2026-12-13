@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/yakisoba0728/PgBase/tests/testsupport"
 )
 
 type cancelAfterChecks struct {
@@ -50,8 +53,8 @@ func TestSafeTreeRejectsSymlinks(t *testing.T) {
 	if err := os.WriteFile(target, []byte("data"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, filepath.Join(root, "link")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+	if !testsupport.TrySymlink(t, target, filepath.Join(root, "link")) {
+		t.Skip("symlink creation requires privileges on Windows")
 	}
 	if _, err := safeTree(context.Background(), root); err == nil {
 		t.Fatal("safeTree accepted a symlink")
@@ -114,6 +117,25 @@ func TestCommandEnvironmentDropsInheritedLibpqOverrides(t *testing.T) {
 	}
 }
 
+func TestCommandEnvironmentMatchesPlatformVariableCasing(t *testing.T) {
+	t.Setenv("PgService", "mixed-case-service")
+	command, err := commandEnvironment("postgres://user@localhost/database")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer command.cleanup()
+	found := false
+	for _, item := range command.env {
+		key, value, _ := strings.Cut(item, "=")
+		if strings.EqualFold(key, "PGSERVICE") && value == "mixed-case-service" {
+			found = true
+		}
+	}
+	if want := runtime.GOOS != "windows"; found != want {
+		t.Fatalf("inherited PgService on %s = %v, want %v", runtime.GOOS, found, want)
+	}
+}
+
 func commandEnvironmentValue(t *testing.T, databaseURL, key string) (string, bool) {
 	t.Helper()
 	command, err := commandEnvironment(databaseURL)
@@ -135,13 +157,20 @@ func commandEnvironmentValue(t *testing.T, databaseURL, key string) (string, boo
 func TestCommandEnvironmentTrustsSameRootsAsServeForVerifyingModes(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	certDir := filepath.Join(home, ".postgresql")
+	if runtime.GOOS == "windows" {
+		appData := t.TempDir()
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("APPDATA", appData)
+		certDir = filepath.Join(appData, "postgresql")
+	}
 	t.Setenv("PGSSLROOTCERT", "")
 	if value, _ := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); value != "system" {
 		t.Fatalf("verify-full PGSSLROOTCERT = %q, want system", value)
 	}
 	// libpq 16+ rejects sslrootcert=system with any sslmode but verify-full
 	// (`weak sslmode "verify-ca" may not be used with sslrootcert=system`), so
-	// verify-ca keeps libpq's own ~/.postgresql/root.crt default.
+	// verify-ca keeps libpq's own root.crt default.
 	if value, found := commandEnvironmentValue(t, "postgres://u:p@localhost/x?sslmode=verify-ca", "PGSSLROOTCERT"); found {
 		t.Fatalf("verify-ca set PGSSLROOTCERT = %q", value)
 	}
@@ -168,16 +197,15 @@ func TestCommandEnvironmentTrustsSameRootsAsServeForVerifyingModes(t *testing.T)
 	}
 	t.Setenv("PGSSLROOTCERT", "")
 
-	// A deliberately placed ~/.postgresql/root.crt is what both pgx and libpq
-	// default to, so leave it for libpq to find.
-	if err := os.MkdirAll(filepath.Join(home, ".postgresql"), 0o700); err != nil {
+	// Both pgx and libpq use the platform's default certificate directory.
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".postgresql", "root.crt"), []byte("ca"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(certDir, "root.crt"), []byte("ca"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if value, found := commandEnvironmentValue(t, "postgres://u:p@db.example/x?sslmode=verify-full", "PGSSLROOTCERT"); found {
-		t.Fatalf("home root.crt overridden by PGSSLROOTCERT = %q", value)
+		t.Fatalf("default root.crt overridden by PGSSLROOTCERT = %q", value)
 	}
 }
 
@@ -210,11 +238,10 @@ func TestLocalRepositoryListSkipsReceiptRemovedDuringScan(t *testing.T) {
 	if err := repository.Publish(context.Background(), Entry{ID: kept}, strings.NewReader("archive")); err != nil {
 		t.Fatal(err)
 	}
-	// A dangling receipt reads as not-exist, exactly like one removed after Glob.
-	if err := os.Symlink(filepath.Join(directory, "missing"), filepath.Join(directory, "9b0e4d2c-5a7f-4e18-8c3d-1f6a2b9e7d40.json")); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := repository.List(context.Background())
+	// Model the paths returned by ReadDir before pruning, with a missing receipt
+	// first so an early return would also lose the remaining backup.
+	pruned := "1b0e4d2c-5a7f-4e18-8c3d-1f6a2b9e7d40"
+	entries, err := repository.readReceipts(t.Context(), []string{repository.metadata(pruned), repository.metadata(kept)})
 	if err != nil || len(entries) != 1 || entries[0].ID != kept {
 		t.Fatalf("entries=%#v err=%v", entries, err)
 	}

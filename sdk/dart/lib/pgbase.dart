@@ -8,5 +8,5 @@ export 'src/exact_json.dart';
 export 'src/files.dart';
 export 'src/records.dart';
 export 'src/realtime.dart';
-export 'src/transport.dart';
+export 'src/transport.dart' hide multipartDigest;
 export 'src/types.dart';

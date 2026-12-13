@@ -1,19 +1,28 @@
 # Local scheduled jobs
 
-Jobs are registered by the Go program that starts PgBase. Set
-`PGBASE_JOBS_ENABLED=true` and add `ScheduledJob` entries before calling
-`pgbase.New`. Schedules may use `@every <duration>` from one second through 24
+Set `Options.JobsEnabled` and add `ScheduledJob` entries to `Options.Jobs`
+before calling `pgbase.New`. You can also register a handler at runtime with
+`App.RegisterJob`. Register it again after each restart. PgBase reserves
+`pgbase.managed-backup` for the built-in backup worker, even when backups
+are disabled. Enabling backups alone runs only the built-in worker.
+Application handlers and the runtime registration and removal APIs require
+`Options.JobsEnabled`.
+
+Schedules may use `@every <duration>` from one second through 24
 hours or five-field cron with an explicit IANA timezone such as `UTC` or
 `America/New_York`. Enter the timezone separately from the cron expression.
+Windows binaries include the IANA data, so a schedule such as `30 9 * * *`
+in `Asia/Seoul` runs at 09:30 in Seoul without a Go installation.
 Existing schedules using `Local` or an inline timezone keep their prior
 interpretation until edited. To update one, enter its effective timezone in
 the timezone field and remove the inline prefix. The runner uses PostgreSQL's
 clock for durable claims.
 
-Run the local example after setting the normal database and token environment:
+The local example enables jobs in code. After setting the normal database and
+token environment, run it from PowerShell or a POSIX shell.
 
 ```sh
-PGBASE_JOBS_ENABLED=true go run ./examples/jobs
+go run ./examples/jobs
 ```
 
 The runner is at-least-once. A process can crash after an effect completes, or
@@ -30,7 +39,7 @@ reject older attempts in the same transaction.
 The standard binary has no compiled application jobs. Its job worker exists
 when `PGBASE_BACKUPS_DIRECTORY` or `PGBASE_JOBS_ENABLED=true` is set:
 
-- With a backups directory it always registers `pgbase.managed-backup`. Its
+- With a backups directory it registers `pgbase.managed-backup`. Its
   schedule, timezone and enabled flag follow the `backups` runtime settings,
   so the job is listed but disabled until scheduled backups are turned on.
   Edit it under **Settings → Scheduled backups**. Use **Backups** to create
@@ -64,9 +73,10 @@ JavaScript job is also bounded by the JavaScript maximum timeout or its
 fixed relationship keeps cooperative handlers from being reclaimed while they
 are still running. The managed backup runs separately, with a 30-minute
 deadline and a one-minute lease renewed every 15 seconds. Neither lease
-makes non-cooperative handlers exactly-once. When a graceful stop cancels a
-running handler, the worker still records that run as failed, releases the
-lease and applies the normal retry backoff. Error text that PostgreSQL cannot
+makes non-cooperative handlers exactly-once. If a deadline or graceful stop
+cancels a handler while it holds the lease, the worker records a failed run,
+releases the lease and retries the same occurrence after backoff, even if
+the handler returns `nil`. Error text that PostgreSQL cannot
 store (NUL bytes or invalid UTF-8) is recorded with NUL removed and invalid
 bytes replaced by U+FFFD.
 
@@ -81,10 +91,11 @@ unexpired lease, even when no other worker or operator has intervened.
 
 A manual run request queues the normal worker. If an occurrence is already
 waiting for retry, the request and a save with the same schedule and timezone
-preserve its occurrence key and attempt history. A changed schedule or
-timezone starts a new occurrence, so a partially completed external effect
-could run again under a new key. None of these metadata fences cancel an
-external side effect that a handler already performed.
+preserve its occurrence key and attempt history. PgBase ignores leading and
+trailing whitespace in both fields. A changed schedule or timezone starts a
+new occurrence, so a partially completed external effect could run again
+under a new key. None of these metadata fences cancel an external side
+effect that a handler already performed.
 
 ## Run history
 
@@ -138,8 +149,9 @@ route is mounted when the job worker exists. Results are newest first:
   unknown parameter, or a forged, foreign or other-job cursor; 404
   `job_not_found` for an unknown job.
 
-History is bounded like the request log: `Operations.JobRunRetention` removes
-runs that started longer ago (30 days when zero) and
+The age limit `Operations.JobRunRetention` is measured from the start of each
+run and defaults to 30 days. A run that reaches the limit while it still
+holds its lease stays visible until it finishes or loses the lease.
 `Operations.JobRunMaximumRows` keeps the newest runs per job (1,000 when zero).
 Pruning runs after each completion and is best effort: a failed prune is
 logged and retried by the next completion. Changing a schedule, disabling or

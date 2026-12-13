@@ -8,6 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"syscall"
+
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 type LocalRepository struct{ directory string }
@@ -20,52 +24,104 @@ func (r *LocalRepository) archive(id string) string   { return filepath.Join(r.d
 func (r *LocalRepository) metadata(id string) string  { return filepath.Join(r.directory, id+".json") }
 
 func (r *LocalRepository) Publish(ctx context.Context, entry Entry, source io.Reader) error {
+	_, err := r.publish(ctx, entry, source)
+	return err
+}
+
+// attempted reports whether the immutable archive name could have been
+// published by this call, even when the filesystem returned an error.
+func (r *LocalRepository) publish(ctx context.Context, entry Entry, source io.Reader) (attempted bool, err error) {
 	if !validID(entry.ID) {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := os.Lstat(r.metadata(entry.ID)); err == nil {
-		return os.ErrExist
+		return false, os.ErrExist
 	} else if !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
 	temporary, err := os.CreateTemp(r.directory, ".archive-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	name := temporary.Name()
 	defer func() { _ = os.Remove(name) }()
 	_, copyErr := io.Copy(temporary, contextReader{ctx: ctx, reader: source})
-	err = errors.Join(copyErr, ctx.Err(), temporary.Sync(), temporary.Close())
+	err = errors.Join(copyErr, temporary.Sync(), temporary.Close(), ctx.Err())
 	if err != nil {
-		return err
+		return false, err
 	}
-	// Linking publishes the complete archive without replacing an existing ID.
-	if err = os.Link(name, r.archive(entry.ID)); err != nil {
-		return err
+	// Publish the archive before its receipt without requiring Windows volumes
+	// to support hard links or replacing another writer's archive.
+	err = durablefile.PublishExclusive(name, r.archive(entry.ID))
+	return !archiveLinkRejected(err), r.finishArchive(ctx, entry, name, err)
+}
+
+// Only a direct rejection of the link itself rules out publication. A sync
+// error, an ambiguous I/O failure or a conflicting writer must keep the fence.
+// The controller still checks both names under the original session lease.
+func archiveLinkRejected(err error) bool {
+	link, ok := err.(*os.LinkError)
+	if !ok || link.Op != "link" {
+		return false
 	}
-	// A failed receipt write can leave a durable receipt already visible.
-	// Retain the immutable archive so a scheduled retry can reconcile it.
-	return r.publishArchiveEntry(ctx, entry)
+	return errors.Is(link.Err, os.ErrPermission) || errors.Is(link.Err, errors.ErrUnsupported) ||
+		link.Err == syscall.ENOSPC || link.Err == syscall.EDQUOT || link.Err == syscall.EROFS ||
+		link.Err == syscall.EMLINK || link.Err == syscall.EXDEV
+}
+
+func (r *LocalRepository) finishArchive(ctx context.Context, entry Entry, temporary string, publishErr error) error {
+	if publishErr != nil {
+		// On Unix the link may have succeeded before its directory sync
+		// failed. Never attach this receipt to another writer's archive.
+		source, sourceErr := os.Lstat(temporary)
+		archive, archiveErr := os.Lstat(r.archive(entry.ID))
+		if sourceErr != nil || archiveErr != nil || !os.SameFile(source, archive) {
+			return publishErr
+		}
+	}
+	// Once the archive is visible, finish its receipt even if the caller
+	// cancels. If the write fails, a scheduled retry can reconcile the archive.
+	receiptErr := r.publishArchiveEntry(context.WithoutCancel(ctx), entry)
+	return errors.Join(publishErr, receiptErr)
+}
+
+func (r *LocalRepository) publicationAbsent(id string) bool {
+	if !validID(id) {
+		return false
+	}
+	if workspace, err := os.Stat(r.directory); err != nil || !workspace.IsDir() {
+		return false
+	}
+	for _, path := range []string{r.archive(id), r.metadata(id)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *LocalRepository) openUnpublishedArchive(ctx context.Context, id string) (io.ReadCloser, error) {
 	return r.Open(ctx, id)
 }
 
-func (r *LocalRepository) publishArchiveEntry(_ context.Context, entry Entry) error {
-	if _, err := os.Lstat(r.metadata(entry.ID)); err == nil {
-		return os.ErrExist
-	} else if !os.IsNotExist(err) {
+func (r *LocalRepository) publishArchiveEntry(ctx context.Context, entry Entry) error {
+	if !validID(entry.ID) {
+		return ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return writeAtomic(r.metadata(entry.ID), entry)
+	return writeReceipt(r.metadata(entry.ID), entry, durablefile.PublishExclusive)
 }
 func (r *LocalRepository) Open(ctx context.Context, id string) (io.ReadCloser, error) {
 	if !validID(id) {
 		return nil, ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	file, err := os.Open(r.archive(id))
 	if os.IsNotExist(err) {
@@ -74,6 +130,9 @@ func (r *LocalRepository) Open(ctx context.Context, id string) (io.ReadCloser, e
 	return file, err
 }
 func (r *LocalRepository) Get(ctx context.Context, id string) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
 	if !validID(id) {
 		return Entry{}, ErrNotFound
 	}
@@ -88,53 +147,86 @@ func (r *LocalRepository) Get(ctx context.Context, id string) (Entry, error) {
 	if json.Unmarshal(raw, &entry) != nil || entry.ID != id {
 		return Entry{}, ErrNotFound
 	}
-	if _, err = os.Stat(r.archive(id)); os.IsNotExist(err) {
+	info, err := os.Stat(r.archive(id))
+	if os.IsNotExist(err) {
 		return Entry{}, ErrNotFound
 	}
-	return entry, err
+	if err != nil {
+		return Entry{}, err
+	}
+	if !info.Mode().IsRegular() {
+		// A directory cannot count as a retained backup.
+		return Entry{}, ErrInvalidStorage
+	}
+	return entry, nil
 }
 func (r *LocalRepository) List(ctx context.Context) ([]Entry, error) {
-	paths, err := filepath.Glob(filepath.Join(r.directory, "*.json"))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	paths, err := receiptPaths(r.directory, ".json")
 	if err != nil {
 		return nil, err
 	}
+	return r.readReceipts(ctx, paths)
+}
+
+func (r *LocalRepository) readReceipts(ctx context.Context, paths []string) ([]Entry, error) {
 	entries := []Entry{}
 	for _, path := range paths {
-		var entry Entry
-		raw, readErr := os.ReadFile(path)
-		if os.IsNotExist(readErr) {
-			// Pruned or deleted after Glob; the S3 listing skips the same race.
+		id := strings.TrimSuffix(filepath.Base(path), ".json")
+		entry, err := r.Get(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			// Also skips jobs, workspace metadata and backups pruned during the scan.
 			continue
 		}
-		if readErr != nil {
-			return nil, readErr
+		if err != nil {
+			return nil, err
 		}
-		if json.Unmarshal(raw, &entry) != nil || filepath.Base(path) != entry.ID+".json" {
-			continue
-		}
-		if _, statErr := os.Stat(r.archive(entry.ID)); statErr == nil {
+		if !entry.isStorageProbe() {
 			entries = append(entries, entry)
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].CreatedAt.After(entries[j].CreatedAt) })
 	return entries, nil
 }
-func (r *LocalRepository) Delete(ctx context.Context, id string) error {
+func (r *LocalRepository) removeArchive(ctx context.Context, id string) error {
 	if !validID(id) {
 		return ErrNotFound
 	}
-	if err := os.Remove(r.archive(id)); os.IsNotExist(err) {
-		return ErrNotFound
-	} else if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Remove(r.metadata(id))
+	err := os.Remove(r.archive(id))
+	if os.IsNotExist(err) {
+		return ErrNotFound
+	}
+	return err
 }
-func (r *LocalRepository) Discard(_ context.Context, id string) error {
+func (r *LocalRepository) Delete(ctx context.Context, id string) error {
+	if err := r.removeArchive(ctx, id); err != nil {
+		return err
+	}
+	// An interrupted publication can have an archive without a receipt.
+	// Removing that archive completes the deletion on this first attempt.
+	if err := os.Remove(r.metadata(id)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+func (r *LocalRepository) Discard(ctx context.Context, id string) error {
 	if !validID(id) {
 		return ErrNotFound
 	}
-	_ = os.Remove(r.metadata(id))
-	_ = os.Remove(r.archive(id))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep the receipt when an archive is busy, and let the caller retry
+	// cleanup before clearing its pending storage operation.
+	for _, path := range []string{r.archive(id), r.metadata(id)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }

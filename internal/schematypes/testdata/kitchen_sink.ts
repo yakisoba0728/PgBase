@@ -116,7 +116,7 @@ export type PostsRecord = {
   /** geoPoint. */
   venue: PgBaseGeoPoint | null;
   /** relation to `users`: record ID. */
-  author: string;
+  author: string | null;
   /** relation to `users` (multiple): record IDs. */
   editors: string[];
   /** password. Hidden: only administrators receive it. */
@@ -216,7 +216,7 @@ export type MembersProfile = {
   /** geoPoint. */
   home?: PgBaseGeoPoint;
   /** relation to `posts`: record ID. */
-  team?: string;
+  team?: string | null;
   /** relation to `posts` (multiple): record IDs. */
   favorites?: string[];
   /** file: attachment IDs. */
@@ -229,6 +229,8 @@ export type MembersProfile = {
 export type MembersProfileInput = {
   /** text. */
   display_name: string;
+  /** text. Hidden from profile responses. */
+  invite_code: string;
   /** integer. */
   age?: number;
   /** bigint, an exact JSON number: parse with a lossless JSON parser beyond 2^53. */

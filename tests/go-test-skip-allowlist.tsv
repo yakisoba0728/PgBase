@@ -1,3 +1,16 @@
-# package<TAB>test regexp<TAB>reason
+# package<TAB>test regexp<TAB>reason[<TAB>GOOS]
 # The fuzz target deliberately rejects byte strings that are not valid UTF-8.
 github.com/yakisoba0728/PgBase/internal/schema	^FuzzRelationNameDeterminismAndLimits(/.*)?$	invalid UTF-8 fuzz input
+# Only when Windows denies the test process the file symlink privilege.
+github.com/yakisoba0728/PgBase/internal/backup	^TestSafeTreeRejectsSymlinks$	file symlink privilege unavailable	windows
+github.com/yakisoba0728/PgBase/internal/publicsite	^TestHandlerNeverServesOutsideFileWhileSymlinkIsReplaced$	file symlink privilege unavailable	windows
+# The Windows updater uses a post-exit helper and different permission rules.
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestHTTPSFetchDownloadApplyAndRollbackNativeFixture$	post-exit replacement	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestLocalSignedArtifactApplyAndRollbackFixture$	Unix file URL and replacement timing	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestApplyCrashPhasesRecoverDeterministically$	synchronous Unix replacement	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestApplyRollsBackCanonicalProbeFailure$	post-exit rollback	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestInterruptedDownloadAndRecoveryNeverReplaceOriginal$	Unix file URL	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestApplyRejectsSymlinkAndConcurrentLock$	Unix symlink and lock semantics	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestPrepareInstallationRejectsWorldWritableExistingState$	POSIX state permissions	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestPrepareInstallationRejectsWritableTargetAndDirectory$	POSIX install permissions	windows
+github.com/yakisoba0728/PgBase/internal/selfupdate	^TestApplyPermissionFailurePreservesOriginal$	POSIX permissions	windows

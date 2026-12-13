@@ -47,6 +47,8 @@ interface CellProps {
   /** Name of a system column when `field` is absent. */
   name: string;
   record: RecordData;
+  /** A legacy field called expand contains user data, even when it looks like relation labels. */
+  storedExpand?: boolean;
   collection: string;
   catalog: Collection[];
   /** False while scrolling or outside the viewport: per-row requests (file lists, thumbnails) wait. */
@@ -55,7 +57,7 @@ interface CellProps {
 }
 
 /** One grid cell; memoised because a scroll re-renders every visible row. */
-export const RecordCell = memo(function RecordCell({ field, name, record, collection, catalog, settled, onPeek }: CellProps) {
+export const RecordCell = memo(function RecordCell({ field, name, record, storedExpand, collection, catalog, settled, onPeek }: CellProps) {
   const t = useT();
   const value = record[name];
   if (!field) {
@@ -96,7 +98,7 @@ export const RecordCell = memo(function RecordCell({ field, name, record, collec
       );
     case "relation": {
       const target = catalog.find((candidate) => candidate.id === field.relation?.targetCollectionId);
-      const expanded = record.expand?.[name];
+      const expanded = storedExpand ? undefined : record.expand?.[name];
       const related = Array.isArray(expanded) ? expanded : expanded ? [expanded] : [];
       const label = target ? labelField(target) : undefined;
       return (

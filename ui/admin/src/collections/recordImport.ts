@@ -1,6 +1,6 @@
 import { LosslessNumber } from "lossless-json";
 import type { Collection, CollectionField } from "../api/collections";
-import { parseJsonLossless, stringifyJson } from "../api/http";
+import { ApiError, parseJsonLossless, stringifyJson } from "../api/http";
 import { importRequest, type BatchRequest } from "../api/records";
 
 // Reads a records export (the JSON array RecordExport writes) back into a collection through the batch endpoint.
@@ -25,6 +25,7 @@ export type ImportProblemCode =
   | "empty"
   | "not_object"
   | "invalid_id"
+  | "id_required"
   | "duplicate_id"
   | "unknown_field"
   | "type_mismatch"
@@ -81,6 +82,10 @@ export function importLimits(batch: BatchLimits): BatchLimits {
 
 const systemKeys = new Set(["created_at", "updated_at", "expand"]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const nilUUID = "00000000-0000-0000-0000-000000000000";
+// schema.ValidateRecordIDValue applies these rules to every text policy. Custom RE2 patterns stay server-side.
+const reservedTextId = /^(?:con|prn|aux|nul|(?:com|lpt)[1-9])$/i;
+const forbiddenTextId = /[./\\|"'`<>:?*%$\0\t\n\r \uD800-\uDFFF]/u;
 const integerText = /^-?[0-9]+$/;
 const decimalText = /^-?[0-9]+(?:\.[0-9]+)?$/;
 const encoder = new TextEncoder();
@@ -91,8 +96,14 @@ const isNumber = (value: unknown) => typeof value === "number" || value instance
 const isStrings = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === "string");
 
 /** Whether `value` has the JSON shape the server accepts for `field` (constraints are left to the server). */
-export function valueFits(field: CollectionField, value: unknown): boolean {
-  if (value === null) return !(field.type === "relation" && field.relation?.cardinality === "multiple");
+export function valueFits(field: CollectionField, value: unknown, mode?: Collection["validationMode"]): boolean {
+  if (value === null) {
+    if (field.type === "relation") return field.relation?.cardinality === "single" && field.relation.minSelect === 0;
+    if (field.type === "editor" || field.type === "geoPoint") return false;
+    // A plain JSONB null is a stored JSON value in PostgreSQL validation mode.
+    if (field.type === "jsonb") return !field.options?.allowedValues?.length && !(mode === "pocketbase" && field.required);
+    return !field.required;
+  }
   switch (field.type) {
     case "boolean":
       return typeof value === "boolean";
@@ -112,7 +123,7 @@ export function valueFits(field: CollectionField, value: unknown): boolean {
     case "uuid":
       return typeof value === "string" && uuidPattern.test(value);
     case "geoPoint":
-      return isObject(value) && isNumber(value.lon) && isNumber(value.lat);
+      return isObject(value) && Object.keys(value).length === 2 && isNumber(value.lon) && isNumber(value.lat);
     case "jsonb":
       return field.options?.allowedValues?.length ? isStrings(value) : true;
     case "relation":
@@ -122,12 +133,20 @@ export function valueFits(field: CollectionField, value: unknown): boolean {
   }
 }
 
-function idFits(collection: Collection, id: unknown): boolean {
+function idFits(collection: Collection, id: unknown): id is string {
   if (typeof id !== "string" || id === "" || encoder.encode(id).length > maximumIdBytes) return false;
   const policy = collection.recordId;
-  if (!policy || policy.kind === "uuid") return uuidPattern.test(id);
+  if (!policy || policy.kind === "uuid") return uuidPattern.test(id) && id !== nilUUID;
+  if (reservedTextId.test(id) || forbiddenTextId.test(id)) return false;
   const length = [...id].length;
   return (policy.minLength === undefined || length >= policy.minLength) && (policy.maxLength === undefined || length <= policy.maxLength);
+}
+
+/** Windows tools also write UTF-16 JSON. Never silently replace undecodable bytes in a record value. */
+export function decodeImportFile(bytes: Uint8Array): string {
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+  return new TextDecoder(encoding, { fatal: true }).decode(bytes);
 }
 
 /** Parses and checks a records export against `collection` without sending anything. */
@@ -163,13 +182,19 @@ export function readImportFile(text: string, collection: Collection): ImportFile
     const kept: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(row)) {
       if (key === "id") {
-        if (!idFits(collection, value)) problem("invalid_id", index, "id");
-        else if (seen.has(value as string)) problem("duplicate_id", index, "id");
-        else seen.add(value as string);
-        kept.id = value;
+        if (!idFits(collection, value)) {
+          problem("invalid_id", index, "id");
+          kept.id = value;
+          continue;
+        }
+        // UUID reservations use the canonical spelling. Text identities are exact and case-sensitive.
+        const id = collection.recordId?.kind === "text" ? value : value.toLowerCase();
+        if (seen.has(id)) problem("duplicate_id", index, "id");
+        else seen.add(id);
+        kept.id = id;
         continue;
       }
-      if (systemKeys.has(key)) {
+      if (systemKeys.has(key) && !(key === "expand" && fields.has(key))) {
         skipped.system.add(key);
         continue;
       }
@@ -182,10 +207,11 @@ export function readImportFile(text: string, collection: Collection): ImportFile
         skipped[field.type === "file" ? "files" : field.type === "autodate" ? "generated" : "passwords"].add(key);
         continue;
       }
-      if (!valueFits(field, value)) problem("type_mismatch", index, key);
+      if (!valueFits(field, value, collection.validationMode)) problem("type_mismatch", index, key);
       kept[key] = value;
     }
     if ("id" in kept) file.withId++;
+    else if (collection.recordId?.kind === "text" && !collection.recordId.autogeneratePattern) problem("id_required", index, "id");
     file.source.push(row);
     file.rows.push(kept);
   });
@@ -205,8 +231,8 @@ export function planImport(file: ImportFile, collection: string, mode: ImportMod
   return { requests, sizes: requests.map((request) => encoder.encode(stringifyJson(request)).length) };
 }
 
-/** Problems that depend on the mode and the server's batch limits. */
-export function planProblems(file: ImportFile, plan: ImportPlan, mode: ImportMode, limits: BatchLimits): { problems: ImportProblem[]; count: number } {
+/** Only rows still to be sent must fit the current batch limit. */
+export function planProblems(file: ImportFile, plan: ImportPlan, mode: ImportMode, limits: BatchLimits, from = 0): { problems: ImportProblem[]; count: number } {
   const problems: ImportProblem[] = [];
   let count = 0;
   const add = (problem: ImportProblem) => {
@@ -215,16 +241,18 @@ export function planProblems(file: ImportFile, plan: ImportPlan, mode: ImportMod
   };
   file.rows.forEach((row, index) => {
     if (mode === "upsert" && !("id" in row)) add({ code: "missing_id", row: index });
-    if (envelopeBytes + plan.sizes[index] > limits.maxBodyBytes) add({ code: "row_too_large", row: index });
+    if (index >= from && envelopeBytes + plan.sizes[index] > limits.maxBodyBytes) add({ code: "row_too_large", row: index });
   });
   return { problems, count };
 }
 
 /** End (exclusive) of the chunk starting at `from`: as many requests as fit both the request count and body limits. */
-export function chunkEnd(sizes: number[], from: number, limits: BatchLimits): number {
+export function chunkEnd(sizes: number[], from: number, limits: BatchLimits, unconfirmedEnd = 0): number {
   let end = from;
   let bytes = envelopeBytes;
-  while (end < sizes.length && end - from < Math.max(1, limits.maxRequests)) {
+  // A conflict in a new row must not block replay of a batch whose response was lost.
+  const boundary = from < unconfirmedEnd ? Math.min(unconfirmedEnd, sizes.length) : sizes.length;
+  while (end < boundary && end - from < Math.max(1, limits.maxRequests)) {
     const next = bytes + sizes[end] + (end > from ? 1 : 0);
     if (end > from && next > limits.maxBodyBytes) break;
     bytes = next;
@@ -233,21 +261,27 @@ export function chunkEnd(sizes: number[], from: number, limits: BatchLimits): nu
   return end;
 }
 
-export function countChunks(sizes: number[], from: number, limits: BatchLimits): number {
+export function countChunks(sizes: number[], from: number, limits: BatchLimits, unconfirmedEnd = 0): number {
   let chunks = 0;
-  for (let at = from; at < sizes.length; at = chunkEnd(sizes, at, limits)) chunks++;
+  for (let at = from; at < sizes.length; at = chunkEnd(sizes, at, limits, unconfirmedEnd)) chunks++;
   return chunks;
 }
 
-/** A refused chunk: rows [from, to) were rolled back together. */
+/** A failed request for rows [from, to). A lost response may follow a successful commit. */
 export interface ImportFailure {
   from: number;
   to: number;
   error: unknown;
 }
 
+/** The API also reports disabled batching as a 503 before processing any rows. */
+export function batchRefused(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.code === "invalid_response") return false;
+  return (error.status >= 400 && error.status < 500 && error.status !== 408) || (error.status === 503 && error.code === "batch_disabled");
+}
+
 export interface ImportOutcome {
-  /** The first row not yet saved: where a resumed import starts. */
+  /** The first row whose write has not been confirmed: where a resumed import starts. */
   next: number;
   failure?: ImportFailure;
   /** Stopped on request before the end. */
@@ -255,19 +289,19 @@ export interface ImportOutcome {
 }
 
 /**
- * Sends `requests` from row `from` in chunks sized by `limits`, one atomic batch each, and stops at the first refused
- * chunk so everything before `next` is saved and nothing after it is. Once `signal` aborts no further chunk is sent;
+ * Sends `requests` from row `from` in chunks sized by `limits`, one atomic batch each, and stops at the first failed
+ * request. Once `signal` aborts no further chunk is sent;
  * a chunk already sent is awaited, so `next` stays exact.
  */
 export async function runImport(
   plan: ImportPlan,
   from: number,
-  options: { limits: BatchLimits; send: (requests: BatchRequest[]) => Promise<void>; signal: AbortSignal; onProgress: (next: number) => void },
+  options: { limits: BatchLimits; unconfirmedEnd?: number; send: (requests: BatchRequest[]) => Promise<void>; signal: AbortSignal; onProgress: (next: number) => void },
 ): Promise<ImportOutcome> {
   let at = from;
   while (at < plan.requests.length) {
     if (options.signal.aborted) return { next: at, stopped: true };
-    const end = chunkEnd(plan.sizes, at, options.limits);
+    const end = chunkEnd(plan.sizes, at, options.limits, options.unconfirmedEnd);
     try {
       await options.send(plan.requests.slice(at, end));
     } catch (error) {

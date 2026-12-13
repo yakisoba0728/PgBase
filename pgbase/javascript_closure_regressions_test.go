@@ -180,17 +180,26 @@ func TestBackupFacadeResolvesOwnedAndInjectedManager(t *testing.T) {
 
 func TestRootedFilesystemRejectsExistingSiblingAndSymlink(t *testing.T) {
 	root, directory := t.TempDir(), t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, "assets"), 0700); err != nil {
+	for _, name := range []string{"assets", "private"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "private", "secret"), []byte("private sibling"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "secret"), []byte("private sibling"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../secret", filepath.Join(root, "assets", "link")); err != nil {
-		t.Fatal(err)
+	extensionDirectoryLink(t, filepath.Join(root, "assets"), "link", "../private")
+	if _, err := os.Stat(filepath.Join(root, "assets", "link", "secret")); err != nil {
+		t.Fatalf("linked fixture: %v", err)
 	}
 	policy := newExtensionHostPolicy(JavaScriptHostOptions{FilesystemRoot: root})
-	writeJavaScriptFixture(t, directory, `{"format":"pgbase.scripts/v1","routes":[{"method":"GET","pattern":"/roots","access":"public","handler":{"module":"route.js","export":"run"},"capabilities":["filesystem","os"]}]}`, `exports.run=()=>{const local=$filesystem.local("assets"),root=$os.openRoot("assets");let denied=0;for(const read of [()=>local.getReader("../secret"),()=>local.getReader("link"),()=>local.serve(null,null,"../secret","secret"),()=>root.fs().readFile("../secret"),()=>root.fs().readFile("link"),()=>$os.openInRoot("assets","../secret"),()=>$os.dirFS("assets").readFile("link")]){try{read()}catch(_){denied++}}return {denied}}`)
+	if _, err := policy.call(t.Context(), "filesystem.localPath", json.RawMessage(`{"root":"assets","key":"new.png"}`)); err != nil {
+		t.Fatalf("new file in subroot: %v", err)
+	}
+	if _, err := policy.call(t.Context(), "filesystem.localPath", json.RawMessage(`{"root":"assets","key":"link/new.png"}`)); err == nil {
+		t.Fatal("accepted a new file under a link outside the subroot")
+	}
+	writeJavaScriptFixture(t, directory, `{"format":"pgbase.scripts/v1","routes":[{"method":"GET","pattern":"/roots","access":"public","handler":{"module":"route.js","export":"run"},"capabilities":["filesystem","os"]}]}`, `exports.run=()=>{const local=$filesystem.local("assets"),root=$os.openRoot("assets");let denied=0;for(const read of [()=>local.getReader("../private/secret"),()=>local.getReader("link/secret"),()=>local.serve(null,null,"../private/secret","secret"),()=>root.fs().readFile("../private/secret"),()=>root.fs().readFile("link/secret"),()=>$os.openInRoot("assets","../private/secret"),()=>$os.dirFS("assets").readFile("link/secret")]){try{read()}catch(_){denied++}}return {denied}}`)
 	bundle, err := jsvm.LoadBundle(directory)
 	if err != nil {
 		t.Fatal(err)
