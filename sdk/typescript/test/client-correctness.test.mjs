@@ -1,6 +1,37 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import { AdminAPIError, MFAChallengeError, PgBaseAdminClient, PgBaseClient, PgBaseError } from "../dist/index.js";
+
+test("low-level send preserves explicit content types and lets fetch encode non-string bodies", async () => {
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    const request = new Request(url, init);
+    return Response.json({ type: request.headers.get("Content-Type") });
+  } });
+  const contentType = async (body, headers) => (await client.send("/upload", { method: "POST", body, headers })).type;
+  const bytes = new Uint8Array([0, 128, 255]);
+  assert.equal(await contentType(bytes), null);
+  assert.equal(await contentType(bytes, { "content-type": "application/octet-stream" }), "application/octet-stream");
+  assert.equal(await contentType(new Blob([bytes], { type: "image/png" })), "image/png");
+  assert.match(await contentType(new URLSearchParams({ name: "a b" })), /^application\/x-www-form-urlencoded\b/);
+  assert.match(await contentType(new FormData()), /^multipart\/form-data; boundary=.+/);
+  assert.equal(await contentType("a,b", { "Content-Type": "text/csv" }), "text/csv");
+  assert.equal(await contentType("{}"), "application/json");
+});
+
+test("send passes JSON bytes through and requires an explicit JSON content type", async () => {
+  const json = new TextEncoder().encode('{"title":"메모"}');
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    const request = new Request(url, init);
+    assert.deepEqual(new Uint8Array(await request.arrayBuffer()), json);
+    return Response.json({ type: request.headers.get("Content-Type") });
+  } });
+  for (const body of [json, json.buffer]) {
+    const send = (headers) => client.send("/upload", { method: "POST", body, headers });
+    assert.equal((await send()).type, null);
+    assert.equal((await send({ "Content-Type": "application/json" })).type, "application/json");
+  }
+});
 
 test("low-level send preserves RequestInit cancellation with and without a request key", async () => {
   for (const requestKey of [undefined, null, "read"]) {
@@ -363,7 +394,11 @@ test("public record scope uses the anonymous routes without the bearer", async (
   await posts.remove("p1", '"pgb1.e"');
   await client.batch([], { scope: "public" });
   await client.batchRequests([], { scope: "public", fields: "id" });
-  await client.batchMultipart([{ method: "POST", url: "/api/v1/collections/posts/records", body: { cover: { $file: "cover" } } }], { cover: { blob: new Blob(["x"]), filename: "cover.png" } }, { scope: "public" });
+  await client.batchMultipart(
+    [{ method: "POST", url: "/api/v1/collections/posts/records", body: { cover: { $file: "cover" } } }],
+    { cover: { blob: new Blob(["x"], { type: "text/plain" }), filename: "cover.txt" } },
+    { scope: "public" },
+  );
   assert.deepEqual(calls.map(({ method, url }) => `${method} ${url.pathname}`), [
     "GET /api/v1/public/collections/posts/records",
     "GET /api/v1/public/collections/posts/records/p1",
@@ -418,6 +453,99 @@ test("OAuth unlink, avatar and job run history reach their routes", async () => 
   ]);
   assert.equal(calls[0].authorization, "Bearer user-token");
   assert.equal(calls[1].authorization, "Bearer user-token");
+});
+
+test("a pre-cancelled file upload never reads the blob", async () => {
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => assert.fail("unexpected upload") });
+  const file = new Blob(["data"], { type: "text/plain" });
+  file.arrayBuffer = () => assert.fail("unexpected file read");
+  const reason = new Error("cancelled before reading");
+  await assert.rejects(client.files("notes", "one").upload("attachment", file, "data.txt", AbortSignal.abort(reason)),
+    (error) => error === reason);
+});
+
+for (const step of ["blob read", "digest"]) {
+  test(`cancelling a file upload does not wait for a pending ${step}`, async (t) => {
+    let entered, release, calls = 0;
+    const started = new Promise((resolve) => { entered = resolve; });
+    const hold = () => new Promise((resolve) => { release = resolve; entered(); });
+    const client = new PgBaseClient("http://pgbase.test", { fetch: async () => {
+      calls++;
+      return Response.json({ id: "unexpected" });
+    } });
+    const controller = new AbortController();
+    const file = new Blob(["data"], { type: "text/plain" });
+    if (step === "blob read") file.arrayBuffer = hold;
+    const digest = t.mock.method(crypto.subtle, "digest", step === "digest" ? hold : async () => new ArrayBuffer(32));
+    const pending = client.files("notes", "one").upload("attachment", file, "data.txt", controller.signal);
+    await Promise.race([started, pending]);
+    const reason = new Error(`cancelled during ${step}`);
+    controller.abort(reason);
+    const outcome = await Promise.race([pending.catch((error) => error), new Promise((resolve) => setImmediate(resolve))]);
+    release(new ArrayBuffer(step === "blob read" ? 4 : 32));
+    assert.equal(outcome, reason);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(digest.mock.callCount(), step === "digest" ? 1 : 0);
+    assert.equal(calls, 0);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  });
+}
+
+test("file upload releases preparation listeners before handing the signal to fetch", async () => {
+  const controller = new AbortController();
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    assert.equal(init.signal, controller.signal);
+    assert.equal(getEventListeners(init.signal, "abort").length, 0);
+    assert.equal(url.pathname, "/api/v1/user/collections/notes/records/CaseSensitive01/files/attachment");
+    assert.equal(init.body.get("file").name, "표지 1.txt");
+    assert.equal(init.body.get("file").type, "text/plain");
+    assert.equal(init.headers.get("X-PgBase-File-Size"), "3");
+    assert.equal(init.headers.get("X-PgBase-File-SHA256"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    return Response.json({ id: "file" });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const file = new Blob(["abc"], { type: "text/plain" });
+  const uploaded = await client.files("notes", "CaseSensitive01").upload("attachment", file, "표지 1.txt", controller.signal);
+  assert.equal(uploaded.id, "file");
+});
+
+test("single and batch uploads put only the client filename in FormData", async () => {
+  const parts = [];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+    const batch = url.pathname.endsWith("/batch");
+    parts.push(init.body.get(batch ? "document" : "file"));
+    return Response.json(batch ? { results: [] } : { id: "file" });
+  } });
+  client.auth.save("user-token", { id: "user" });
+  const blob = new Blob(["abc"], { type: "text/plain" });
+  const requests = [{ method: "POST", url: "/api/v1/collections/notes/records", body: { attachment: { $file: "document" } } }];
+  for (const [filename, expected] of [
+    ["C:\\fakepath\\(final).txt", "(final).txt"],
+    ["\\\\server\\share\\한글 보고서.txt", "한글 보고서.txt"],
+    ["C:\\자료/하위\\원본.txt", "원본.txt"],
+    ["C:\\자료/검토본.txt", "검토본.txt"],
+    ["/tmp/공유 파일.txt", "공유 파일.txt"],
+    ["표 50% +.txt", "표 50% +.txt"],
+  ]) {
+    parts.length = 0;
+    await client.files("notes", "CaseSensitive01").upload("attachment", blob, filename);
+    await client.batchMultipart(requests, { document: { blob, filename } });
+    assert.deepEqual(parts.map((part) => part.name), [expected, expected]);
+    assert.deepEqual(parts.map((part) => part.type), ["text/plain", "text/plain"]);
+  }
+});
+
+test("empty upload basenames fail before reading the blob or sending a request", async () => {
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async () => assert.fail("unexpected upload") });
+  const blob = new Blob(["abc"], { type: "text/plain" });
+  blob.arrayBuffer = () => assert.fail("unexpected file read");
+  const requests = [{ method: "POST", url: "/api/v1/collections/notes/records", body: { attachment: { $file: "document" } } }];
+  for (const filename of ["", "C:\\folder\\", "/folder/"]) {
+    await assert.rejects(client.files("notes", "CaseSensitive01").upload("attachment", blob, filename),
+      { status: 0, code: "invalid_file" });
+    assert.throws(() => client.batchMultipart(requests, { document: { blob, filename } }),
+      { status: 0, code: "invalid_batch_file" });
+  }
 });
 
 test("file downloads send the bearer and return the bytes", async () => {

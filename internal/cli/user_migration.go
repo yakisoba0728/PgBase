@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/yakisoba0728/PgBase/internal/config"
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 	"github.com/yakisoba0728/PgBase/internal/usermigrate"
 	"github.com/yakisoba0728/PgBase/pgbase"
 )
@@ -37,13 +39,13 @@ func runUserMigration(ctx context.Context, args []string, env environment, strea
 		if len(args) < 4 || len(args) > 5 {
 			return configurationError{err: errors.New("invalid user migration diff usage"), message: userMigrationUsage}
 		}
-		before, err := os.ReadFile(args[2])
+		before, err := readMigrationDiffInput(args[2], "before", streams.stdout())
 		if err != nil {
-			return configurationError{err: err, message: "read before migration snapshot"}
+			return err
 		}
-		after, err := os.ReadFile(args[3])
+		after, err := readMigrationDiffInput(args[3], "after", streams.stdout())
 		if err != nil {
-			return configurationError{err: err, message: "read after migration snapshot"}
+			return err
 		}
 		directory := "migrations"
 		if len(args) == 5 {
@@ -107,17 +109,16 @@ func runUserMigration(ctx context.Context, args []string, env environment, strea
 			_, err = streams.stdout().Write(append(snapshot, '\n'))
 			return err
 		}
-		file, err := os.OpenFile(filepath.Clean(args[1]), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return configurationError{err: err, message: "create migration snapshot"}
-		}
-		if _, err = file.Write(append(snapshot, '\n')); err == nil {
-			err = file.Close()
-		} else {
-			_ = file.Close()
-		}
-		if err != nil {
+		if err := durablefile.WriteExclusive(filepath.Clean(args[1]), 0o644, func(file *os.File) error {
+			_, err := file.Write(append(snapshot, '\n'))
+			return err
+		}, func(stage string, err error) error {
+			if stage == "create" {
+				return configurationError{err: err, message: "create migration snapshot"}
+			}
 			return operationError(options.Logger, "write migration snapshot", err)
+		}); err != nil {
+			return err
 		}
 		_, err = fmt.Fprintln(streams.stdout(), filepath.Clean(args[1]))
 		return err
@@ -246,6 +247,32 @@ func preflightUserMigrationJavaScript(ctx context.Context, env environment, dire
 		return nil, err
 	}
 	return options, nil
+}
+
+func readMigrationDiffInput(name, role string, stdout io.Writer) ([]byte, error) {
+	message := "read " + role + " migration snapshot"
+	file, err := os.Open(name)
+	if err != nil {
+		return nil, configurationError{err: err, message: message}
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, configurationError{err: err, message: message}
+	}
+	if streamMatchesFile(stdout, info) {
+		err := errors.New("migration diff output must not be redirected into an input snapshot")
+		return nil, configurationError{err: err, message: err.Error()}
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return nil, configurationError{err: err, message: message}
+	}
+	data, err := utf8JSONInput(raw)
+	if err != nil {
+		return nil, configurationError{err: err, message: role + " migration snapshot must be UTF-8"}
+	}
+	return data, nil
 }
 
 func parseUserMigrationJavaScriptDirectory(args []string) ([]string, string, error) {

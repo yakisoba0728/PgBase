@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,6 +57,20 @@ func supportsFileRanges(service any) bool {
 
 type fileRecordIDResolver interface {
 	ResolveRecordID(context.Context, string, string) (uuid.UUID, uuid.UUID, error)
+}
+
+// CORS preflights run before routing. Keep the download-specific headers
+// limited to the GET/HEAD file routes, excluding token and backup endpoints.
+func isManagedFileDownload(method, path string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	for _, prefix := range []string{"/api/files/", "/api/v1/user/files/", "/api/admin/files/"} {
+		if id, ok := strings.CutPrefix(path, prefix); ok && id != "" && !strings.Contains(id, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func fileRoutes(dependencies Dependencies) []route {
@@ -105,12 +121,10 @@ func (e fileEndpoints) publicDownload(w http.ResponseWriter, r *http.Request) {
 		writeFileError(w, r, filestore.ErrInvalid)
 		return
 	}
-	if raw := r.Header.Get("Range"); raw != "" && r.Header.Get("If-Range") == "" {
-		if ranged, ok := e.service.(rangedPublicFileService); ok && supportsFileRanges(e.service) {
-			requested, parseErr := parseSingleByteRange(raw)
-			if parseErr != nil {
-				requested = filestore.ByteRange{Start: 0, End: -2}
-			}
+	ranged, ok := e.service.(rangedPublicFileService)
+	canRange := ok && supportsFileRanges(e.service)
+	if canRange {
+		if requested, useRange := requestedFileRange(r.Header); useRange {
 			file, result, openErr := ranged.OpenPublicRange(r.Context(), id, variant, requested)
 			serveFileRange(w, r, file, variant, result, openErr, false)
 			return
@@ -121,13 +135,11 @@ func (e fileEndpoints) publicDownload(w http.ResponseWriter, r *http.Request) {
 		writeFileError(w, r, err)
 		return
 	}
-	if _, ok := e.service.(rangedPublicFileService); ok && supportsFileRanges(e.service) {
+	if canRange {
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	reader = setDownloadContentType(w, reader, file, variant)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Filename}))
-	writeDownload(w, reader)
+	serveFullFile(w, file, variant, reader)
 }
 
 func downloadContentType(file filestore.File, variant filestore.Variant) string {
@@ -195,6 +207,25 @@ func (e fileEndpoints) list(w http.ResponseWriter, r *http.Request) {
 	}{items})
 }
 
+// Part.FileName applies the server's filepath.Base, which can leave a Windows
+// client path intact on Unix or turn a trailing separator into a filename.
+// Extract the client-provided leaf before filestore validates it.
+func multipartUploadFilename(part *multipart.Part) string {
+	_, parameters, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+	if err != nil {
+		return ""
+	}
+	name := parameters["filename"]
+	if separator := strings.LastIndexAny(name, `/\`); separator >= 0 {
+		return name[separator+1:]
+	}
+	// A Windows drive-relative name can omit the separator after the drive.
+	if len(name) >= 2 && name[1] == ':' && ('A' <= name[0] && name[0] <= 'Z' || 'a' <= name[0] && name[0] <= 'z') {
+		return name[2:]
+	}
+	return name
+}
+
 func (e fileEndpoints) upload(w http.ResponseWriter, r *http.Request) {
 	principal, collectionID, recordID, field, err := e.resource(r)
 	if err != nil {
@@ -209,24 +240,29 @@ func (e fileEndpoints) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copy(expected[:], digest)
-	multipart, err := r.MultipartReader()
+	reader, err := r.MultipartReader()
 	if err != nil {
 		writeFileError(w, r, filestore.ErrInvalid)
 		return
 	}
-	part, err := multipart.NextPart()
-	if err != nil || part.FormName() != "file" || part.FileName() == "" {
+	part, err := reader.NextPart()
+	if err != nil || part.FormName() != "file" {
+		writeFileError(w, r, filestore.ErrInvalid)
+		return
+	}
+	filename := multipartUploadFilename(part)
+	if filename == "" {
 		writeFileError(w, r, filestore.ErrInvalid)
 		return
 	}
 	contentType := strings.TrimSpace(strings.Split(part.Header.Get("Content-Type"), ";")[0])
-	file, err := e.service.Upload(r.Context(), principal, filestore.Upload{CollectionID: collectionID, RecordID: recordID, Field: field, Filename: part.FileName(), ContentType: contentType, Size: size, SHA256: expected, Body: part})
+	file, err := e.service.Upload(r.Context(), principal, filestore.Upload{CollectionID: collectionID, RecordID: recordID, Field: field, Filename: filename, ContentType: contentType, Size: size, SHA256: expected, Body: part})
 	_ = part.Close()
 	if err != nil {
 		writeFileError(w, r, err)
 		return
 	}
-	if extra, nextErr := multipart.NextPart(); nextErr != io.EOF {
+	if extra, nextErr := reader.NextPart(); nextErr != io.EOF {
 		if extra != nil {
 			_ = extra.Close()
 		}
@@ -251,12 +287,10 @@ func (e fileEndpoints) download(w http.ResponseWriter, r *http.Request) {
 		writeFileError(w, r, filestore.ErrInvalid)
 		return
 	}
-	if raw := r.Header.Get("Range"); raw != "" && r.Header.Get("If-Range") == "" {
-		if ranged, ok := e.service.(rangedFileService); ok && supportsFileRanges(e.service) {
-			requested, parseErr := parseSingleByteRange(raw)
-			if parseErr != nil {
-				requested = filestore.ByteRange{Start: 0, End: -2}
-			}
+	ranged, ok := e.service.(rangedFileService)
+	canRange := ok && supportsFileRanges(e.service)
+	if canRange {
+		if requested, useRange := requestedFileRange(r.Header); useRange {
 			file, result, openErr := ranged.OpenRange(r.Context(), principal, id, variant, values.Get("token"), requested)
 			serveFileRange(w, r, file, variant, result, openErr, true)
 			return
@@ -267,37 +301,51 @@ func (e fileEndpoints) download(w http.ResponseWriter, r *http.Request) {
 		writeFileError(w, r, err)
 		return
 	}
-	if _, ok := e.service.(rangedFileService); ok && supportsFileRanges(e.service) {
+	if canRange {
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	reader = setDownloadContentType(w, reader, file, variant)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Filename}))
-	writeDownload(w, reader)
+	serveFullFile(w, file, variant, reader)
+}
+
+func requestedFileRange(header http.Header) (filestore.ByteRange, bool) {
+	values := header.Values("Range")
+	if len(values) == 0 || len(header.Values("If-Range")) != 0 {
+		return filestore.ByteRange{}, false
+	}
+	if len(values) == 1 {
+		if requested, err := parseSingleByteRange(values[0]); err == nil {
+			return requested, true
+		}
+	}
+	// Ask the store to authorize the download and report the current size
+	// for malformed ranges, including repeated Range header fields.
+	return filestore.ByteRange{Start: 0, End: -2}, true
 }
 
 func parseSingleByteRange(raw string) (filestore.ByteRange, error) {
-	if !strings.HasPrefix(raw, "bytes=") || strings.Contains(raw, ",") {
+	unit, span, ok := strings.Cut(raw, "=")
+	if !ok || len(unit) != len("bytes") || !strings.EqualFold(unit, "bytes") {
 		return filestore.ByteRange{}, filestore.ErrRangeNotSatisfiable
 	}
-	parts := strings.Split(strings.TrimPrefix(raw, "bytes="), "-")
-	if len(parts) != 2 || parts[0] == "" && parts[1] == "" {
+	first, last, ok := strings.Cut(span, "-")
+	if !ok || first == "" && last == "" {
 		return filestore.ByteRange{}, filestore.ErrRangeNotSatisfiable
 	}
-	if parts[0] == "" {
-		n, err := parseUnsignedRangeDecimal(parts[1])
+	if first == "" {
+		n, err := parseUnsignedRangeDecimal(last)
 		if err != nil || n <= 0 {
 			return filestore.ByteRange{}, filestore.ErrRangeNotSatisfiable
 		}
 		return filestore.ByteRange{Start: -n, End: -1}, nil
 	}
-	start, err := parseUnsignedRangeDecimal(parts[0])
+	start, err := parseUnsignedRangeDecimal(first)
 	if err != nil || start < 0 {
 		return filestore.ByteRange{}, filestore.ErrRangeNotSatisfiable
 	}
 	end := int64(-1)
-	if parts[1] != "" {
-		end, err = parseUnsignedRangeDecimal(parts[1])
+	if last != "" {
+		end, err = parseUnsignedRangeDecimal(last)
 		if err != nil || end < start {
 			return filestore.ByteRange{}, filestore.ErrRangeNotSatisfiable
 		}
@@ -314,7 +362,24 @@ func parseUnsignedRangeDecimal(value string) (int64, error) {
 			return 0, filestore.ErrRangeNotSatisfiable
 		}
 	}
-	return strconv.ParseInt(value, 10, 64)
+	n, err := strconv.ParseInt(value, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		// An oversized first position is beyond every possible object. An
+		// oversized last position or suffix still selects up to the whole file.
+		return math.MaxInt64, nil
+	}
+	return n, err
+}
+
+func serveFullFile(w http.ResponseWriter, file filestore.File, variant filestore.Variant, reader io.ReadCloser) {
+	// net/http cannot infer a length for streamed GET or HEAD responses.
+	// Custom services may omit Size, and generated variants have their own size.
+	if variant == filestore.Original && file.Size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
+	}
+	reader = setDownloadContentType(w, reader, file, variant)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Filename}))
+	writeDownload(w, reader)
 }
 
 func serveFileRange(w http.ResponseWriter, r *http.Request, file filestore.File, variant filestore.Variant, result filestore.RangeRead, err error, private bool) {

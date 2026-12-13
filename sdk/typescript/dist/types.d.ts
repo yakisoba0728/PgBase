@@ -33,6 +33,10 @@ export type CollectionTypeMap = {
 };
 /** The create input a typed collection accepts: its generated create type plus mutation modifiers. */
 export type CollectionCreateInput<E extends CollectionTypes> = E["create"] & RecordModifiers;
+/** A PATCH can omit any writable field. Its ID always comes from the URL. */
+export type RecordUpdateInput<I> = [I] extends [never] ? never : Partial<Omit<I, "id">> & RecordModifiers & {
+    id?: never;
+};
 /** Values accepted by [PgBaseClient.filter] placeholder substitution. */
 export type FilterParams = Record<string, unknown>;
 /** `totalItems` is present only when the list asked for `total`; it stops at 10,000 with `totalCapped`. */
@@ -226,6 +230,16 @@ export type BatchHTTPResult<T extends RecordData = RecordData> = {
 export type BatchFilePart = {
     blob: Blob;
     filename: string;
+};
+/** File fields are absent from generated record types. Only multipart batches can bind file parts. */
+export type BatchFileReference = {
+    $file: string;
+    $replaces?: string;
+};
+export type BatchMultipartRequest<T extends RecordData = RecordData> = Omit<BatchHTTPRequest<T>, "body"> & {
+    body?: NonNullable<BatchHTTPRequest<T>["body"]> | Record<string, BatchFileReference | {
+        $file: string;
+    }[]>;
 };
 export type FileInfo = {
     id: string;

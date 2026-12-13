@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,13 +99,15 @@ func (s *Service) configureJob(ctx context.Context, id *uuid.UUID, schedule, tim
 	// Revoke its token and generation in the same update as the accepted edit.
 	// Replacing the schedule also starts a new occurrence; a no-op save keeps
 	// the pending retry identity and its already-completed idempotent effects.
+	schedule, timezone = strings.TrimSpace(schedule), strings.TrimSpace(timezone)
+	const changed = `btrim(schedule,$7)<>$2 OR btrim(timezone,$7)<>$3`
 	result, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET schedule=$2,timezone=$3,enabled=$4,
 	 lease_token=NULL,lease_until=NULL,fence_generation=fence_generation+1,
-	 attempts=CASE WHEN schedule<>$2 OR timezone<>$3 THEN 0 ELSE attempts END,
-	 last_scheduled_at=CASE WHEN schedule<>$2 OR timezone<>$3 THEN NULL ELSE last_scheduled_at END,
-	 last_error=CASE WHEN schedule<>$2 OR timezone<>$3 THEN NULL ELSE last_error END,
-	 next_run_at=CASE WHEN schedule<>$2 OR timezone<>$3 THEN COALESCE($5::timestamptz,statement_timestamp()) ELSE next_run_at END,updated_at=clock_timestamp()
-	 WHERE ($1::uuid IS NULL OR id=$1) AND name=ANY($6::text[]) AND (lease_until IS NULL OR lease_until<clock_timestamp())`, id, schedule, timezone, enabled, next, names)
+	 attempts=CASE WHEN `+changed+` THEN 0 ELSE attempts END,
+	 last_scheduled_at=CASE WHEN `+changed+` THEN NULL ELSE last_scheduled_at END,
+	 last_error=CASE WHEN `+changed+` THEN NULL ELSE last_error END,
+	 next_run_at=CASE WHEN `+changed+` THEN COALESCE($5::timestamptz,statement_timestamp()) ELSE next_run_at END,updated_at=clock_timestamp()
+	 WHERE ($1::uuid IS NULL OR id=$1) AND name=ANY($6::text[]) AND (lease_until IS NULL OR lease_until<clock_timestamp())`, id, schedule, timezone, enabled, next, names, schedulePadding)
 	if err != nil {
 		return err
 	}
@@ -120,14 +123,9 @@ func (s *Service) Register(ctx context.Context, name, schedule, timezone string,
 	if _, err := ParseScheduleInLocation(schedule, timezone); err != nil {
 		return err
 	}
-	if err := s.registry.Register(name, handler); err != nil {
-		return err
-	}
-	if err := s.ensureScheduledInTimezone(ctx, name, schedule, timezone, enabled); err != nil {
-		s.registry.Unregister(name)
-		return err
-	}
-	return nil
+	return s.registry.registerAfter(name, handler, func() error {
+		return s.ensureScheduledInTimezone(ctx, name, schedule, timezone, enabled)
+	})
 }
 
 func (s *Service) Unregister(ctx context.Context, name string) error {
@@ -164,6 +162,7 @@ func (s *Service) ensureScheduledInTimezone(ctx context.Context, name, schedule,
 	if err != nil {
 		return err
 	}
+	schedule, timezone = strings.TrimSpace(schedule), strings.TrimSpace(timezone)
 	_, err = s.pool.Exec(ctx, `INSERT INTO pgbase_meta.scheduled_jobs(id,name,schedule,timezone,next_run_at,enabled) VALUES($1,$2,$3,$4,COALESCE($5::timestamptz,statement_timestamp()),$6) ON CONFLICT (name) DO NOTHING`, uuid.New(), name, schedule, timezone, next, enabled)
 	return err
 }

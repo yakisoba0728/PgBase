@@ -24,7 +24,7 @@ it("includes custom auth realm fields in the actual preview payload", async () =
   act(() => result.current.setPane({ review: true }));
   await waitFor(() => expect(preview).toHaveBeenCalled());
   const document = preview.mock.calls[0][0];
-  expect(document.authCollections?.[0].fields?.map((field) => field.name)).toEqual(document.collections[0].fields?.map((field) => field.name));
+  expect(document.authCollections?.[0].fields?.map((field) => field.name)).toEqual(document.collections?.[0].fields?.map((field) => field.name));
   expect(document.authCollections?.[0].fields).toHaveLength(1);
   unmount(); client.clear();
 });

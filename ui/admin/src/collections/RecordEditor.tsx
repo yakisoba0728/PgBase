@@ -21,7 +21,7 @@ import { RecordHistory } from "./RecordHistory";
 import { FileField } from "./FileField";
 import { shortDate } from "./fields";
 import { recordQuery } from "./queries";
-import { expandFor } from "./relation";
+import { expandFor, hasExpandField } from "./relation";
 import { useRecordForm } from "./useRecordForm";
 
 interface RecordEditorProps {
@@ -62,6 +62,7 @@ function RecordForm({ collection, loaded, onClose, onCreated, onCreate }: Omit<R
   const [confirmDelete, setConfirmDelete] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const formId = `record-form-${collection.id}`;
+  const expansion = hasExpandField(collection) ? undefined : form.record?.expand;
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
     // Cmd/Ctrl+S submits even while Save is disabled: an untouched record is not re-sent.
@@ -131,7 +132,7 @@ function RecordForm({ collection, loaded, onClose, onCreated, onCreate }: Omit<R
                 onChange={(value) => form.setDraft(field.name, value)}
                 error={form.errors[field.name]}
                 readOnly={readOnly || form.save.isPending || form.remove.isPending}
-                expand={form.record?.expand}
+                expand={expansion}
               />
             );
           })}

@@ -207,20 +207,8 @@ func (r *AutoRecorder) materialize(filename string, source []byte) error {
 		return fmt.Errorf("create automatic user migration directory: %w", err)
 	}
 	path := filepath.Join(r.directory, filename)
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: automatic user migration path is not a regular file", os.ErrExist)
-		}
-		existing, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return fmt.Errorf("inspect automatic user migration file: %w", readErr)
-		}
-		if bytes.Equal(existing, source) {
-			return nil
-		}
-		return fmt.Errorf("%w: automatic user migration file differs", os.ErrExist)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect automatic user migration file: %w", err)
+	if err := verifyRecordedSource(path, source); !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	temporary, err := os.CreateTemp(r.directory, ".pgbase-migration-*")
 	if err != nil {
@@ -245,12 +233,31 @@ func (r *AutoRecorder) materialize(filename string, source []byte) error {
 	}
 	if err := durablefile.PublishExclusive(temporaryPath, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			existing, readErr := os.ReadFile(path)
-			if readErr == nil && bytes.Equal(existing, source) {
-				return nil
-			}
+			// Another recorder won. A temporary read failure or a file
+			// removed in the meantime must remain eligible for retry.
+			return verifyRecordedSource(path, source)
 		}
 		return fmt.Errorf("publish automatic user migration source: %w", err)
+	}
+	return nil
+}
+
+// Only a confirmed difference is a permanent conflict. Use the same check
+// before publishing and after losing a race to publish the same source.
+func verifyRecordedSource(path string, source []byte) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect automatic user migration file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: automatic user migration path is not a regular file", os.ErrExist)
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("inspect automatic user migration file: %w", err)
+	}
+	if !bytes.Equal(existing, source) {
+		return fmt.Errorf("%w: automatic user migration file differs", os.ErrExist)
 	}
 	return nil
 }

@@ -18,7 +18,13 @@ import (
 const serveLockHelperEnv = "PGBASE_N9_SERVE_LOCK_HELPER"
 const serveLockTargetEnv = "PGBASE_N9_SERVE_LOCK_TARGET"
 
-func secureFixtureDirectory(string) {}
+func secureFixtureDirectory(path string) {
+	// t.TempDir creates subdirectories with 0777 filtered by the caller's
+	// umask. A shared development umask (0002) leaves them group-writable.
+	if err := os.Chmod(path, 0o700); err != nil {
+		panic(err)
+	}
+}
 
 // TestServeLockHelper runs only in a separately spawned test process. Its
 // lifetime models serve: keep the executable FD locked until stdin closes.

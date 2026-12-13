@@ -28,7 +28,8 @@ const (
 // Options bounds the durable run history. Retention follows the request log:
 // an age limit plus a row cap, here applied per job.
 type Options struct {
-	// RunRetention removes runs that started longer ago. Zero selects 30 days.
+	// RunRetention removes runs that started longer ago once they no longer
+	// hold a live lease. Zero selects 30 days.
 	RunRetention time.Duration
 	// RunMaximumRows keeps at most this many of the newest runs per job.
 	// Zero selects 1,000.
@@ -160,8 +161,15 @@ func (s *Service) pruneRuns(ctx context.Context, id uuid.UUID) {
 	_, err := s.pool.Exec(ctx, `DELETE FROM pgbase_meta.scheduled_job_runs WHERE job_id=$1 AND id<=(
  SELECT id FROM pgbase_meta.scheduled_job_runs WHERE job_id=$1 ORDER BY id DESC OFFSET $2 LIMIT 1)`, id, s.history.RunMaximumRows)
 	if err == nil {
-		_, err = s.pool.Exec(ctx, `DELETE FROM pgbase_meta.scheduled_job_runs
- WHERE started_at<clock_timestamp()-make_interval(secs=>$1)`, s.history.RunRetention.Seconds())
+		// Age cleanup spans all jobs. Preserve the live attempt of a longer
+		// job, but still collect abandoned rows that also say "running".
+		// If a lease renewal is uncommitted, leave it for the next pass.
+		_, err = s.pool.Exec(ctx, `DELETE FROM pgbase_meta.scheduled_job_runs AS r
+ WHERE r.started_at<statement_timestamp()-make_interval(secs=>$1)
+ AND (r.status<>'running' OR EXISTS (
+ SELECT 1 FROM pgbase_meta.scheduled_jobs j WHERE j.id=r.job_id
+ AND (j.fence_generation<>r.fence_generation OR j.lease_until IS NULL OR j.lease_until<=statement_timestamp())
+ FOR UPDATE SKIP LOCKED))`, s.history.RunRetention.Seconds())
 	}
 	if err != nil && ctx.Err() == nil {
 		s.logger.WarnContext(ctx, "scheduled job run history retention deferred", "error", err)

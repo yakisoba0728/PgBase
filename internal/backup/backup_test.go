@@ -117,6 +117,25 @@ func TestCommandEnvironmentDropsInheritedLibpqOverrides(t *testing.T) {
 	}
 }
 
+func TestCommandEnvironmentMatchesPlatformVariableCasing(t *testing.T) {
+	t.Setenv("PgService", "mixed-case-service")
+	command, err := commandEnvironment("postgres://user@localhost/database")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer command.cleanup()
+	found := false
+	for _, item := range command.env {
+		key, value, _ := strings.Cut(item, "=")
+		if strings.EqualFold(key, "PGSERVICE") && value == "mixed-case-service" {
+			found = true
+		}
+	}
+	if want := runtime.GOOS != "windows"; found != want {
+		t.Fatalf("inherited PgService on %s = %v, want %v", runtime.GOOS, found, want)
+	}
+}
+
 func commandEnvironmentValue(t *testing.T, databaseURL, key string) (string, bool) {
 	t.Helper()
 	command, err := commandEnvironment(databaseURL)
@@ -219,10 +238,10 @@ func TestLocalRepositoryListSkipsReceiptRemovedDuringScan(t *testing.T) {
 	if err := repository.Publish(context.Background(), Entry{ID: kept}, strings.NewReader("archive")); err != nil {
 		t.Fatal(err)
 	}
-	// Model the paths returned by Glob before pruning, with a missing receipt
+	// Model the paths returned by ReadDir before pruning, with a missing receipt
 	// first so an early return would also lose the remaining backup.
 	pruned := "1b0e4d2c-5a7f-4e18-8c3d-1f6a2b9e7d40"
-	entries, err := repository.readReceipts([]string{repository.metadata(pruned), repository.metadata(kept)})
+	entries, err := repository.readReceipts(t.Context(), []string{repository.metadata(pruned), repository.metadata(kept)})
 	if err != nil || len(entries) != 1 || entries[0].ID != kept {
 		t.Fatalf("entries=%#v err=%v", entries, err)
 	}

@@ -8,9 +8,10 @@ The build also cuts one Pretendard face holding exactly the characters in `src/`
 devDependency on the npm Pretendard variable font), so new interface text only
 changes that face; the output is deterministic like the rest of `dist/`.
 
-Run `npm ci` followed by `npm run verify:dist` from `ui/admin`. The command
-rebuilds the bundle (Vite empties `dist/` first) and fails if that rebuild
-changes a tracked asset or leaves an untracked generated asset. Release
+Run `npm ci --ignore-scripts` followed by `npm run verify:dist` from `ui/admin`
+in PowerShell, cmd.exe or a POSIX shell. The command rebuilds the bundle
+(Vite empties `dist/` first) and lists modified, deleted or untracked assets
+relative to the Git index. Stage intentional bundle changes before verifying. Release
 automation should use the same command. The Docker image builds the same output
 from `package.json`, `package-lock.json`, `index.html`, `tsconfig*.json`,
 `vite.config.ts` and `src/`.

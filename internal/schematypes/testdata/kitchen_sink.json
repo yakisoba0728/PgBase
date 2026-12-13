@@ -76,6 +76,7 @@
       "registrationEnabled": true,
       "fields": [
         {"name": "display_name", "type": "text", "required": true, "unique": false, "indexed": false},
+        {"name": "invite_code", "type": "text", "required": true, "unique": false, "indexed": false, "hidden": true},
         {"name": "age", "type": "integer", "required": false, "unique": false, "indexed": false},
         {"name": "karma", "type": "bigint", "required": false, "unique": false, "indexed": false},
         {"name": "balance", "type": "numeric", "required": false, "unique": false, "indexed": false},

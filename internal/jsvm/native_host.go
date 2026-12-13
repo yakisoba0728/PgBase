@@ -17,11 +17,11 @@ func (r *Runtime) installNativeHostServices(vm *goja.Runtime, state *callState, 
 	}{
 		{"http", "http", map[string]string{"send": "http.send"}},
 		{"os", "os", map[string]string{
-			"args": "os.args", "getenv": "os.getenv", "command": "os.cmd", "exit": "os.exit",
+			"args": "os.args", "getenv": "os.getenv", "command": "host.os.cmd", "exit": "os.exit",
 		}},
 		{"filesystem", "filesystem", map[string]string{
-			"read": "host.filesystem.read", "write": "host.filesystem.write", "stat": "os.stat", "list": "os.readDir",
-			"mkdir": "os.mkdir", "rename": "os.rename", "remove": "os.remove",
+			"read": "host.filesystem.read", "write": "host.filesystem.write", "stat": "host.os.stat", "list": "host.os.readDir",
+			"mkdir": "host.os.mkdir", "rename": "host.os.rename", "remove": "host.os.remove",
 		}},
 		{"jobs", "app-control", map[string]string{
 			"list": "app-control.cronList", "configure": "app-control.cronConfigure", "run": "app-control.cronRun",

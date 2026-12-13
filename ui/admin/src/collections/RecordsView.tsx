@@ -28,7 +28,7 @@ import { toast } from "../components/Toast";
 import { ValuePeek, type Peek } from "../components/ValuePeek";
 import { hasMessage, useT, type Translate } from "../i18n";
 import { settingsQuery } from "../system/queries";
-import { collectAll, deleteAll, RecordExport } from "./bulk";
+import { collectAll, deleteAll, exportGroups, RecordExport, recordExportName, uniqueRecords, walkRecordPages } from "./bulk";
 import { downloadBlob } from "../app/download";
 import { ColumnSettings } from "./ColumnSettings";
 import { useColumnPrefs } from "./columns";
@@ -36,7 +36,6 @@ import { collectionsQuery, countText, recordsListQuery, removeFromLists } from "
 import { RecordEditor } from "./RecordEditor";
 import { RecordImportDialog } from "./RecordImportDialog";
 import { RecordsTable } from "./RecordsTable";
-import { idsFilter } from "./relation";
 import { buildFilter, useRecordsUrl } from "./useRecordsUrl";
 import "../styles/records.css";
 
@@ -68,7 +67,7 @@ function queryProblem(t: Translate, error: unknown): string | null {
   return `${t(part === "filter" ? "query.filterRejected" : "query.sortRejected")} ${hasMessage(key) ? t(key) : code}`;
 }
 
-type ExportSelection = { ids: string[]; kind: "selected" | "loaded" };
+type ExportSelection = { ids: string[]; kind: "selected" | "loaded" } | { kind: "all"; filter: string; sort: string };
 
 /** A bulk delete or export in progress, or its outcome when it needs attention (a clean finish is a toast). */
 interface BulkTask {
@@ -80,10 +79,11 @@ interface BulkTask {
   error?: string;
   /** Delete: the ids that failed, for "Retry failed". */
   failed?: string[];
+  /** Retrying confirmed failures cannot settle an earlier request whose response was lost. */
+  unconfirmedCount?: number;
   matchFilter?: string;
-  /** Export: bytes already written before it stopped. */
-  file?: RecordExport;
-  exportSelection?: ExportSelection;
+  /** Export: bytes already written and the original scope to retry. */
+  exportJob?: { file: RecordExport; selection: ExportSelection };
   abort: AbortController;
 }
 
@@ -129,7 +129,7 @@ export function RecordsView({ collection }: { collection: Collection }) {
   // Typed text is applied on submit; it follows URL changes from elsewhere (clear, history).
   const [text, setText] = useState(url.filter);
   useEffect(() => setText(url.filter), [url.filter]);
-  const items = useMemo(() => records.data?.pages.flatMap((page) => page.items) ?? [], [records.data]);
+  const items = useMemo(() => uniqueRecords(records.data?.pages.flatMap((page) => page.items) ?? []), [records.data]);
   const readOnly = collection.type === "view";
 
   // Loads the next page when the user scrolls near the end; the button stays for keyboard users.
@@ -159,18 +159,20 @@ export function RecordsView({ collection }: { collection: Collection }) {
   );
   const onPeek = useCallback((label: string, text: string, anchor: HTMLElement) => setPeek({ label, text, anchor }), []);
 
-  const start = (kind: BulkTask["kind"], detail: string) => {
+  const start = (kind: BulkTask["kind"], detail: string, exportJob?: BulkTask["exportJob"]) => {
     const abort = new AbortController();
     taskAbort.current = abort;
-    setTask({ kind, state: "running", detail, abort });
+    setTask({ kind, state: "running", detail, abort, exportJob });
     return abort;
   };
 
   /** Deletes the given ids, or every record matching `filter` (ids collected first: cursors expire, and deleting while paging would skip rows). */
-  const runDelete = async (source: string[] | { filter: string }, matchFilter = Array.isArray(source) ? undefined : source.filter) => {
+  const runDelete = async (source: string[] | { filter: string }, matchFilter = Array.isArray(source) ? undefined : source.filter, priorUnconfirmed = 0) => {
     const scope = captureSessionScope();
-    const abort = start("delete", t("records.deleteStarting"));
-    const progress = (patch: Partial<BulkTask>) => setTask((current) => (current?.abort === abort ? { ...current, ...patch } : current));
+    const withWarning = (detail: string) => priorUnconfirmed ? `${detail} ${t("records.deleteUnconfirmed", { count: priorUnconfirmed })}` : detail;
+    const abort = start("delete", withWarning(t("records.deleteStarting")));
+    const progress = (patch: Pick<BulkTask, "detail" | "done" | "total">) =>
+      setTask((current) => current?.abort === abort ? { ...current, ...patch, detail: withWarning(patch.detail) } : current);
     let ids: string[];
     let capped = false;
     let batchSize: number;
@@ -184,17 +186,18 @@ export function RecordsView({ collection }: { collection: Collection }) {
         ids = found.items.map((record) => record.id);
         capped = !found.complete;
       }
+      abort.signal.throwIfAborted();
       batchSize = await scope.run(() => queryClient.fetchQuery(settingsQuery).then((settings) => (settings.batch.enabled ? settings.batch.maxRequests : 0), () => 0));
     } catch (error) {
-      setTask(abort.signal.aborted ? null : { kind: "delete", state: "failed", detail: t("records.deleteNotStarted"), error: errorText(t, error), abort });
+      setTask(abort.signal.aborted ? null : { kind: "delete", state: "failed", detail: withWarning(t("records.deleteNotStarted")), error: errorText(t, error), abort });
       return;
     }
     const total = ids.length;
     progress({ detail: t("records.deleteProgress", { done: 0, total }), done: 0, total });
     const outcome = await deleteAll(ids, {
       batchSize,
-      batch: (chunk) => scope.run(() => deleteRecordsBatch(collection.name, chunk, matchFilter)),
-      one: (id) => scope.run(() => matchFilter ? deleteRecord(collection.name, id, { matchFilter }) : deleteRecord(collection.name, id)),
+      batch: (chunk) => scope.run(() => deleteRecordsBatch(collection.name, chunk, matchFilter, abort.signal)),
+      one: (id) => scope.run(() => deleteRecord(collection.name, id, { matchFilter, retrySignal: abort.signal })),
       signal: abort.signal,
       onProgress: (done, failed) => progress({ done, detail: failed ? t("records.deleteProgressFailed", { done, total, failed }) : t("records.deleteProgress", { done, total }) }),
     });
@@ -202,9 +205,11 @@ export function RecordsView({ collection }: { collection: Collection }) {
     try { scope.check(); } catch { setTask(null); return; }
     // The safety net a useMutation gets from the MutationCache: cascades and set_null in other collections, views and the
     // Users list changed too. First, so this collection's own list update below stays fresh.
-    if (outcome.deleted.length) void markStale(queryClient);
-    // One list update for the whole run.
-    if (Array.isArray(source)) removeFromLists(queryClient, collection.name, outcome.deleted);
+    const { failed, stopped, unconfirmed } = outcome;
+    const unconfirmedCount = priorUnconfirmed + unconfirmed.length;
+    if (outcome.deleted.length || unconfirmed.length) void markStale(queryClient);
+    // A lost response can follow a commit. Read the list afresh instead of guessing which ids to remove.
+    if (Array.isArray(source) && !unconfirmed.length) removeFromLists(queryClient, collection.name, outcome.deleted);
     else void queryClient.resetQueries({ queryKey: listKey(collection.name) });
     // Filtered failures live in the guarded retry action, outside the ordinary selection.
     setSelected((previous) => {
@@ -212,26 +217,29 @@ export function RecordsView({ collection }: { collection: Collection }) {
       if (matchFilter) ids.forEach((id) => next.delete(id));
       else outcome.failed.forEach((id) => next.add(id));
       outcome.deleted.forEach((id) => next.delete(id));
+      unconfirmed.forEach((id) => next.delete(id));
       return next;
     });
     setMatchScope(null);
     // The record open now, not at the start: another may have been opened meanwhile, or the screen left.
     const open = openRecord.current;
     if (!left.current && open && outcome.deleted.includes(open)) url.close();
-    if (outcome.deleted.length) toast(t("records.deleted", { count: outcome.deleted.length }));
-    const { failed, stopped } = outcome;
-    if (!failed.length && !stopped && !capped) {
+    if (!failed.length && !unconfirmedCount && !stopped && !capped) {
+      if (outcome.deleted.length) toast(t("records.deleted", { count: outcome.deleted.length }));
       setTask(null);
       return;
     }
     const detail = [
+      !failed.length && !stopped && outcome.deleted.length && t("records.deleted", { count: outcome.deleted.length }),
       failed.length && t("records.deletePartial", { done: outcome.deleted.length, failed: failed.length }),
-      stopped && t("records.deleteStopped", { done: outcome.deleted.length, rest: total - outcome.deleted.length - failed.length }),
+      unconfirmedCount && t("records.deleteUnconfirmed", { count: unconfirmedCount }),
+      stopped && t("records.deleteStopped", { done: outcome.deleted.length, rest: total - outcome.deleted.length - failed.length - unconfirmed.length }),
       capped && t("records.deleteCapped", { count: total }),
     ].filter(Boolean).join(" ");
     // Left the screen mid-run: the progress panel is gone, so the outcome must not read as a clean finish.
     if (left.current) toast(detail, "danger");
-    setTask({ kind: "delete", state: failed.length ? "failed" : "attention", detail, done: outcome.deleted.length, total, error: failed.length ? errorText(t, outcome.reason) : undefined, failed, matchFilter, abort });
+    const hasError = failed.length > 0 || unconfirmed.length > 0;
+    setTask({ kind: "delete", state: hasError ? "failed" : "attention", detail, done: outcome.deleted.length, total: priorUnconfirmed ? undefined : total, error: hasError ? errorText(t, outcome.reason) : undefined, failed, matchFilter, unconfirmedCount, abort });
   };
 
   const onFilter = (event: FormEvent<HTMLFormElement>) => {
@@ -253,28 +261,31 @@ export function RecordsView({ collection }: { collection: Collection }) {
   const loaded = countText(t, items.length, records.hasNextPage || shifted, first);
   const problem = records.isError ? queryProblem(t, records.error) : null;
 
-  const runExport = async (selection?: ExportSelection) => {
+  const runExport = async (selection: ExportSelection = { kind: "all", filter: scopeFilter, sort: url.sort }) => {
     const scope = captureSessionScope();
-    const abort = start("export", t("records.exportProgress", { count: 0 }));
-    const file = new RecordExport();
+    const file = RecordExport.forCollection(collection);
+    const exportJob = { file, selection };
+    const abort = start("export", t("records.exportProgress", { count: 0 }), exportJob);
     try {
       const append = (rows: RecordData[], total?: number) => {
         const fits = file.append(rows);
         const done = file.count;
-        setTask((current) => current?.abort === abort
-          ? { ...current, done, total: current.total ?? total, detail: t("records.exportProgress", { count: done }) }
-          : current);
+        setTask((current) => {
+          if (current?.abort !== abort) return current;
+          // A live collection may grow past the first page's count while it is being exported.
+          const expected = current.total ?? total;
+          return { ...current, done, total: expected !== undefined && done <= expected ? expected : undefined, detail: t("records.exportProgress", { count: done }) };
+        });
         return fits;
       };
       let complete = false;
-      if (selection) {
+      if (selection.kind !== "all") {
         // The grid may have projected hidden fields away. Fetch complete versions of
         // the exact IDs selected, in groups small enough for the filter and response limits.
         complete = true;
-        for (let at = 0; at < selection.ids.length; at += 4) {
-          const ids = selection.ids.slice(at, at + 4);
-          const filter = idsFilter(ids);
+        for (const { ids, filter } of exportGroups(selection.ids)) {
           const found = await collectAll((cursor) => scope.run(() => listRecords(collection.name, { filter, cursor, limit: ids.length, signal: abort.signal })), ids.length, { signal: abort.signal });
+          abort.signal.throwIfAborted();
           const byID = new Map(found.items.map((item) => [item.id, item]));
           if (!found.complete || ids.some((id) => !byID.has(id))) complete = false;
           if (!append(ids.flatMap((id) => byID.get(id) ?? []), selection.ids.length)) {
@@ -283,28 +294,23 @@ export function RecordsView({ collection }: { collection: Collection }) {
           }
         }
       } else {
-        let cursor: string | undefined;
-        for (let at = 0; at < maxPages; at++) {
-          abort.signal.throwIfAborted();
-          const page = await scope.run(() => listRecords(collection.name, { filter: scopeFilter || undefined, sort: url.sort || undefined, cursor, limit: 200, total: cursor ? undefined : true, signal: abort.signal }));
-          const fits = append(page.items, page.totalCapped ? undefined : page.totalItems);
-          cursor = page.nextCursor;
-          if (!fits || !cursor) {
-            complete = fits;
-            break;
-          }
-        }
+        complete = await walkRecordPages(
+          (cursor) => scope.run(() => listRecords(collection.name, { filter: selection.filter || undefined, sort: selection.sort || undefined, cursor, limit: 200, total: cursor ? undefined : true, signal: abort.signal })),
+          maxPages, abort.signal, (rows, page) => append(rows, page.totalCapped ? undefined : page.totalItems),
+        );
       }
       abort.signal.throwIfAborted();
       scope.check();
-      downloadBlob(`${collection.name}${selection ? `-${selection.kind}` : ""}${complete ? "" : "-partial"}.json`, file.blob());
+      downloadBlob(recordExportName(collection.name, selection.kind, !complete), file.blob());
       if (complete) {
         setTask(null);
         toast(t("records.exported", { count: file.count }));
       } else setTask({ kind: "export", state: "attention", detail: t("records.exportedPartial", { count: file.count }), abort });
     } catch (error) {
+      // Stop already saved the progress panel. Its late rejection must not clear a subsequent job.
+      if (abort.signal.aborted || taskAbort.current !== abort) return;
       if (error instanceof ApiError && error.code === "session_changed") { setTask(null); return; }
-      setTask(abort.signal.aborted ? null : { kind: "export", state: "failed", detail: t("records.exportStopped", { count: file.count }), error: errorText(t, error), file, exportSelection: selection, abort });
+      setTask({ kind: "export", state: "failed", detail: t("records.exportStopped", { count: file.count }), error: errorText(t, error), exportJob, abort });
     }
   };
 
@@ -314,12 +320,13 @@ export function RecordsView({ collection }: { collection: Collection }) {
       void runExport({ ids: rows.map((row) => row.id), kind });
       return;
     }
-    const file = new RecordExport();
+    const file = RecordExport.forCollection(collection);
     const complete = file.append(rows);
-    downloadBlob(`${collection.name}-${kind}${complete ? "" : "-partial"}.json`, file.blob());
+    downloadBlob(recordExportName(collection.name, kind, !complete), file.blob());
     if (!complete) toast(t("records.exportedPartial", { count: file.count }), "danger");
   };
 
+  const exportJob = task?.exportJob;
   const taskView = task && (
     <JobProgress
       title={t(task.kind === "delete" ? "records.deleteTask" : "records.exportTask")}
@@ -333,14 +340,16 @@ export function RecordsView({ collection }: { collection: Collection }) {
           {running ? (
             <Button size="sm" variant="secondary" onClick={() => {
               task.abort.abort();
-              // An export is only reads: nothing to wait for.
-              if (task.kind === "export") setTask(null);
+              if (task.kind === "export") {
+                const done = exportJob?.file.count ?? 0;
+                setTask(done ? { ...task, state: "attention", done, detail: t("records.exportStopped", { count: done }) } : null);
+              }
             }}>{t("records.stop")}</Button>
           ) : (
             <>
-              {task.failed && task.failed.length > 0 && <Button size="sm" variant="secondary" onClick={() => void runDelete(task.failed!, task.matchFilter)}>{t("records.retryFailed", { count: task.failed.length })}</Button>}
-              {task.kind === "export" && task.state === "failed" && <Button size="sm" variant="secondary" onClick={() => void runExport(task.exportSelection)}>{t("common.retry")}</Button>}
-              {task.file && task.file.count > 0 && <Button size="sm" variant="transparent" onClick={() => downloadBlob(`${collection.name}-partial.json`, task.file!.blob())}>{t("records.savePartial", { count: task.file.count })}</Button>}
+              {task.failed && task.failed.length > 0 && <Button size="sm" variant="secondary" onClick={() => void runDelete(task.failed!, task.matchFilter, task.unconfirmedCount)}>{t("records.retryFailed", { count: task.failed.length })}</Button>}
+              {exportJob && <Button size="sm" variant="secondary" onClick={() => void runExport(exportJob.selection)}>{t("common.retry")}</Button>}
+              {exportJob && exportJob.file.count > 0 && <Button size="sm" variant="transparent" onClick={() => downloadBlob(recordExportName(collection.name, exportJob.selection.kind, true), exportJob.file.blob())}>{t("records.savePartial", { count: exportJob.file.count })}</Button>}
               <IconButton label={t("common.dismiss")} icon={RiCloseLine} onClick={() => setTask(null)} />
             </>
           )}

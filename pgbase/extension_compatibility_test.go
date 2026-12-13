@@ -112,7 +112,7 @@ func TestExtensionCompatibilityProcessControlDefaultsToDenied(t *testing.T) {
 
 func TestExtensionCompatibilityGlobIsRooted(t *testing.T) {
 	base := t.TempDir()
-	root, outside := filepath.Join(base, "root"), filepath.Join(base, "outside")
+	root, outside := filepath.Join(base, "root [dev]"), filepath.Join(base, "outside")
 	for _, dir := range []string{root, outside, filepath.Join(root, "nested")} {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -147,6 +147,12 @@ func TestExtensionCompatibilityGlobIsRooted(t *testing.T) {
 		if err := json.Unmarshal(raw, &got); err != nil || len(got) != 1 || got[0] != want {
 			t.Fatalf("glob %q=%s err=%v", pattern, raw, err)
 		}
+	}
+	if raw, err := adapter.call(t.Context(), "os.glob", json.RawMessage(`{"path":"missing/*.txt"}`)); err != nil || string(raw) != "[]" {
+		t.Fatalf("glob without matches=%s err=%v", raw, err)
+	}
+	if _, err := adapter.call(t.Context(), "os.glob", json.RawMessage(`{"path":"nested/["}`)); err == nil {
+		t.Fatal("glob accepted a malformed pattern")
 	}
 	for _, pattern := range []string{"../*.txt", "escape/*.txt", "esc*/*.txt"} {
 		if _, err := adapter.call(context.Background(), "os.glob", json.RawMessage(`{"path":"`+pattern+`"}`)); err == nil {

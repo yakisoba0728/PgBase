@@ -102,7 +102,10 @@ type Bundle struct {
 	manifestSource []byte
 	manifest       Manifest
 	sources        map[string][]byte
-	digest         string
+	// Keep original TypeScript for watch snapshots. The runtime and migration
+	// checksums continue to use the compiled CommonJS bytes in sources.
+	typeScript map[string][]byte
+	digest     string
 }
 
 type migrationSourceFile struct {
@@ -147,11 +150,15 @@ func (b *Bundle) MigrationBundle(id string) (*Bundle, []byte, error) {
 	slices.Sort(names)
 	names = slices.Compact(names)
 	sources := make(map[string][]byte, len(names))
+	originals := make(map[string][]byte)
 	files := make([]migrationSourceFile, 0, len(names))
 	for _, name := range names {
 		source := append([]byte(nil), b.sources[name]...)
 		digest := sha256.Sum256(source)
 		sources[name] = source
+		if original, ok := b.typeScript[name]; ok {
+			originals[name] = original
+		}
 		files = append(files, migrationSourceFile{Path: name, Length: len(source), SHA256: hex.EncodeToString(digest[:]), Source: source})
 	}
 	runtimeFormat := migration.RuntimeFormat
@@ -174,7 +181,7 @@ func (b *Bundle) MigrationBundle(id string) (*Bundle, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	result := &Bundle{root: b.root, manifestSource: manifestBytes, manifest: manifest, sources: sources}
+	result := &Bundle{root: b.root, manifestSource: manifestBytes, manifest: manifest, sources: sources, typeScript: originals}
 	if err := result.validateReferences(); err != nil {
 		return nil, nil, err
 	}
@@ -199,7 +206,7 @@ func LoadBundle(directory string) (*Bundle, error) {
 		return nil, fmt.Errorf("read JavaScript manifest: %w", err)
 	}
 	var manifest Manifest
-	decoder := json.NewDecoder(bytes.NewReader(manifestBytes))
+	decoder := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(manifestBytes, []byte("\xef\xbb\xbf"))))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&manifest); err != nil {
 		return nil, fmt.Errorf("decode JavaScript manifest: %w", err)
@@ -212,7 +219,8 @@ func LoadBundle(directory string) (*Bundle, error) {
 	}
 
 	sources := make(map[string][]byte)
-	total := 0
+	originals := make(map[string][]byte)
+	inputSize, total := 0, 0
 	err = filepath.WalkDir(root, func(filename string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -248,7 +256,12 @@ func LoadBundle(directory string) (*Bundle, error) {
 		if err != nil {
 			return fmt.Errorf("read JavaScript source %s: %w", name, err)
 		}
+		inputSize += len(contents)
+		if inputSize > maximumBundleSize {
+			return fmt.Errorf("JavaScript bundle exceeds %d bytes", maximumBundleSize)
+		}
 		if strings.HasSuffix(name, ".ts") {
+			originals[name] = contents
 			transformed := api.Transform(string(contents), api.TransformOptions{Loader: api.LoaderTS, Format: api.FormatCommonJS, Target: api.ES2020, Sourcefile: name, Sourcemap: api.SourceMapNone})
 			if len(transformed.Errors) > 0 {
 				return fmt.Errorf("transpile TypeScript source %s: %s", name, transformed.Errors[0].Text)
@@ -265,7 +278,7 @@ func LoadBundle(directory string) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	bundle := &Bundle{root: root, manifestSource: append([]byte(nil), manifestBytes...), manifest: manifest, sources: sources}
+	bundle := &Bundle{root: root, manifestSource: append([]byte(nil), manifestBytes...), manifest: manifest, sources: sources, typeScript: originals}
 	if err := bundle.validateReferences(); err != nil {
 		return nil, err
 	}
@@ -392,7 +405,7 @@ func (b *Bundle) validateMigrationDependencyClosure(migration Migration) error {
 			if !strings.HasPrefix(requested, "./") && !strings.HasPrefix(requested, "../") {
 				return fmt.Errorf("JavaScript migration %q source %q requires unsupported module %q", migration.ID, module, requested)
 			}
-			resolved, err := b.canonicalModule(path.Clean(path.Join(path.Dir(module), requested)))
+			resolved, err := b.importModule(path.Clean(path.Join(path.Dir(module), requested)))
 			if err != nil {
 				return fmt.Errorf("JavaScript migration %q source %q requires %q: %w", migration.ID, module, requested, err)
 			}
@@ -482,17 +495,30 @@ func staticCommonJSRequires(filename string, source []byte) ([]string, error) {
 }
 
 func (b *Bundle) canonicalModule(name string) (string, error) {
+	// Manifest declarations also select the source files in the migration
+	// checksum. Preserve their historical preference for TypeScript over JSON.
+	if strings.HasSuffix(name, ".js") || strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".json") {
+		return b.resolveModule(name)
+	}
+	return b.resolveModule(name, ".js", ".ts", ".json")
+}
+
+func (b *Bundle) importModule(name string) (string, error) {
+	// CommonJS has always tried .js and .json after the exact name, even
+	// for spellings such as "./settings.ts" that can mean settings.ts.js.
+	return b.resolveModule(name, ".js", ".json", ".ts")
+}
+
+func (b *Bundle) resolveModule(name string, suffixes ...string) (string, error) {
 	if name == "" || strings.Contains(name, "\\") || strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) || path.Clean(name) != name || name == "." || name == ".." || strings.HasPrefix(name, "../") {
 		return "", errors.New("module path must be a canonical relative path")
 	}
 	if _, ok := b.sources[name]; ok {
 		return name, nil
 	}
-	if !strings.HasSuffix(name, ".js") && !strings.HasSuffix(name, ".ts") && !strings.HasSuffix(name, ".json") {
-		for _, suffix := range []string{".js", ".ts", ".json"} {
-			if _, ok := b.sources[name+suffix]; ok {
-				return name + suffix, nil
-			}
+	for _, suffix := range suffixes {
+		if _, ok := b.sources[name+suffix]; ok {
+			return name + suffix, nil
 		}
 	}
 	return "", errors.New("module is not in the immutable source snapshot")
@@ -531,6 +557,26 @@ func (b *Bundle) Digest() string {
 	return b.digest
 }
 
+// SnapshotDigest tracks source-only edits without changing the runtime
+// digest or the checksummed migration envelope.
+func (b *Bundle) SnapshotDigest() string {
+	if b == nil || len(b.typeScript) == 0 {
+		return b.Digest()
+	}
+	return bundleDigest(b.manifestSource, b.snapshotSources())
+}
+
+func (b *Bundle) snapshotSources() map[string][]byte {
+	files := make(map[string][]byte, len(b.sources)+1)
+	for name, source := range b.sources {
+		if original, ok := b.typeScript[name]; ok {
+			source = original
+		}
+		files[name] = source
+	}
+	return files
+}
+
 func (b *Bundle) Source(name string) []byte {
 	if b == nil {
 		return nil
@@ -561,11 +607,8 @@ func (b *Bundle) WriteSnapshot(parent string) (string, error) {
 	if err := os.Chmod(directory, 0o700); err != nil {
 		return "", err
 	}
-	files := make(map[string][]byte, len(b.sources)+1)
+	files := b.snapshotSources()
 	files["pgbase.scripts.json"] = b.manifestSource
-	for name, source := range b.sources {
-		files[name] = source
-	}
 	for name, source := range files {
 		filename := filepath.Join(directory, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {

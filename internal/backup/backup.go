@@ -142,7 +142,8 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 		return postgresCommand{}, errors.New("invalid PostgreSQL URL")
 	}
 	identityParameters := map[string]bool{"host": true, "hostaddr": true, "port": true, "user": true, "password": true, "dbname": true, "database": true, "service": true, "servicefile": true}
-	for key := range parsed.Query() {
+	query := parsed.Query()
+	for key := range query {
 		if identityParameters[strings.ToLower(key)] {
 			return postgresCommand{}, errors.New("backup PostgreSQL URL must keep connection identity in its authority and path")
 		}
@@ -182,14 +183,12 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 		return postgresCommand{}, err
 	}
 	replacements := map[string]string{"PGHOST": host, "PGPORT": strconv.Itoa(port), "PGDATABASE": database, "PGUSER": user, "PGPASSFILE": passfile}
-	if mode := parsed.Query().Get("sslmode"); mode != "" {
+	if mode := query.Get("sslmode"); mode != "" {
 		replacements["PGSSLMODE"] = mode
 	}
-	if parsed, parseErr := url.Parse(databaseURL); parseErr == nil && parsed.Scheme != "" {
-		for query, environment := range map[string]string{"sslrootcert": "PGSSLROOTCERT", "sslcert": "PGSSLCERT", "sslkey": "PGSSLKEY", "sslcrl": "PGSSLCRL"} {
-			if value := parsed.Query().Get(query); value != "" {
-				replacements[environment] = value
-			}
+	for parameter, environment := range map[string]string{"sslrootcert": "PGSSLROOTCERT", "sslcert": "PGSSLCERT", "sslkey": "PGSSLKEY", "sslcrl": "PGSSLCRL"} {
+		if value := query.Get(parameter); value != "" {
+			replacements[environment] = value
 		}
 	}
 	if mode := replacements["PGSSLMODE"]; (mode == "verify-ca" || mode == "verify-full") && replacements["PGSSLROOTCERT"] == "" {
@@ -197,10 +196,16 @@ func commandEnvironment(databaseURL string) (postgresCommand, error) {
 			replacements["PGSSLROOTCERT"] = root
 		}
 	}
-	env := make([]string, 0, len(os.Environ())+len(replacements))
-	for _, item := range os.Environ() {
+	inherited := os.Environ()
+	env := make([]string, 0, len(inherited)+len(replacements))
+	for _, item := range inherited {
 		key, _, _ := strings.Cut(item, "=")
-		if _, replaced := replacements[key]; !replaced && !strings.HasPrefix(key, "PG") {
+		// Windows preserves the original spelling but looks up environment
+		// variables without regard to case, including libpq's PG* options.
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		if !strings.HasPrefix(key, "PG") {
 			env = append(env, item)
 		}
 	}

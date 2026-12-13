@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as api from "../api/schema";
 import * as download from "../app/download";
 import * as toasts from "../components/Toast";
-import { ApiError } from "../api/http";
+import { ApiError, parseJson, stringifyJson } from "../api/http";
 import { setLanguage } from "../i18n";
 import { SchemaExport } from "./SchemaExport";
 
@@ -13,12 +13,58 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const document: api.SchemaDocument = { format: "pgbase.schema/v1", collections: [{ name: "posts", userAccess: false, rules: null }] };
 
-function renderExport() {
+function renderExport(path = "/schema-transfer") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const router = createMemoryRouter([{ path: "*", element: <SchemaExport /> }], { initialEntries: ["/schema-transfer"] });
+  const router = createMemoryRouter([{ path: "*", element: <SchemaExport /> }], { initialEntries: [path] });
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
   return client;
 }
+
+it("counts the collections actually shown and downloads the exact selection even with repeated skips", async () => {
+  setLanguage("en");
+  const schema = parseJson('{"format":"pgbase.schema/v1","collections":[{"name":"posts"},{"name":"tags","fields":[{"name":"amount","type":"numeric","default":9007199254740993}]}]}') as api.SchemaDocument;
+  vi.spyOn(api, "exportSchema").mockResolvedValue(schema);
+  const save = vi.spyOn(download, "downloadJson").mockImplementation(() => {});
+  const client = renderExport("/schema-transfer?skip=posts,posts,unknown");
+  expect(await screen.findByText("1 of 2 collections")).toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "posts" })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "tags" })).toBeChecked();
+  const shown = screen.getByText(/9007199254740993/).textContent;
+  fireEvent.click(screen.getByRole("button", { name: "Download" }));
+  expect(save).toHaveBeenCalledWith("pgbase-schema.json", { ...schema, collections: [schema.collections![1]] });
+  expect(stringifyJson(save.mock.calls[0][1], 2)).toBe(shown);
+  client.clear();
+});
+
+it("reports a local JSON download failure and lets the same file be saved again", async () => {
+  setLanguage("en");
+  vi.spyOn(api, "exportSchema").mockResolvedValue(document);
+  const save = vi.spyOn(download, "downloadJson").mockImplementationOnce(() => { throw new Error("save failed"); }).mockImplementation(() => {});
+  const notify = vi.spyOn(toasts, "toast").mockImplementation(() => {});
+  const client = renderExport();
+  const button = await screen.findByRole("button", { name: "Download" });
+  fireEvent.click(button);
+  expect(notify).toHaveBeenCalledWith(expect.any(String), "danger");
+  fireEvent.click(button);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenLastCalledWith("pgbase-schema.json", document);
+  expect(notify).toHaveBeenCalledOnce();
+  client.clear();
+});
+
+it("reports a local save failure after the types were generated", async () => {
+  setLanguage("en");
+  vi.spyOn(api, "exportSchema").mockResolvedValue(document);
+  vi.spyOn(api, "downloadSchemaTypes").mockResolvedValue(new Blob(["type Posts = {};"]));
+  vi.spyOn(download, "downloadBlob").mockImplementation(() => { throw new Error("save failed"); });
+  const notify = vi.spyOn(toasts, "toast").mockImplementation(() => {});
+  const client = renderExport();
+  const button = await screen.findByRole("button", { name: "TypeScript types" });
+  fireEvent.click(button);
+  await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.any(String), "danger"));
+  await waitFor(() => expect(button).toBeEnabled());
+  client.clear();
+});
 
 it("downloads generated TypeScript and Dart types from the server", { timeout: 15000 }, async () => {
   setLanguage("en");

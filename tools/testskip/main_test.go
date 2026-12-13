@@ -3,11 +3,31 @@ package main
 import (
 	"bytes"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestAllowlistRejectsAmbiguousPlatformColumns(t *testing.T) {
+	for name, row := range map[string]string{
+		"empty package":     "\texample.test/pkg\t^TestOne$\twindows",
+		"empty platform":    "example.test/pkg\t^TestOne$\treason\t",
+		"blank platform":    "example.test/pkg\t^TestOne$\treason\t  ",
+		"extra empty field": "example.test/pkg\t^TestOne$\treason\twindows\t",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "allowlist.tsv")
+			if err := os.WriteFile(path, []byte("  # comment\r\n"+row+"\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readAllowlist(path, "linux"); err == nil || !strings.Contains(err.Error(), "line 2") {
+				t.Fatalf("invalid allowlist row accepted or misreported: %v", err)
+			}
+		})
+	}
+}
 
 func TestPlatformSkipsStayOnTheDeclaredOS(t *testing.T) {
 	path := filepath.Join("..", "..", "tests", "go-test-skip-allowlist.tsv")

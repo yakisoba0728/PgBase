@@ -206,7 +206,7 @@ func NewRuntimeWithInitializer(bundle *Bundle, limits Limits, initializer func(*
 	runtime := &Runtime{bundle: bundle, limits: normalized, slots: make(chan struct{}, normalized.Concurrency), root: root, cancel: cancel, initializer: initializer}
 	runtime.registry = require.NewRegistry(
 		require.WithLoader(runtime.loadSource),
-		require.WithPathResolver(resolveModulePath),
+		require.WithPathResolver(runtime.resolveModulePath),
 	)
 	runtime.registry.RegisterNativeModule("pgbase", runtime.loadNativeModule)
 	if err := runtime.collectBootstrap(); err != nil {
@@ -623,27 +623,32 @@ func (r *Runtime) loadSource(filename string) ([]byte, error) {
 	return r.bundle.Source(name), nil
 }
 
-func resolveModulePath(base, requested string) string {
+func (r *Runtime) resolveModulePath(base, requested string) string {
 	if strings.Contains(requested, "\\") || strings.IndexByte(requested, 0) >= 0 {
-		return virtualRoot + "/__invalid__"
+		return ""
 	}
-	if strings.HasPrefix(requested, "/") {
-		cleaned := path.Clean(requested)
-		if cleaned == virtualRoot || strings.HasPrefix(cleaned, virtualRoot+"/") {
-			return cleaned
-		}
-		return virtualRoot + "/__invalid__"
+	var cleaned string
+	switch {
+	case strings.HasPrefix(requested, "/"):
+		cleaned = path.Clean(requested)
+	case strings.HasPrefix(requested, "./"), strings.HasPrefix(requested, "../"):
+		// goja_nodejs derives the parent with filepath.Dir. Only that host
+		// path needs conversion; specifiers always use forward slashes.
+		cleaned = path.Join(filepath.ToSlash(base), requested)
+	default:
+		return ""
 	}
-	if !strings.HasPrefix(requested, "./") && !strings.HasPrefix(requested, "../") {
-		return virtualRoot + "/__invalid__"
+	name, ok := strings.CutPrefix(cleaned, virtualRoot+"/")
+	if !ok {
+		return ""
 	}
-	// goja_nodejs derives the parent with filepath.Dir. Only that host path
-	// needs conversion; module specifiers always use forward slashes.
-	cleaned := path.Join(filepath.ToSlash(base), requested)
-	if cleaned == virtualRoot || strings.HasPrefix(cleaned, virtualRoot+"/") {
-		return cleaned
+	// Use the same extension order as migration require validation.
+	// goja_nodejs only probes .js and .json and caches by the resolved path.
+	canonical, err := r.bundle.importModule(name)
+	if err != nil {
+		return ""
 	}
-	return virtualRoot + "/__invalid__"
+	return virtualRoot + "/" + canonical
 }
 
 func (r *Runtime) loadNativeModule(vm *goja.Runtime, module *goja.Object) {

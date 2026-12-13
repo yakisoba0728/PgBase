@@ -168,14 +168,7 @@ func TestGeneratedSnapshotRunsFromExternalModuleAgainstFreshPostgres(t *testing.
 	if err := os.WriteFile(filepath.Join(migrationsDirectory, generated.Filename), generated.Source, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	goMod := "module pgbase.external.replay\n\ngo 1.26.0\n\nrequire github.com/yakisoba0728/PgBase v0.0.0\nreplace github.com/yakisoba0728/PgBase => " + repository + "\n"
-	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeMigrationTestModule(t, root, "pgbase.external.replay")
 	externalTest := `package replay_test
 
 import (
@@ -253,14 +246,7 @@ func TestGeneratedIrreversibleDownFromExternalModuleDoesNotMutatePostgres(t *tes
 			t.Fatal(err)
 		}
 	}
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	goMod := "module pgbase.external.irreversible\n\ngo 1.26.0\n\nrequire github.com/yakisoba0728/PgBase v0.0.0\nreplace github.com/yakisoba0728/PgBase => " + repository + "\n"
-	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeMigrationTestModule(t, root, "pgbase.external.irreversible")
 	externalTest := `package replay_test
 
 import (

@@ -4,7 +4,7 @@ import { outside } from "../components/UnsavedGuard";
 import { useSearchState } from "../app/search";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { planCollectionChange, type ApplyIdentity, type Collection, type CollectionType, type CreateCollectionChange, type FieldType } from "../api/collections";
-import { mayHaveRun } from "../devtools/model";
+import { importSections, mayHaveRun } from "../devtools/model";
 import { ApiError, stringifyJson } from "../api/http";
 import { previewSchemaImport, type CollectionScaffolds, type SchemaDocument } from "../api/schema";
 import { isWatched, operations, trackOperation, untrackOperation, useOperations, watchOperation } from "../app/operations";
@@ -122,9 +122,7 @@ export function useSchemaEditor({ collection, type, catalog, scaffolds, basePath
       const change = built.ok!.change;
       if (creating && type === "auth" && change.operation === "create") {
         const preview = await previewSchemaImport(authDocument(change, scaffolds!), signal);
-        // The import also lists the auth registration as a second, SQL-less change of the same collection.
-        const unique = preview.changes.filter((plan, position, all) => all.findIndex((other) => other.definition.name === plan.definition.name) === position);
-        const sections = unique.map((plan): PlanSection => ({ title: plan.definition.name, items: diffPlan(undefined, plan.definition), sql: plan.sql ?? [] }));
+        const sections = importSections(preview, []).map(({ name, items, sql }): PlanSection => ({ title: name, items, sql }));
         return { kind: "import" as const, preview, sections, checksum: preview.checksum };
       }
       // The update sends the whole field list, so it is planned only against the catalog the draft was edited from.
@@ -179,7 +177,7 @@ export function useSchemaEditor({ collection, type, catalog, scaffolds, basePath
       } finally {
         release();
       }
-      return planned.kind === "import" ? planned.preview.document.collections[0].name : planned.plan.definition.name;
+      return planned.kind === "import" ? planned.preview.document.collections?.[0]?.name ?? subject : planned.plan.definition.name;
     },
     onSuccess: async (name) => {
       finished.current = true;

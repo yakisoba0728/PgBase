@@ -504,7 +504,8 @@ func (e recordEndpoints) decodeBatch(r *http.Request, principal identity.Subject
 			}
 			continue
 		}
-		if part.FileName() == "" {
+		filename := multipartUploadFilename(part)
+		if filename == "" {
 			return batchInput{}, staged, errors.Join(errors.New("file name required"), part.Close())
 		}
 		if !admitted {
@@ -538,7 +539,7 @@ func (e recordEndpoints) decodeBatch(r *http.Request, principal identity.Subject
 			_ = os.Remove(temporaryName)
 			return batchInput{}, staged, seekErr
 		}
-		upload := pendingBatchUpload{filename: part.FileName(), contentType: contentType, size: size, temporary: temporary}
+		upload := pendingBatchUpload{filename: filename, contentType: contentType, size: size, temporary: temporary}
 		copy(upload.digest[:], hash.Sum(nil))
 		file, stageErr := upload.stage(r.Context(), e.files, principal)
 		if stageErr != nil {

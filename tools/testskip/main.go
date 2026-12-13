@@ -63,10 +63,12 @@ func readAllowlist(path, goos string) ([]allowlistedSkip, error) {
 	var result []allowlistedSkip
 	scanner := bufio.NewScanner(strings.NewReader(string(contents)))
 	for lineNumber := 1; scanner.Scan(); lineNumber++ {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := scanner.Text()
+		if trimmed := strings.TrimSpace(line); trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		// Preserve leading and trailing tabs. Trimming the entire row can
+		// silently turn an empty GOOS column into a global exception.
 		fields := strings.Split(line, "\t")
 		if len(fields) > 4 {
 			return nil, fmt.Errorf("allowlist line %d has unexpected columns", lineNumber)
@@ -78,8 +80,14 @@ func readAllowlist(path, goos string) ([]allowlistedSkip, error) {
 		if err != nil {
 			return nil, fmt.Errorf("allowlist line %d test regexp: %w", lineNumber, err)
 		}
-		if len(fields) == 4 && strings.TrimSpace(fields[3]) != goos {
-			continue
+		if len(fields) == 4 {
+			platform := strings.TrimSpace(fields[3])
+			if platform == "" {
+				return nil, fmt.Errorf("allowlist line %d has an empty GOOS column", lineNumber)
+			}
+			if platform != goos {
+				continue
+			}
 		}
 		result = append(result, allowlistedSkip{
 			packagePath: strings.TrimSpace(fields[0]),

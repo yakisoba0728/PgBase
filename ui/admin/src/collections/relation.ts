@@ -22,8 +22,13 @@ export function recordLabel(record: RecordData | undefined, field: CollectionFie
 // The server expands at most 20 nodes per request; leave room and fall back to ids past this.
 const maxExpand = 10;
 
+/** Legacy collections may have a real "expand" column, which precludes an expansion envelope on the same record. */
+export const hasExpandField = (collection: Pick<Collection, "fields">) => collection.fields.some((field) => field.name === "expand");
+
 /** The `expand` parameter that labels relation values: the first ten relation fields, optionally only those named. */
 export function expandFor(collection: Collection, only?: string[]): string {
+  // The server checks the entire collection, including columns hidden by the grid projection.
+  if (hasExpandField(collection)) return "";
   return collection.fields
     .filter((field) => field.type === "relation" && (!only || only.includes(field.name)))
     .slice(0, maxExpand)

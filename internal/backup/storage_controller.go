@@ -311,10 +311,26 @@ func (c *StorageController) Publish(ctx context.Context, e Entry, b io.Reader) e
 	if err != nil {
 		return err
 	}
-	if _, err = conn.Exec(ctx, `insert into pgbase_meta.backup_storage_operations(backup_id,settings_revision,status) values($1,$2,'pending') on conflict(backup_id) do nothing`, e.ID, settings.Revision); err != nil {
+	insert, err := conn.Exec(ctx, `insert into pgbase_meta.backup_storage_operations(backup_id,settings_revision,status) values($1,$2,'pending') on conflict(backup_id) do nothing`, e.ID, settings.Revision)
+	if err != nil {
 		return err
 	}
-	if err = r.Publish(ctx, e, b); err != nil {
+	if local, ok := r.(*LocalRepository); ok && insert.RowsAffected() == 1 {
+		var attempted bool
+		attempted, err = local.publish(ctx, e, b)
+		if err != nil && !attempted && local.publicationAbsent(e.ID) {
+			// Only this session's new fence is ours to remove. Keep the same
+			// lease through cleanup, even when the upload was cancelled.
+			cleanup, cancel := database.BoundedCleanupContext(ctx)
+			defer cancel()
+			_, cleanupErr := conn.Exec(cleanup, `delete from pgbase_meta.backup_storage_operations
+ where backup_id=$1 and settings_revision=$2 and status='pending'`, e.ID, settings.Revision)
+			return errors.Join(err, cleanupErr)
+		}
+	} else {
+		err = r.Publish(ctx, e, b)
+	}
+	if err != nil {
 		return err
 	}
 	_, err = conn.Exec(ctx, `update pgbase_meta.backup_storage_operations set status='committed',updated_at=now() where backup_id=$1 and settings_revision=$2 and status='pending'`, e.ID, settings.Revision)
@@ -589,39 +605,110 @@ func (c *StorageController) Test(ctx context.Context) error {
 	release()
 	return c.RecoverPending(ctx)
 }
+
+const storageProbeBody = "pgbase-backup-storage-probe"
+
+// A probe can leave just its archive when exclusive receipt publication fails.
+// Only repositories that can verify and remove that object separately may
+// clean it up without a matching receipt.
+type probeArchiveRepository interface {
+	openUnpublishedArchive(context.Context, string) (io.ReadCloser, error)
+	removeArchive(context.Context, string) error
+}
+
+func (e Entry) isStorageProbe() bool {
+	if e.StorageProbe != "" {
+		return true
+	}
+	// Earlier probes always wrote this exact plaintext payload. Ignore a
+	// leftover receipt only with its full fingerprint. It never authorizes
+	// cleanup, which requires the nonce of the current attempt.
+	return e.StorageFormat == s3StorageFormat && e.PostgreSQLMajor == 18 && e.ImportedAt.IsZero() &&
+		e.Size == int64(len(storageProbeBody)) && e.SHA256 == fmt.Sprintf("%x", sha256.Sum256([]byte(storageProbeBody)))
+}
+
 func probeRepository(ctx context.Context, r Repository) (resultErr error) {
-	id := uuid.NewString()
-	body := []byte("pgbase-backup-storage-probe")
-	digest := sha256.Sum256(body)
-	entry := Entry{ID: id, CreatedAt: time.Now().UTC(), Size: int64(len(body)), PostgreSQLMajor: 18, SHA256: fmt.Sprintf("%x", digest[:]), StorageFormat: s3StorageFormat}
-	if err := r.Publish(ctx, entry, bytes.NewReader(body)); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	id := uuid.NewString()
+	nonce := uuid.NewString()
+	body := []byte(storageProbeBody + ":" + nonce)
+	digest := sha256.Sum256(body)
+	entry := Entry{ID: id, CreatedAt: time.Now().UTC(), Size: int64(len(body)), PostgreSQLMajor: 18,
+		SHA256: fmt.Sprintf("%x", digest[:]), StorageFormat: s3StorageFormat, StorageProbe: nonce}
+	// Publish can report failure after linking the archive or its receipt.
+	// A failed exclusive create can also mean the ID belongs to another writer.
 	defer func() {
 		if resultErr == nil {
 			return
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if discard, ok := r.(interface {
-			Discard(context.Context, string) error
-		}); ok {
-			_ = discard.Discard(cleanup, id)
-		} else {
-			_ = r.Delete(cleanup, id)
-		}
+		discardRepositoryProbe(cleanup, r, entry, body)
 	}()
-	reader, err := r.Open(ctx, id)
+	if err := r.Publish(ctx, entry, bytes.NewReader(body)); err != nil {
+		return err
+	}
+	if err := verifyProbeBody(ctx, r, id, body); err != nil {
+		return err
+	}
+	if err := verifyProbeReceipt(ctx, r, entry); err != nil {
+		return err
+	}
+	return r.Delete(ctx, id)
+}
+
+func verifyProbeBody(ctx context.Context, r Repository, id string, body []byte) error {
+	open := r.Open
+	if recoverable, ok := r.(probeArchiveRepository); ok {
+		// S3 must also identify the archive as ours when no receipt exists.
+		open = recoverable.openUnpublishedArchive
+	}
+	reader, err := open(ctx, id)
 	if err != nil {
 		return err
 	}
-	got, readErr := io.ReadAll(io.LimitReader(reader, 1024))
+	got, readErr := io.ReadAll(io.LimitReader(reader, int64(len(body))+1))
 	closeErr := reader.Close()
 	if readErr != nil || closeErr != nil || !bytes.Equal(got, body) {
 		return errors.New("backup storage probe mismatch")
 	}
-	return r.Delete(ctx, id)
+	return nil
 }
+
+func verifyProbeReceipt(ctx context.Context, r Repository, entry Entry) error {
+	stored, err := r.Get(ctx, entry.ID)
+	if err != nil {
+		return err
+	}
+	if stored.ID != entry.ID || stored.StorageProbe != entry.StorageProbe || stored.SHA256 != entry.SHA256 {
+		return ErrStorageConflict
+	}
+	return nil
+}
+
+func discardRepositoryProbe(ctx context.Context, r Repository, entry Entry, body []byte) {
+	if verifyProbeBody(ctx, r, entry.ID, body) != nil {
+		return
+	}
+	if verifyProbeReceipt(ctx, r, entry) == nil {
+		if discard, ok := r.(interface {
+			Discard(context.Context, string) error
+		}); ok {
+			_ = discard.Discard(ctx, entry.ID)
+		} else {
+			_ = r.Delete(ctx, entry.ID)
+		}
+		return
+	}
+	// Only the body was proved ours. An exclusive receipt write may have
+	// collided with existing metadata, so never discard both names here.
+	if remover, ok := r.(probeArchiveRepository); ok {
+		_ = remover.removeArchive(ctx, entry.ID)
+	}
+}
+
 func (c *StorageController) encrypt(value []byte) ([]byte, error) {
 	if len(value) == 0 {
 		return nil, nil

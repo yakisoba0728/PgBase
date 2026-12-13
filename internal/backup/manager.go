@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,9 @@ type Entry struct {
 	PostgreSQLMajor int       `json:"postgresqlMajor"`
 	SHA256          string    `json:"sha256,omitempty"`
 	StorageFormat   string    `json:"storageFormat,omitempty"`
+	// StorageProbe is a per-attempt nonce, also embedded in the probe body.
+	// Ordinary backups, including older receipts, have no such field.
+	StorageProbe string `json:"storageProbe,omitempty"`
 	// ImportedAt is when an uploaded archive was published to this
 	// repository. CreatedAt keeps the archive's original backup time, so
 	// retention orders an import by ImportedAt instead and an old archive is
@@ -132,7 +136,7 @@ func NewManager(options ManagerOptions) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{options: options, jobs: map[string]Job{}, ctx: ctx, cancel: cancel, drained: make(chan struct{})}
 	close(m.drained)
-	paths, err := filepath.Glob(filepath.Join(absolute, "*.job.json"))
+	paths, err := receiptPaths(absolute, ".job.json")
 	if err != nil {
 		cancel()
 		return nil, err
@@ -168,7 +172,26 @@ func validID(id string) bool {
 	u, err := uuid.Parse(id)
 	return err == nil && u != uuid.Nil && u.String() == id
 }
-func writeAtomic(path string, value any) error {
+
+// Only the filename suffix is a filter. The configured workspace is a literal
+// path, including names such as "Backups [local]" on Windows and Unix.
+func receiptPaths(directory, suffix string) ([]string, error) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), suffix) {
+			paths = append(paths, filepath.Join(directory, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
+// Job progress replaces the previous receipt. Archive receipts and workspace
+// identities use exclusive publication so another writer cannot replace them.
+func writeReceipt(path string, value any, publish func(string, string) error) error {
 	raw, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
@@ -184,10 +207,10 @@ func writeAtomic(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	return DurableRename(name, path)
+	return publish(name, path)
 }
 func (m *Manager) persistJob(job Job) error {
-	return writeAtomic(filepath.Join(m.options.Directory, job.ID+".job.json"), job)
+	return writeReceipt(filepath.Join(m.options.Directory, job.ID+".job.json"), job, DurableRename)
 }
 func (m *Manager) List(ctx context.Context) ([]Entry, error) {
 	if err := ctx.Err(); err != nil {
@@ -280,6 +303,9 @@ func (m *Manager) restore(ctx context.Context, id string, release func()) (Job, 
 		return Job{}, ErrNotFound
 	}
 	if _, err := m.options.Repository.Get(ctx, id); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Job{}, ctxErr
+		}
 		return Job{}, ErrNotFound
 	}
 	return m.startGuarded(ctx, "restore", id, release)

@@ -203,9 +203,10 @@ export class PgBaseClient {
         const body = new FormData();
         body.append("requests", JSON.stringify({ requests }));
         for (const [key, file] of Object.entries(files)) {
-            if (key === "requests" || key === "" || file.filename === "")
+            const filename = uploadBasename(file.filename);
+            if (key === "requests" || key === "" || filename === "")
                 throw new PgBaseError(0, "invalid_batch_file");
-            body.append(key, file.blob, file.filename);
+            body.append(key, file.blob, filename);
         }
         return this.request(path, { method: "POST", body }, signal);
     }
@@ -337,7 +338,8 @@ export class PgBaseClient {
         if (this.auth.token && !url.pathname.startsWith("/api/v1/public/")) {
             headers.set("Authorization", `Bearer ${this.auth.token}`);
         }
-        if (init.body !== undefined && !(init.body instanceof FormData)) {
+        // Let fetch infer the media type and multipart boundary for non-string bodies.
+        if (typeof init.body === "string" && !headers.has("Content-Type")) {
             headers.set("Content-Type", "application/json");
         }
         const response = await this.fetcher(url, { ...init, headers, signal });
@@ -846,12 +848,17 @@ export class Files {
     async upload(field, file, filename, signal) {
         const generation = this.client.auth.generation;
         try {
-            const bytes = await file.arrayBuffer();
+            const basename = uploadBasename(filename);
+            if (basename === "")
+                throw new PgBaseError(0, "invalid_file");
+            const bytes = await uploadStep(signal, () => file.arrayBuffer());
             assertAuthGeneration(this.client.auth, generation);
-            const digest = await crypto.subtle.digest("SHA-256", bytes);
+            const digest = await uploadStep(signal, () => crypto.subtle.digest("SHA-256", bytes));
             assertAuthGeneration(this.client.auth, generation);
+            if (signal?.aborted)
+                throw uploadAbortReason(signal);
             const body = new FormData();
-            body.append("file", file, filename);
+            body.append("file", file, basename);
             const result = await this.client._request(this.fieldPath(field), {
                 method: "POST",
                 headers: {
@@ -901,6 +908,33 @@ export class Files {
     filePath(fileID) {
         return `/api/v1/user/files/${encodeURIComponent(fileID)}`;
     }
+}
+// Strip paths before FormData serialization. MIME parsers can treat a backslash
+// before punctuation in a quoted filename as an escape.
+function uploadBasename(filename) {
+    return filename.slice(Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\")) + 1);
+}
+// Neither Blob.arrayBuffer nor SubtleCrypto.digest accepts a signal. Stop waiting
+// on cancellation and never start the next step when the pending work finishes.
+async function uploadStep(signal, start) {
+    if (!signal)
+        return start();
+    if (signal.aborted)
+        throw uploadAbortReason(signal);
+    let abort;
+    try {
+        return await new Promise((resolve, reject) => {
+            abort = () => reject(uploadAbortReason(signal));
+            signal.addEventListener("abort", abort, { once: true });
+            start().then(resolve, reject);
+        });
+    }
+    finally {
+        signal.removeEventListener("abort", abort);
+    }
+}
+function uploadAbortReason(signal) {
+    return signal.reason === undefined ? new DOMException("aborted", "AbortError") : signal.reason;
 }
 function hex(bytes) {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");

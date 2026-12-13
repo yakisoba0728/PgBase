@@ -23,7 +23,19 @@ globalThis.$filesystem={
  configured,s3:(...args)=>{if(args.length)filesystemError("filesystem_configuration_unsupported","Filesystem storage is selected by the operator; use configured() without storage arguments");return configured()},
  local:localSystem,fileFromPath:(path)=>H.filesystem.fileFromPath({path}),fileFromBytes:(bytes,name)=>H.filesystem.fileFromBytes({bytes,name}),fileFromMultipart:(input)=>H.filesystem.fileFromMultipart(input),fileFromURL:(url,timeout)=>H.filesystem.fileFromURL({url,timeout}),
  list:(prefix="",cursor="",limit=100)=>H.filesystem.list({prefix,cursor,limit}),copy:(sourceKey,destinationKey)=>H.filesystem.copy({sourceKey,destinationKey}),open:stream,beginWrite:writer,read:(key)=>stream(key),write:(key,data)=>{if(data&&typeof data==="object"){if(typeof data.handle==="string")return H.filesystem.commitMultipart({key,handle:data.handle});if(data.kind==="inline"&&typeof data.name==="string"&&typeof data.data==="string"&&Number.isSafeInteger(Number(data.size))&&Number(data.size)>=0)return H.filesystem.write({key,data:data.data,descriptor:{kind:data.kind,name:data.name,size:Number(data.size)}});throw new TypeError("invalid filesystem file descriptor")}return H.filesystem.write({key,data})},delete:(key)=>H.filesystem.delete({key})};
-const p=globalThis.$filepath; p.glob=(pattern)=>H.os.glob({path:pattern}); p.walk=(root)=>H.filesystem.localWalk({path:root});p.walkDir=(root)=>H.filesystem.localWalkDir({path:root});
-const os=globalThis.$os;os.dirFS=(root)=>{const path=(key)=>H.os.rootPath({root,key:String(key)}).path;return Object.freeze({root,readFile:(key)=>H.os.readFile({path:path(key)}),readDir:(key="")=>H.os.readDir({path:path(key)}),walk:(key="")=>H.os.walk({path:path(key)}),walkDir:(key="")=>H.os.walkDir({path:path(key)})})};})();`)
+const p=globalThis.$filepath;
+p.glob=(pattern)=>H.os.glob({path:pattern});
+p.walk=p.walkDir=(root)=>H.filesystem.localWalk({path:root});
+const os=globalThis.$os;
+os.dirFS=(root)=>{
+ const path=(key)=>H.os.rootPath({root,key:String(key)}).path;
+ return Object.freeze({root,
+   readFile:(key)=>os.readFile(path(key)),
+   readDir:(key="")=>os.readDir(path(key)),
+   walk:(key="")=>H.os.walk({path:path(key)}),
+   walkDir:(key="")=>H.os.walkDir({path:path(key)})
+ });
+};
+})();`)
 	return err
 }

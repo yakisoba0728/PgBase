@@ -65,7 +65,7 @@ it("reports a partial failure and retries only the failed records", async () => 
   const task = await screen.findByRole("region", { name: "Deleting records" });
   await within(task).findByText("1 deleted, 1 failed.");
   fireEvent.click(within(task).getByRole("button", { name: "Retry 1 failed" }));
-  await waitFor(() => expect(remove).toHaveBeenLastCalledWith("posts", "r2"));
+  await waitFor(() => expect(remove).toHaveBeenLastCalledWith("posts", "r2", { matchFilter: undefined, retrySignal: expect.any(AbortSignal) }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Deleting records" })).toBeNull());
   expect(remove).toHaveBeenCalledTimes(3);
 });
@@ -137,12 +137,13 @@ it("keeps the original filter on batch deletes, fallbacks and retries", async ()
   const task = await screen.findByRole("region", { name: "Deleting records" });
   const retry = await within(task).findByRole("button", { name: "Retry 1 failed" });
   expect(request).toHaveBeenCalledWith("POST", "/api/v1/collections/batch", {
+    retrySignal: expect.any(AbortSignal),
     body: { operations: rows.map(({ id }) => ({ operation: "delete", collection: "posts", id, matchFilter: filter })) },
   });
-  expect(remove).toHaveBeenCalledWith("posts", "r2", { matchFilter: filter });
+  expect(remove).toHaveBeenCalledWith("posts", "r2", { matchFilter: filter, retrySignal: expect.any(AbortSignal) });
   fireEvent.click(retry);
   await waitFor(() => expect(remove).toHaveBeenCalledTimes(3));
-  expect(remove).toHaveBeenLastCalledWith("posts", "r2", { matchFilter: filter });
+  expect(remove).toHaveBeenLastCalledWith("posts", "r2", { matchFilter: filter, retrySignal: expect.any(AbortSignal) });
 });
 
 it("drops back to the loaded rows when one is unchecked", async () => {
@@ -200,20 +201,156 @@ it("shows export progress, and on a failure midway offers the rows fetched so fa
   expect(save).toHaveBeenCalledWith("posts-partial.json", expect.objectContaining({ size: 28 }));
 });
 
+it("keeps the selection suffix when saving a failed projected export", async () => {
+  const save = vi.spyOn(download, "downloadBlob").mockImplementation(() => {});
+  Object.assign(HTMLElement.prototype, { showPopover() {}, hidePopover() {} });
+  const items = ["r1", "r2", "r3", "r4", "r5"].map((id) => ({ id }));
+  vi.spyOn(records, "listRecords").mockImplementation(async (_collection, options = {}) => {
+    if (!options.filter) return { items };
+    if (options.filter === "id = 'r5'") throw new ApiError(0, "network_error", "Connection lost");
+    return { items: items.slice(0, 4) };
+  });
+  const preference = "pgbase.records.columns:failed-selection";
+  localStorage.setItem(preference, JSON.stringify({ hidden: ["body"] }));
+  try {
+    show("/", { id: "failed-selection", name: "posts", type: "base", fields: [
+      { id: "title", name: "title", type: "text" }, { id: "body", name: "body", type: "text" },
+    ] } as unknown as Collection);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select all loaded records" }));
+    fireEvent.click(screen.getByRole("button", { name: /Export/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Selected (5)", hidden: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save 4 rows" }));
+    expect(save).toHaveBeenCalledWith("posts-selected-partial.json", expect.objectContaining({ size: 54 }));
+  } finally {
+    localStorage.removeItem(preference);
+  }
+});
+
+it("keeps the stopped export and retries the same filter and sort even after navigating", async () => {
+  const save = vi.spyOn(download, "downloadBlob").mockImplementation(() => {});
+  Object.assign(HTMLElement.prototype, { showPopover() {}, hidePopover() {} });
+  const previousScrollTo = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollTo = () => {};
+  const pending: Array<(page: records.RecordPage) => void> = [];
+  const filter = "id != 'hidden'";
+  const list = vi.spyOn(records, "listRecords").mockImplementation(async (_collection, options = {}) => {
+    if (!options.filter) return { items: [{ id: "other" }] };
+    if (options.cursor) return new Promise<records.RecordPage>((resolve) => pending.push(resolve));
+    return { items: [{ id: "r1" }], nextCursor: "next", totalItems: 2 };
+  });
+  try {
+    const router = show(`/?filter=${encodeURIComponent(filter)}&sort=-id`);
+    await screen.findByRole("checkbox", { name: "Select r1" });
+    fireEvent.click(screen.getByRole("button", { name: /Export/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "All matching records", hidden: true }));
+    const task = within(await screen.findByRole("region", { name: "Exporting records" }));
+    await task.findByText("1 row fetched");
+    fireEvent.click(task.getByRole("button", { name: "Stop" }));
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(task.getByRole("button", { name: "Save 1 row" }));
+    expect(save).toHaveBeenCalledWith("posts-partial.json", expect.objectContaining({ size: 15 }));
+    await act(() => router.navigate("/"));
+    await screen.findByRole("checkbox", { name: "Select other" });
+    fireEvent.click(task.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(list).toHaveBeenLastCalledWith("posts", expect.objectContaining({ filter, sort: "-id", cursor: "next" }));
+    // The old request ignores cancellation and completes while its replacement is running.
+    await act(async () => { pending[0]({ items: [{ id: "late" }] }); });
+    expect(screen.getByRole("region", { name: "Exporting records" })).toBeInTheDocument();
+    expect(save).toHaveBeenCalledOnce();
+    await act(async () => { pending[1]({ items: [{ id: "r2" }] }); });
+    await waitFor(() => expect(save).toHaveBeenLastCalledWith("posts.json", expect.objectContaining({ size: 28 })));
+    expect(save).toHaveBeenCalledTimes(2);
+  } finally {
+    HTMLElement.prototype.scrollTo = previousScrollTo;
+  }
+});
+
+it("saves moved rows once and marks a short export as partial", async () => {
+  const save = vi.spyOn(download, "downloadBlob").mockImplementation(() => {});
+  Object.assign(HTMLElement.prototype, { showPopover() {}, hidePopover() {} });
+  vi.spyOn(records, "listRecords").mockImplementation(async (_collection, options = {}) => options.cursor
+    ? { items: [{ id: "r1" }, { id: "r2" }] }
+    : { items: [{ id: "r1" }], totalItems: 3, nextCursor: "next" });
+  show();
+  await screen.findByRole("checkbox", { name: "Select r1" });
+  fireEvent.click(screen.getByRole("button", { name: /Export/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "All matching records", hidden: true }));
+  await screen.findByText("Exported 2 records. Some requested records were not included.");
+  expect(save).toHaveBeenCalledWith("posts-partial.json", expect.objectContaining({ size: 28 }));
+});
+
 it("deletes through one batch request per chunk when batches are enabled", async () => {
   vi.mocked(system.getSettings).mockResolvedValue({ batch: { enabled: true, maxRequests: 50 } } as system.RuntimeSettings);
   vi.spyOn(records, "listRecords").mockResolvedValue({ items: [{ id: "r1" }, { id: "a/b" }] } as records.RecordPage);
   const single = vi.spyOn(records, "deleteRecord").mockResolvedValue();
-  const send = vi.spyOn(http, "request").mockResolvedValue({ results: [] });
+  const send = vi.spyOn(http, "request").mockResolvedValue({ results: [{ status: 204, eventId: "e1" }, { status: 204, eventId: "e2" }] });
   show();
   fireEvent.click(await screen.findByRole("checkbox", { name: "Select all loaded records" }));
   await confirmDelete();
   await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   expect(send).toHaveBeenCalledWith("POST", "/api/v1/collections/batch", {
+    retrySignal: expect.any(AbortSignal),
     body: { requests: [{ method: "DELETE", url: "/api/v1/collections/posts/records/r1" }, { method: "DELETE", url: "/api/v1/collections/posts/records/a%2Fb" }] },
   });
   expect(single).not.toHaveBeenCalled();
 });
+
+it("refreshes after a lost batch response and keeps uncertain ids out of retry and selection", async () => {
+  const previousScrollTo = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollTo = () => {};
+  try {
+    const items = [{ id: "r1" }, { id: "r2" }, { id: "r3" }];
+    const list = vi.spyOn(records, "listRecords").mockResolvedValue({ items });
+    vi.mocked(system.getSettings).mockResolvedValue({ batch: { enabled: true, maxRequests: 2 } } as system.RuntimeSettings);
+    const remove = vi.spyOn(records, "deleteRecord").mockResolvedValue();
+    const batch = vi.spyOn(records, "deleteRecordsBatch").mockRejectedValue(new ApiError(0, "network_error", "Connection lost"));
+    client.setQueryData(["auth", "users"], { items: [] });
+    show();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select all loaded records" }));
+    await confirmDelete();
+    const task = within(await screen.findByRole("region", { name: "Deleting records" }));
+    await task.findByText(/Could not confirm whether 2 records were deleted.*Stopped after deleting 0\. 1 was left untouched\./);
+    expect(task.queryByRole("button", { name: /Retry/ })).toBeNull();
+    expect(batch).toHaveBeenCalledExactlyOnceWith("posts", ["r1", "r2"], undefined, expect.any(AbortSignal));
+    expect(remove).not.toHaveBeenCalled();
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(client.getQueryState(["auth", "users"])?.isInvalidated).toBe(true);
+    await screen.findByText("1 selected");
+    expect(screen.getByRole("checkbox", { name: "Select r1" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select r2" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select r3" })).toBeChecked();
+  } finally {
+    HTMLElement.prototype.scrollTo = previousScrollTo;
+  }
+});
+
+it.each([new ApiError(0, "network_error", "Lost response"), new ApiError(404, "not_found", "Record or collection not found")])(
+  "retains the unconfirmed deletion warning after retrying only the refused id (%s)",
+  async (uncertain) => {
+    const previousScrollTo = HTMLElement.prototype.scrollTo;
+    HTMLElement.prototype.scrollTo = () => {};
+    try {
+      vi.spyOn(records, "listRecords").mockResolvedValue({ items: [{ id: "r1" }, { id: "r2" }] });
+      const remove = vi.spyOn(records, "deleteRecord").mockImplementation(async (_collection, id) => {
+        if (id === "r1") throw new ApiError(412, "precondition_failed", "Changed");
+        throw uncertain;
+      });
+      show();
+      fireEvent.click(await screen.findByRole("checkbox", { name: "Select all loaded records" }));
+      await confirmDelete();
+      const task = within(await screen.findByRole("region", { name: "Deleting records" }));
+      await task.findByText(/0 deleted, 1 failed\. Could not confirm whether 1 record was deleted/);
+      remove.mockResolvedValue();
+      fireEvent.click(task.getByRole("button", { name: "Retry 1 failed" }));
+      await task.findByText(/1 record deleted\. Could not confirm whether 1 record was deleted/);
+      expect(remove.mock.calls.map(([, id]) => id)).toEqual(["r1", "r2", "r1"]);
+      expect(task.queryByRole("button", { name: /Retry/ })).toBeNull();
+    } finally {
+      HTMLElement.prototype.scrollTo = previousScrollTo;
+    }
+  },
+);
 
 it("ends a bulk delete against what is open and selected now, not at the start", async () => {
   vi.spyOn(records, "listRecords").mockResolvedValue({ items: [{ id: "r1" }, { id: "r2" }, { id: "r3" }] } as records.RecordPage);
@@ -301,7 +438,7 @@ it("deletes the records named by an open confirmation even if the filter changes
   expect(dialog.getByRole("heading").textContent).toBe(title);
   fireEvent.change(dialog.getByRole("textbox", { name: "Type posts to confirm" }), { target: { value: "posts" } });
   fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
-  await waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("posts", "old"));
+  await waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("posts", "old", { matchFilter: undefined, retrySignal: expect.any(AbortSignal) }));
 });
 
 it("keeps a ten-page record window and can reset to the first page", async () => {

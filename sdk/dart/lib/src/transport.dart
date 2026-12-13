@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
@@ -60,8 +61,43 @@ final class UploadSource {
 
   final Stream<List<int>> Function() open;
   final int length;
+
+  /// Multipart uploads send only the last component of a Windows or POSIX path.
   final String filename;
   final String? contentType;
+
+  String _checkedFilename() {
+    final name = filename.replaceAll('\\', '/').split('/').last;
+    if (length < 0 || name.isEmpty) {
+      throw const PgBaseProtocolError('invalid_file_input');
+    }
+    return name;
+  }
+
+  Stream<List<int>> _openPart(CancellationToken stop) {
+    if (stop.isCancelled) throw const PgBaseCancellation();
+    return open();
+  }
+}
+
+// Keep preparation in the transport's lifetime, but let Files check the
+// original auth generation again before it constructs the request.
+Future<String> multipartDigest(
+  PgBaseTransport transport,
+  UploadSource source,
+  CancellationToken? cancellation,
+) async {
+  source._checkedFilename();
+  final scope = transport._track(cancellation);
+  try {
+    final body = transport._trackedBody(
+      () => source._openPart(scope.token),
+      scope.token,
+    );
+    return (await sha256.bind(body).single).toString();
+  } finally {
+    scope.dispose();
+  }
 }
 
 final class PgBaseTransport {
@@ -148,9 +184,10 @@ final class PgBaseTransport {
       request.files.add(
         http.MultipartFile(
           entry.key,
-          file.open(),
+          // A client may buffer the body before it observes abortTrigger.
+          _trackedBody(() => file._openPart(stop), stop),
           file.length,
-          filename: file.filename,
+          filename: file._checkedFilename(),
           contentType: _mediaType(file.contentType),
         ),
       );
@@ -219,7 +256,7 @@ final class PgBaseTransport {
       )..headers.addAll(headers);
       final response = await _send(request);
       return http.StreamedResponse(
-        _trackedBody(response.stream, scope.token, scope.dispose),
+        _trackedBody(() => response.stream, scope.token, scope.dispose),
         response.statusCode,
         headers: response.headers,
         contentLength: response.contentLength,
@@ -252,7 +289,7 @@ final class PgBaseTransport {
     try {
       final response = await _send(request(scope.token));
       final bytes = await http.ByteStream(
-        _trackedBody(response.stream, scope.token, scope.dispose),
+        _trackedBody(() => response.stream, scope.token),
       ).toBytes();
       return PgBaseResponse(
         status: response.statusCode,
@@ -269,36 +306,48 @@ final class PgBaseTransport {
   }
 
   Stream<List<int>> _trackedBody(
-    Stream<List<int>> body,
-    CancellationToken stop,
-    void Function() dispose,
-  ) {
+    Stream<List<int>> Function() open,
+    CancellationToken stop, [
+    void Function()? dispose,
+  ]) {
     final output = StreamController<List<int>>();
-    late StreamSubscription<List<int>> input;
+    StreamSubscription<List<int>>? input;
     void Function()? detach;
     output.onListen = () {
-      input = body.listen(
-        output.add,
-        onError: output.addError,
-        onDone: () {
-          detach?.call();
-          dispose();
-          if (!output.isClosed) unawaited(output.close());
-        },
-      );
-      output.onPause = input.pause;
-      output.onResume = input.resume;
+      try {
+        final subscription = open().listen(
+          output.add,
+          onError: output.addError,
+          onDone: () {
+            input = null;
+            if (!output.isClosed) unawaited(output.close());
+          },
+        );
+        input = subscription;
+        output.onPause = subscription.pause;
+        output.onResume = subscription.resume;
+      } catch (error, stack) {
+        output.addError(error, stack);
+        unawaited(output.close());
+        return;
+      }
       detach = stop.onCancel(() {
         if (output.isClosed) return;
-        unawaited(input.cancel());
+        // A paused consumer may never reach onCancel. Stop the read now,
+        // without waiting for caller-owned cleanup to finish.
+        final subscription = input;
+        input = null;
+        subscription?.cancel().ignore();
         output.addError(const PgBaseCancellation());
         unawaited(output.close());
       });
     };
     output.onCancel = () {
       detach?.call();
-      dispose();
-      return input.cancel();
+      dispose?.call();
+      final subscription = input;
+      input = null;
+      if (subscription != null) return subscription.cancel();
     };
     return output.stream;
   }

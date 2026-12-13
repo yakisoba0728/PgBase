@@ -4,6 +4,8 @@ package durablefile
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -21,15 +23,39 @@ func PublishExclusive(source, destination string) error {
 }
 
 func moveWriteThrough(source, destination string, flags uint32) error {
-	from, err := windows.UTF16PtrFromString(source)
+	from, err := movePath(source)
 	if err != nil {
 		return err
 	}
-	to, err := windows.UTF16PtrFromString(destination)
+	to, err := movePath(destination)
 	if err != nil {
 		return err
 	}
 	return windows.MoveFileEx(from, to, flags|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+// Unlike os.CreateTemp, MoveFileEx receives the raw path. Use an extended
+// absolute path for deep directories even if long paths are disabled on the
+// host. Resolve relative components before entering the verbatim namespace.
+func movePath(name string) (*uint16, error) {
+	const longPath = windows.MAX_PATH - 12 // Same threshold as os.fixLongPath.
+	path := filepath.FromSlash(name)
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`) ||
+		(filepath.IsAbs(path) && len(path) < longPath) {
+		return windows.UTF16PtrFromString(name)
+	}
+	absolute, err := windows.FullPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(absolute) >= longPath {
+		if unc, ok := strings.CutPrefix(absolute, `\\`); ok {
+			absolute = `\\?\UNC\` + unc
+		} else {
+			absolute = `\\?\` + absolute
+		}
+	}
+	return windows.UTF16PtrFromString(absolute)
 }
 
 // MkdirAll creates the destination directories before the write-through move.

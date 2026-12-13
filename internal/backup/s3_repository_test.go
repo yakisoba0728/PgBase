@@ -196,3 +196,45 @@ func TestS3ListAndDiscardCheckArchivesWithoutDownloadingThem(t *testing.T) {
 		t.Fatalf("deletes=%v", client.deletes)
 	}
 }
+
+func TestS3ListExcludesProbeReceiptsBeforeCheckingArchives(t *testing.T) {
+	id := "019551d0-e9c0-7000-8000-000000000001"
+	client := &receiptS3Client{objects: map[string]string{
+		id + ".json":   `{"id":"` + id + `","storageFormat":"pgbase-backup-v1","storageProbe":"attempt","size":5,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+		id + ".tar.gz": "probe",
+	}}
+	repository := &S3Repository{bucket: "bucket", client: client}
+	if stored, err := repository.Get(t.Context(), id); err != nil || stored.StorageProbe != "attempt" {
+		t.Fatalf("probe receipt for cleanup = %+v, %v", stored, err)
+	}
+	if entries, err := repository.List(t.Context()); err != nil || len(entries) != 0 || len(client.heads) != 0 {
+		t.Fatalf("listed = %+v, err = %v, HEAD requests = %v", entries, err, client.heads)
+	}
+}
+
+func TestS3ProbeCleanupRequiresBodyAndOwnershipMetadata(t *testing.T) {
+	id := "019551d0-e9c0-7000-8000-000000000001"
+	entry := Entry{ID: id, StorageProbe: "attempt"}
+	body := []byte(storageProbeBody + ":" + entry.StorageProbe)
+	archive := id + ".tar.gz"
+	client := &receiptS3Client{
+		objects:  map[string]string{archive: string(body), id + ".json": `{}`},
+		metadata: map[string]map[string]string{},
+	}
+	repository := &S3Repository{bucket: "bucket", client: client}
+	discardRepositoryProbe(t.Context(), repository, entry, body)
+	if len(client.deletes) != 0 {
+		t.Fatalf("unmarked archive removed: %v", client.deletes)
+	}
+	client.metadata[archive] = map[string]string{"pgbase-format": s3StorageFormat, "pgbase-id": id}
+	client.objects[archive] = "another probe"
+	discardRepositoryProbe(t.Context(), repository, entry, body)
+	if len(client.deletes) != 0 {
+		t.Fatalf("another writer's archive removed: %v", client.deletes)
+	}
+	client.objects[archive] = string(body)
+	discardRepositoryProbe(t.Context(), repository, entry, body)
+	if len(client.deletes) != 1 || client.deletes[0] != archive {
+		t.Fatalf("owned probe archive with unrelated receipt: %v", client.deletes)
+	}
+}

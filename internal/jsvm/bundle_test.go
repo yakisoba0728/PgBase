@@ -158,6 +158,45 @@ func TestBundleWriteSnapshotPreservesLoadedBytes(t *testing.T) {
 	}
 }
 
+func TestSnapshotPreservesTypeScriptBeforeTranspilation(t *testing.T) {
+	directory := t.TempDir()
+	const source = "export function run(): { status: number } { return { status: 204 }; }\r\n"
+	manifest := "\ufeff" + `{"format":"pgbase.scripts/v2","routes":[{"method":"GET","pattern":"/snapshot","access":"public","handler":{"module":"routes/app.ts","export":"run"}}]}`
+	writeFile(t, directory, "pgbase.scripts.json", manifest)
+	writeFile(t, directory, "routes/app.ts", source)
+	bundle, err := jsvm.LoadBundle(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, directory, "routes/app.ts", "changed after load")
+	snapshot, err := bundle.WriteSnapshot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(snapshot, "routes", "app.ts"))
+	if err != nil || string(raw) != source {
+		t.Fatalf("snapshot must contain the original TypeScript: %q, %v", raw, err)
+	}
+	reloaded, err := jsvm.LoadBundle(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Digest() != bundle.Digest() || !bytes.Equal(reloaded.Source("routes/app.ts"), bundle.Source("routes/app.ts")) {
+		t.Fatal("watch reload changed the digest or compiled module")
+	}
+	if reloaded.SnapshotDigest() != bundle.SnapshotDigest() {
+		t.Fatal("watch reload changed the original source digest")
+	}
+	writeFile(t, directory, "routes/app.ts", source+"// comment-only edit\r\n")
+	edited, err := jsvm.LoadBundle(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.Digest() != bundle.Digest() || edited.SnapshotDigest() == bundle.SnapshotDigest() {
+		t.Fatal("source-only changes must refresh the snapshot without changing executable bytes")
+	}
+}
+
 func writeFile(t *testing.T, directory, name, contents string) {
 	t.Helper()
 	path := filepath.Join(directory, filepath.FromSlash(name))

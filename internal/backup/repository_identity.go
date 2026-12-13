@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 type identifiedRepository interface{ RepositoryIdentity() string }
@@ -18,20 +20,46 @@ func ensureRepositoryIdentity(directory string, repository Repository) error {
 		return nil
 	}
 	path := filepath.Join(directory, "repository.json")
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		var stored repositoryIdentity
-		if json.Unmarshal(raw, &stored) != nil || stored.Identity != identified.RepositoryIdentity() {
-			return errors.New("backup repository configuration differs from the durable workspace")
-		}
-		return nil
-	}
-	if !os.IsNotExist(err) {
+	want := repositoryIdentity{Identity: identified.RepositoryIdentity()}
+	if err := want.check(path); !os.IsNotExist(err) {
 		return err
 	}
-	matches, _ := filepath.Glob(filepath.Join(directory, "*.json"))
-	if len(matches) > 0 && identified.RepositoryIdentity() != "local" {
-		return errors.New("backup repository cannot change while the durable workspace contains backups or jobs")
+	return want.initialize(path)
+}
+
+func (want repositoryIdentity) check(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
 	}
-	return writeAtomic(path, repositoryIdentity{Identity: identified.RepositoryIdentity()})
+	var stored repositoryIdentity
+	if json.Unmarshal(raw, &stored) != nil || stored != want {
+		return errors.New("backup repository configuration differs from the durable workspace")
+	}
+	return nil
+}
+
+func (want repositoryIdentity) initialize(path string) error {
+	if want.Identity != "local" {
+		matches, err := receiptPaths(filepath.Dir(path), ".json")
+		if err != nil {
+			return err
+		}
+		for _, match := range matches {
+			if match != path {
+				// The winner may already have written its first job between
+				// our initial identity lookup and this directory scan.
+				if err := want.check(path); !os.IsNotExist(err) {
+					return err
+				}
+				return errors.New("backup repository cannot change while the durable workspace contains backups or jobs")
+			}
+		}
+	}
+	err := writeReceipt(path, want, durablefile.PublishExclusive)
+	if errors.Is(err, os.ErrExist) {
+		// A concurrent initializer won. Accept it only for this repository.
+		return want.check(path)
+	}
+	return err
 }

@@ -22,7 +22,7 @@ func TestIntegrationSuiteRejectsMissingAdminURLBeforeInvokingGo(t *testing.T) {
 
 	command := testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(withoutEnvironment(os.Environ(), "PGBASE_TEST_ADMIN_URL"),
-		"PATH="+fakeBin,
+		testsupport.BashTestBin(fakeBin),
 		"PGBASE_FAKE_GO_MARKER="+marker,
 	)
 	var stderr bytes.Buffer
@@ -49,7 +49,7 @@ func TestIntegrationSuiteAcceptsOnlyPackagePathsFromItsEnvironment(t *testing.T)
 
 	command := testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(os.Environ(),
-		"PATH="+fakeBin,
+		testsupport.BashTestBin(fakeBin),
 		"PGBASE_FAKE_GO_MARKER="+marker,
 		"PGBASE_TEST_ADMIN_URL=postgres://test",
 		"PGBASE_INTEGRATION_PACKAGES=./internal/sqlconsole ./pgbase",
@@ -71,7 +71,7 @@ func TestIntegrationSuiteAcceptsOnlyPackagePathsFromItsEnvironment(t *testing.T)
 
 	command = testsupport.BashCommand(filepath.Join(root, "scripts", "test-go-integration.sh"))
 	command.Env = append(os.Environ(),
-		"PATH="+fakeBin,
+		testsupport.BashTestBin(fakeBin),
 		"PGBASE_TEST_ADMIN_URL=postgres://test",
 		"PGBASE_INTEGRATION_PACKAGES=./internal/sqlconsole;echo unexpected",
 		"PGBASE_INTEGRATION_EXCLUDE_PACKAGES=",

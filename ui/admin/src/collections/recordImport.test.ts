@@ -3,7 +3,7 @@ import type { Collection, CollectionField, FieldType } from "../api/collections"
 import { ApiError, parseJson, stringifyJson } from "../api/http";
 import type { RecordData } from "../api/records";
 import { RecordExport } from "./bulk";
-import { chunkEnd, countChunks, importLimits, jsonBatchBodyLimit, planImport, planProblems, readImportFile, runImport, valueFits } from "./recordImport";
+import { batchRefused, chunkEnd, countChunks, decodeImportFile, importLimits, jsonBatchBodyLimit, planImport, planProblems, readImportFile, runImport, valueFits } from "./recordImport";
 
 const field = (name: string, type: FieldType, extra: Partial<CollectionField> = {}): CollectionField => ({
   id: name, name, columnName: name, type, required: false, unique: false, indexed: false, ordinal: 0, hidden: false, presentable: false, ...extra,
@@ -32,6 +32,14 @@ async function exported(json: string): Promise<string> {
 }
 
 describe("reading a records export", () => {
+  it("reads UTF-8 and Windows UTF-16 files without replacing malformed bytes", () => {
+    expect(decodeImportFile(new TextEncoder().encode("\ufeff가"))).toBe("가");
+    expect(decodeImportFile(new Uint8Array([0xff, 0xfe, 0x00, 0xac]))).toBe("가");
+    expect(decodeImportFile(new Uint8Array([0xfe, 0xff, 0xac, 0x00]))).toBe("가");
+    expect(() => decodeImportFile(new Uint8Array([0x22, 0xff, 0x22]))).toThrow();
+    expect(() => decodeImportFile(new Uint8Array([0xff, 0xfe, 0x22]))).toThrow();
+  });
+
   it("accepts the exact export format and keeps ids and exact numbers as written", async () => {
     const text = await exported(`[
       {"id":"${id1}","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","title":"one","count":7,"big":"9223372036854775807",
@@ -55,12 +63,12 @@ describe("reading a records export", () => {
   });
 
   it("upserts by id with PUT and leaves the id out of the body", () => {
-    const file = readImportFile(`[{"id":"ada000000000001","name":"Ada"},{"id":"a/b c","name":"Odd"}]`, textIds);
+    const file = readImportFile(`[{"id":"ada000000000001","name":"Ada"},{"id":"a+b#c","name":"Odd"}]`, textIds);
     expect(file.problemCount).toBe(0);
     const plan = planImport(file, "people", "upsert", "k");
     expect(plan.requests).toEqual([
       { method: "PUT", url: "/api/v1/collections/people/records/ada000000000001", body: { name: "Ada" } },
-      { method: "PUT", url: "/api/v1/collections/people/records/a%2Fb%20c", body: { name: "Odd" } },
+      { method: "PUT", url: "/api/v1/collections/people/records/a%2Bb%23c", body: { name: "Odd" } },
     ]);
   });
 
@@ -97,6 +105,24 @@ describe("reading a records export", () => {
     ]);
   });
 
+  it("catches reserved names, invalid path characters and missing manual text ids before sending a batch", () => {
+    const invalid = ["CON", "nUl", "Prn", "aux", "lPt9", "CoM1", "a/b", "a\\b", "a.b", "a b", "a\ud800b"];
+    const file = readImportFile(JSON.stringify([...invalid.map((id) => ({ id })), { name: "manual" }]), textIds);
+    expect(file.problems).toEqual([
+      ...invalid.map((_, row) => ({ code: "invalid_id", row, field: "id" })),
+      { code: "id_required", row: invalid.length, field: "id" },
+    ]);
+    const generated: Collection = { ...textIds, recordId: { kind: "text", autogeneratePattern: "[a-z]{3}" } };
+    expect(readImportFile('[{},{"id":"CON1"},{"id":"com0"},{"id":"abc"},{"id":"ABC"},{"id":"😀ab"}]', generated).problemCount).toBe(0);
+  });
+
+  it("normalizes UUID spelling for create and duplicate detection, keeping the source untouched", () => {
+    const file = readImportFile(JSON.stringify([{ id: id1.toUpperCase() }, { id: id1 }, { id: "00000000-0000-0000-0000-000000000000" }]), products);
+    expect(file.rows[0].id).toBe(id1);
+    expect(file.source[0].id).toBe(id1.toUpperCase());
+    expect(file.problems).toEqual([{ code: "duplicate_id", row: 1, field: "id" }, { code: "invalid_id", row: 2, field: "id" }]);
+  });
+
   it("reports file fields as skipped and strips a byte order mark", () => {
     const file = readImportFile(`﻿[{"title":"x","photo":["f"]}]`, products);
     expect(file.problemCount).toBe(0);
@@ -113,6 +139,22 @@ describe("reading a records export", () => {
   it("only allows null where the server does", () => {
     expect(valueFits(products.fields.find((item) => item.name === "parts")!, null)).toBe(false);
     expect(valueFits(products.fields.find((item) => item.name === "owner")!, null)).toBe(true);
+    for (const item of [
+      field("body", "editor"), field("location", "geoPoint"), field("title", "text", { required: true }),
+      field("tags", "jsonb", { options: { allowedValues: ["a"] } }),
+      field("author", "relation", { relation: { ...relation("single"), minSelect: 1 } }),
+    ]) expect(valueFits(item, null)).toBe(false);
+    const required = field("data", "jsonb", { required: true });
+    expect(valueFits(required, null, "postgres")).toBe(true);
+    expect(valueFits(required, null, "pocketbase")).toBe(false);
+    expect(valueFits(field("location", "geoPoint"), { lon: 1, lat: 2, z: 3 })).toBe(false);
+  });
+
+  it("preserves a legacy field named expand and skips computed expansions elsewhere", () => {
+    const text = '[{"expand":"stored"}]';
+    const legacy = { ...products, fields: [field("expand", "text")] };
+    expect(readImportFile(text, legacy).rows).toEqual([{ expand: "stored" }]);
+    expect(readImportFile(text, products).skipped.system).toEqual(["expand"]);
   });
 });
 
@@ -124,6 +166,14 @@ describe("planning chunks", () => {
       problems: [{ code: "missing_id", row: 0 }, { code: "row_too_large", row: 1 }], count: 2,
     });
     expect(planProblems(file, plan, "create", { maxRequests: 50, maxBodyBytes: 1 << 20 }).count).toBe(0);
+  });
+
+  it("checks body sizes from the resume row while retaining original row numbers", () => {
+    const file = readImportFile('[{},{},{}]', products);
+    const plan = { ...planImport(file, "products", "create", "k"), sizes: [110, 50, 101] };
+    expect(planProblems(file, plan, "create", { maxRequests: 10, maxBodyBytes: 100 }, 1)).toEqual({
+      count: 1, problems: [{ code: "row_too_large", row: 2 }],
+    });
   });
 
   it("splits by the request count and by body bytes, including the envelope and commas", () => {
@@ -164,8 +214,25 @@ describe("planning chunks", () => {
 });
 
 describe("running an import", () => {
+  it("only reports confirmed API refusals as rolled back", () => {
+    expect(batchRefused(new ApiError(422, "validation_failed", "bad"))).toBe(true);
+    expect(batchRefused(new ApiError(503, "batch_disabled", "off"))).toBe(true);
+    for (const error of [new TypeError(), new ApiError(0, "network_error", ""), new ApiError(502, "gateway_error", ""), new ApiError(200, "invalid_response", ""), new ApiError(408, "timeout", "")]) {
+      expect(batchRefused(error)).toBe(false);
+    }
+  });
+
   const plan = planImport(readImportFile(JSON.stringify(Array.from({ length: 5 }, (_, index) => ({ title: `r${index}` }))), products), "products", "create", "k");
   const limits = { maxRequests: 2, maxBodyBytes: 1 << 20 };
+
+  it("uses the same unconfirmed boundary for the preview and the requests", async () => {
+    const larger = { ...limits, maxRequests: 5 };
+    expect(countChunks(plan.sizes, 0, larger, 2)).toBe(2);
+    const send = vi.fn().mockResolvedValue(undefined);
+    const result = await runImport(plan, 0, { limits: larger, unconfirmedEnd: 2, send, signal: new AbortController().signal, onProgress: () => {} });
+    expect(send.mock.calls.map(([chunk]) => chunk)).toEqual([plan.requests.slice(0, 2), plan.requests.slice(2)]);
+    expect(result).toEqual({ next: 5, stopped: false });
+  });
 
   it("sends chunk after chunk and reports the next row", async () => {
     const send = vi.fn().mockResolvedValue(undefined);

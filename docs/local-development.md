@@ -15,6 +15,8 @@ source .local/pgbase/environment
 docker compose -f deployments/local/docker-compose.yml stop
 ```
 
+The inbox shows the latest 100 messages. The browser calls `GET /messages?view=text` to show decoded subjects, plain-text bodies and complete confirmation links. Use `GET /messages` for the stored messages with their original mail headers and transfer encoding.
+
 Do not run two copies on the same ports. If a port is already occupied, stop the previous local process before restarting. The generated environment is a Bash source file and should only contain locally trusted settings. The `.local/` directory is ignored by Git.
 
 To change the admin UI, use `npm ci`, `npm run dev` in `ui/admin`; run `npm run build` to refresh the embedded production assets before rebuilding PgBase. The SDK and browser example are under `sdk/typescript` and `examples`. The CORS origin of the local example is `http://127.0.0.1:5173`.

@@ -23,6 +23,14 @@ const payloads = [
   '<svg><a href="javascript:alert(1)">untrusted</a></svg>',
 ];
 
+it("uses relation IDs when a stored expand field resembles expansion metadata", () => {
+  const record = { id: "r2", related: ["r1"], expand: { related: [{ id: "r1", body: "stored text" }] } };
+  const { container } = render(<table><tbody><tr>
+    <RecordCell field={relation} name="related" record={record} storedExpand collection="notes" catalog={[target]} settled={false} onPeek={vi.fn()} />
+  </tr></tbody></table>);
+  expect(container.textContent).toBe("r1");
+});
+
 describe("HTML summaries are text at every rendering boundary", () => {
   it.each(payloads)("renders editor cells and relation chips safely: %s", (payload) => {
     const { container } = render(<table><tbody><tr>

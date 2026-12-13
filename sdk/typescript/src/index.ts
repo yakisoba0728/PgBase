@@ -5,7 +5,7 @@ import { AuthStore } from "./auth-store.js";
 import { RealtimeService } from "./realtime.js";
 import { PgBaseError, MFAChallengeError } from "./types.js";
 import type { AuthCreationOptions, OAuthStartOptions, OAuthCompleteOptions, RecordScope, RecordsOptions } from "./types.js";
-import type { User, UserSession, GeoPoint, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordModifiers, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
+import type { User, UserSession, GeoPoint, RecordData, CollectionTypeMap, CollectionCreateInput, FilterParams, RecordPage, PocketBaseListOptions, PocketBasePage, RecordUpdateInput, RecordMutation, RecordResult, RecordMutationResult, RecordJSONResult, Query, RecordGetOptions, RecordWriteOptions, BatchOptions, RecordEvent, EventOptions, RealtimeSubscriptionOptions, RealtimeEvent, RealtimeCustomEvent, RealtimeSubscriptionEvent, RequestOptions, OAuthLaunchOptions, OAuthBrowserAdapter, BatchOperation, BatchUpsertOperation, BatchResult, BatchHTTPRequest, BatchMultipartRequest, BatchHTTPResult, BatchFilePart, FileInfo, MFAChallenge, AuthMethods, OAuthStart } from "./types.js";
 import { parseEventStream, canonicalDeliveryCursor, deliveryCursor, recordEvent, waitForReconnect, healthyStreamMs } from "./sse.js";
 
 export * from "./admin.js";
@@ -223,12 +223,17 @@ export class PgBaseClient<C extends CollectionTypeMap = Record<never, never>> {
   }
 
   /** The `requests` part is always sent before the file parts, as anonymous batches require. */
-  batchMultipart<T extends RecordData = RecordData>(requests: BatchHTTPRequest<T>[], files: Record<string,BatchFilePart>, options?: AbortSignal | { signal?: AbortSignal; scope?: RecordScope }): Promise<{ results: BatchHTTPResult<T>[] }> {
+  batchMultipart<T extends RecordData = RecordData>(requests: BatchMultipartRequest<T>[], files: Record<string,BatchFilePart>, options?: AbortSignal | { signal?: AbortSignal; scope?: RecordScope }): Promise<{ results: BatchHTTPResult<T>[] }> {
     const { signal, scope } = options && "aborted" in options ? { signal: options, scope: undefined } : options ?? {};
     const path = batchPath(scope);
-    const body=new FormData();body.append("requests",JSON.stringify({requests}));
-    for(const [key,file] of Object.entries(files)){if(key==="requests"||key===""||file.filename==="")throw new PgBaseError(0,"invalid_batch_file");body.append(key,file.blob,file.filename)}
-    return this.request(path,{method:"POST",body},signal);
+    const body = new FormData();
+    body.append("requests", JSON.stringify({ requests }));
+    for (const [key, file] of Object.entries(files)) {
+      const filename = uploadBasename(file.filename);
+      if (key === "requests" || key === "" || filename === "") throw new PgBaseError(0, "invalid_batch_file");
+      body.append(key, file.blob, filename);
+    }
+    return this.request(path, { method: "POST", body }, signal);
   }
 
   files(collection: string, recordID: string): Files {
@@ -380,7 +385,8 @@ export class PgBaseClient<C extends CollectionTypeMap = Record<never, never>> {
     if (this.auth.token && !url.pathname.startsWith("/api/v1/public/")) {
       headers.set("Authorization", `Bearer ${this.auth.token}`);
     }
-    if (init.body !== undefined && !(init.body instanceof FormData)) {
+    // Let fetch infer the media type and multipart boundary for non-string bodies.
+    if (typeof init.body === "string" && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
 
@@ -670,11 +676,11 @@ export class Records<T extends RecordData, I = RecordMutation<T>> {
   }
 
   /** Returns the response body. Use updateWithETag to detect an ID-only committed write. */
-  update(id: string, data: Partial<T> & RecordModifiers, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
+  update(id: string, data: RecordUpdateInput<I>, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<T> {
     return inAuthScope(this.client.auth, async () => (await this.updateWithETag(id, data, etag, options, signal)).record as T);
   }
 
-  updateWithETag(id: string, data: Partial<T> & RecordModifiers, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
+  updateWithETag(id: string, data: RecordUpdateInput<I>, etag: string, options?: RecordWriteOptions | AbortSignal, signal?: AbortSignal): Promise<RecordMutationResult<T>> {
     const [query, requestSignal] = recordGetArguments(options as RecordGetOptions | AbortSignal | undefined, signal);
     return this.mutationResponse(this.path(id, query), {
       method: "PATCH",
@@ -858,12 +864,15 @@ export class Files {
   async upload(field: string, file: Blob, filename: string, signal?: AbortSignal): Promise<FileInfo> {
     const generation = this.client.auth.generation;
     try {
-      const bytes = await file.arrayBuffer();
+      const basename = uploadBasename(filename);
+      if (basename === "") throw new PgBaseError(0, "invalid_file");
+      const bytes = await uploadStep(signal, () => file.arrayBuffer());
       assertAuthGeneration(this.client.auth, generation);
-      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const digest = await uploadStep(signal, () => crypto.subtle.digest("SHA-256", bytes));
       assertAuthGeneration(this.client.auth, generation);
+      if (signal?.aborted) throw uploadAbortReason(signal);
       const body = new FormData();
-      body.append("file", file, filename);
+      body.append("file", file, basename);
       const result = await this.client._request<FileInfo>(this.fieldPath(field), {
         method: "POST",
         headers: {
@@ -917,6 +926,31 @@ export class Files {
   private filePath(fileID: string): string {
     return `/api/v1/user/files/${encodeURIComponent(fileID)}`;
   }
+}
+
+// Strip paths before FormData serialization. MIME parsers can treat a backslash
+// before punctuation in a quoted filename as an escape.
+function uploadBasename(filename: string): string {
+  return filename.slice(Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\")) + 1);
+}
+
+// Neither Blob.arrayBuffer nor SubtleCrypto.digest accepts a signal. Stop waiting
+// on cancellation and never start the next step when the pending work finishes.
+async function uploadStep<T>(signal: AbortSignal | undefined, start: () => Promise<T>): Promise<T> {
+  if (!signal) return start();
+  if (signal.aborted) throw uploadAbortReason(signal);
+  let abort!: () => void;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      abort = () => reject(uploadAbortReason(signal));
+      signal.addEventListener("abort", abort, { once: true });
+      start().then(resolve, reject);
+    });
+  } finally { signal.removeEventListener("abort", abort); }
+}
+
+function uploadAbortReason(signal: AbortSignal): unknown {
+  return signal.reason === undefined ? new DOMException("aborted", "AbortError") : signal.reason;
 }
 
 function hex(bytes: Uint8Array): string {

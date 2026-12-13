@@ -210,10 +210,22 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Test Windows self-update, CLI, file handling and extensions
-        run: >-
-          go test -count=1
-          ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup
-          ./internal/config ./internal/publicsite ./internal/usermigrate ./internal/jsvm ./pgbase ./tools/devmail
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset PGBASE_TEST_ADMIN_URL
+          set +e
+          go test -json -count=1 \
+            ./internal/selfupdate ./internal/cli ./internal/durablefile ./internal/filestore ./internal/backup \
+            ./internal/config ./internal/publicsite ./internal/usermigrate ./internal/jsvm ./internal/jobs ./pgbase \
+            ./tools/devmail ./tools/testskip ./tests/testsupport |
+            go run ./tools/testskip -allowlist tests/go-test-skip-allowlist.tsv
+          pipeline_status=("${PIPESTATUS[@]}")
+          set -e
+          if (( pipeline_status[0] != 0 )); then
+            exit "${pipeline_status[0]}"
+          fi
+          exit "${pipeline_status[1]}"
 
   integration:
     name: PostgreSQL integration / ${{ matrix.postgres.version }}${{ matrix.postgres.shard && format(' / {0}', matrix.postgres.shard) || '' }}

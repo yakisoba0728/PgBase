@@ -518,3 +518,7 @@ progress.pane-progress {
 .record-import .job-progress {
   margin: 0;
 }
+
+.record-import .modal-actions {
+  flex-wrap: wrap;
+}

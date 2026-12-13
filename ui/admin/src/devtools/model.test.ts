@@ -28,6 +28,12 @@ const field = (name: string, id?: string) => ({ id, name, type: "text", required
 const doc = (names: string[]): SchemaDocument => ({ format: "pgbase.schema/v1", collections: names.map((name) => ({ name, userAccess: false, rules: null })), authCollections: [] });
 
 describe("pickCollections", () => {
+  it("exports an empty list without altering a server document with null collections", () => {
+    const empty = { ...doc([]), collections: null };
+    expect(pickCollections(empty, []).collections).toEqual([]);
+    expect(empty.collections).toBeNull();
+  });
+
   it("drops skipped collections and keeps the rest of the document", () => {
     const picked = pickCollections({ ...doc(["a", "b"]), deleteMissing: true }, ["a"]);
     expect(picked.collections.map((c) => c.name)).toEqual(["b"]);
@@ -40,6 +46,29 @@ describe("importSections", () => {
     { id: "c1", name: "tags", type: "base", fields: [{ ...field("label", "f1") }], indexes: [] },
     { id: "c2", name: "drafts", type: "base", fields: [{ ...field("body", "f2") }], indexes: [] },
   ] as unknown as Collection[];
+
+  it("combines scalar creation and subsequent relation and index changes in one section", () => {
+    const title = field("title");
+    const author = { ...field("author"), type: "relation" };
+    const preview = {
+      document: doc(["posts"]),
+      changes: [
+        { definition: { name: "posts", fields: [title] }, sql: ["CREATE TABLE posts"] },
+        { definition: { name: "posts", fields: [title, author], indexes: [{ name: "by_title" }] }, sql: ["CREATE INDEX by_title"] },
+      ],
+    } as unknown as SchemaImportPreview;
+    expect(importSections(preview, catalog)).toMatchObject([{
+      name: "posts",
+      items: [
+        { target: "collection", name: "posts" },
+        { target: "field", name: "title" },
+        { target: "field", name: "author", detail: "relation" },
+        { target: "index", name: "by_title" },
+      ],
+      sql: ["CREATE TABLE posts", "CREATE INDEX by_title"],
+      danger: false,
+    }]);
+  });
 
   it("marks a collection missing from the document as a destructive delete and a new field as an add", () => {
     const preview = {

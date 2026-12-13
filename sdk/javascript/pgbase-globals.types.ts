@@ -1,4 +1,4 @@
-// This file is compiled directly with pgbase.d.ts in CI/audits. It exercises
+// This file is compiled directly with pgbase-legacy.d.ts. It exercises
 // runtime globals that cannot be imported from the CommonJS pgbase module.
 export {}
 import pg = require("pgbase")
@@ -25,6 +25,21 @@ $app.runInTransaction((tx) => {
 })
 
 const bytes: Uint8Array = $os.readFile("fixture.bin")
+const assets = $os.dirFS($filepath.join($os.getwd(), "assets"))
+const entries: DirEntry[] = assets.readDir()
+const fileBytes: Uint8Array = assets.readFile("fixture.bin")
+const entryMode: pg.ExactNumber | undefined = entries[0]?.info().mode()
+const paths: string[] = [...assets.walk(), ...assets.walkDir("icons"), ...$filepath.glob("assets/*.txt"), ...$filepath.walkDir("assets")]
+const parts: [string, string] = $filepath.split($filepath.fromSlash("assets/fixture.bin"))
+const root = $os.openRoot("assets")
+root.fs().writeFile("output.bin", fileBytes)
+root.close()
+const rootedBytes: Uint8Array = $os.openInRoot("assets", "fixture.bin")
+// @ts-expect-error Directory reads return bytes, not a Base64 string.
+assets.readFile("fixture.bin").toUpperCase()
+// @ts-expect-error dirFS only exposes read and traversal operations.
+assets.writeFile("output.bin", bytes)
+void [entryMode, paths, parts, rootedBytes]
 const commandBytes: Uint8Array = $os.cmd("echo", "ok").output()
 const httpBody: pg.ExactNumber[] = $http.send({ url: "https://example.test" }).body
 const publicError: ApiError = new NotFoundError("missing", { id: "one" })

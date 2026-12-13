@@ -98,7 +98,9 @@ func writeTypeScriptCollection(out *bytes.Buffer, s shape) {
 
 	fmt.Fprintf(out, "\n/** Create input of collection `%s`. Omitted optional fields take their default or null. */\n", commentText(s.name))
 	var body bytes.Buffer
-	if s.textID {
+	if s.requireTextID {
+		body.WriteString("  /** Text record ID supplied by the caller. */\n  id: string;\n")
+	} else if s.textID {
 		body.WriteString("  /** Text record ID; omit it to let the server generate one. */\n  id?: string;\n")
 	}
 	for _, m := range s.members {
@@ -117,7 +119,7 @@ func writeTypeScriptRealm(out *bytes.Buffer, s shape) {
 		if !m.inRecord {
 			continue
 		}
-		writeTypeScriptMember(&body, m, true, m.recordOptional, false)
+		writeTypeScriptMember(&body, m, true, m.recordOptional, m.recordNullable)
 	}
 	writeTypeScriptObject(out, s.recordType, body.Bytes())
 
@@ -252,9 +254,7 @@ func memberComment(m member, profile bool) string {
 	default:
 		note = string(field.Type) + "."
 	}
-	if field.Hidden && !profile {
-		note += " Hidden: only administrators receive it."
-	}
+	note += m.visibilityNote(profile)
 	if help := commentText(field.Help); help != "" {
 		note += " " + help
 	}

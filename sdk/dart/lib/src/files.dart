@@ -1,8 +1,4 @@
-import 'dart:async';
 import 'dart:typed_data';
-
-import 'package:convert/convert.dart';
-import 'package:crypto/crypto.dart';
 
 import 'client.dart';
 import 'auth_scope.dart';
@@ -61,10 +57,10 @@ final class Files {
     UploadSource source, {
     CancellationToken? cancellation,
   }) async {
-    if (source.length < 0 || source.filename.isEmpty)
-      throw const PgBaseProtocolError('invalid_file_input');
     final scope = AuthScope(_client.auth);
-    final digest = await scope.run(() => _sha256(source, cancellation));
+    final digest = await scope.run(
+      () => multipartDigest(_client.transport, source, cancellation),
+    );
     final response = await scope.run(
       () => _client.transport.multipart(
         'POST',
@@ -164,59 +160,4 @@ FileInfo _fileInfo(JsonValue value) {
         ? (value['publicUrl'] as JsonString).value
         : null,
   );
-}
-
-Future<String> _sha256(
-  UploadSource source,
-  CancellationToken? cancellation,
-) async {
-  if (cancellation?.isCancelled ?? false) throw const PgBaseCancellation();
-  final sink = AccumulatorSink<Digest>();
-  final converter = sha256.startChunkedConversion(sink);
-  final result = Completer<String>();
-  late final StreamSubscription<List<int>> subscription;
-  StreamSubscription<void>? cancellationSubscription;
-
-  void finishError(Object error, [StackTrace? stackTrace]) {
-    if (result.isCompleted) return;
-    converter.close();
-    result.completeError(error, stackTrace);
-  }
-
-  void abort() {
-    if (result.isCompleted) return;
-    unawaited(subscription.cancel());
-    finishError(const PgBaseCancellation());
-  }
-
-  void sourceError(Object error, StackTrace stackTrace) {
-    unawaited(subscription.cancel());
-    finishError(error, stackTrace);
-  }
-
-  subscription = source.open().listen(
-    (chunk) {
-      if (cancellation?.isCancelled ?? false) {
-        abort();
-      } else {
-        converter.add(chunk);
-      }
-    },
-    onError: sourceError,
-    onDone: () {
-      if (result.isCompleted) return;
-      converter.close();
-      result.complete(sink.events.single.toString());
-    },
-  );
-  cancellationSubscription = cancellation?.whenCancelled.asStream().listen(
-    (_) => abort(),
-  );
-  if (cancellation?.isCancelled ?? false) abort();
-  try {
-    return await result.future;
-  } finally {
-    await cancellationSubscription?.cancel();
-    await subscription.cancel();
-  }
 }

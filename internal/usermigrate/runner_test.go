@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,19 @@ func TestManifestValidationAndAppliedRevision(t *testing.T) {
 		if err := validateManifest(manifest); err == nil {
 			t.Fatalf("invalid manifest accepted: %#v", manifest)
 		}
+	}
+}
+
+func writeMigrationTestModule(t *testing.T, directory, module string) {
+	t.Helper()
+	repository, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Preserve spaces in checkout paths, including Windows user profiles.
+	goMod := "module " + module + "\n\ngo 1.26.0\n\nrequire github.com/yakisoba0728/PgBase v0.0.0\nreplace github.com/yakisoba0728/PgBase => " + strconv.Quote(filepath.ToSlash(repository)) + "\n"
+	if err := os.WriteFile(filepath.Join(directory, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -71,14 +85,7 @@ func TestGenerateSnapshotSourceIsDeterministicAndBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	module := filepath.Dir(directory)
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	goMod := "module generated.snapshot.test\n\ngo 1.26.0\n\nrequire github.com/yakisoba0728/PgBase v0.0.0\nreplace github.com/yakisoba0728/PgBase => " + repository + "\n"
-	if err := os.WriteFile(filepath.Join(module, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeMigrationTestModule(t, module, "generated.snapshot.test")
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = module
 	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4")
@@ -155,14 +162,7 @@ func TestGenerateSameSecondDifferentNamesBuildTogether(t *testing.T) {
 		}
 	}
 	module := filepath.Dir(directory)
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	goMod := "module generated.test\n\ngo 1.26.0\n\nrequire github.com/yakisoba0728/PgBase v0.0.0\nreplace github.com/yakisoba0728/PgBase => " + repository + "\n"
-	if err := os.WriteFile(filepath.Join(module, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeMigrationTestModule(t, module, "generated.test")
 	command := exec.Command("go", "test", "-mod=mod", "./...")
 	command.Dir = module
 	command.Env = append(os.Environ(), "GOTOOLCHAIN=go1.27.4")

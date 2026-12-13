@@ -1,11 +1,55 @@
 import { afterEach, expect, it, vi } from "vitest";
 import * as http from "./http";
-import { replaceRecordFiles, uploadRecordFile } from "./records";
+import { deleteRecord, deleteRecordsBatch, importRequest, replaceRecordFiles, sendRecordBatch, uploadRecordFile } from "./records";
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   http.onCsrfRejected(async () => null, () => null);
 });
+
+it.each(["single", "batch", "filtered batch"])("does not replay a %s delete stopped during same-session recovery", async (kind) => {
+  const stop = new AbortController();
+  const renew = vi.fn(async () => { stop.abort(); return "a"; });
+  http.onCsrfRejected(renew, () => "a");
+  const fetchMock = vi.fn().mockResolvedValueOnce(new Response('{"error":{"code":"csrf_rejected"}}', { status: 403 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const pending = kind === "single"
+    ? deleteRecord("notes", "r1", { retrySignal: stop.signal })
+    : deleteRecordsBatch("notes", ["r1", "r2"], kind === "filtered batch" ? "published = true" : undefined, stop.signal);
+  await expect(pending).rejects.toMatchObject({ status: 403, code: "csrf_rejected" });
+  expect(renew).toHaveBeenCalledTimes(1);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0][1].signal).toBeUndefined();
+});
+
+it("accepts both deletion envelopes and treats unexpected writes as unconfirmed", async () => {
+  const send = vi.spyOn(http, "request");
+  send.mockResolvedValueOnce({ results: [{ eventId: "a", status: 204 }] });
+  await deleteRecordsBatch("notes", ["r1"]);
+  send.mockResolvedValueOnce({ results: [{ eventId: "b" }] });
+  await deleteRecordsBatch("notes", ["r1"], "active = true");
+  send.mockResolvedValueOnce({ results: [{ eventId: "c", record: { id: "r1" } }] });
+  await expect(deleteRecordsBatch("notes", ["r1"], "active = true")).rejects.toMatchObject({ code: "invalid_response" });
+  send.mockResolvedValueOnce({ results: [{ eventId: "d", status: 201 }, { eventId: "e", status: 200 }] });
+  await expect(deleteRecordsBatch("notes", ["r1", "r2"])).rejects.toMatchObject({ code: "invalid_response" });
+});
+
+it("matches each import result to its method and original id in request order", async () => {
+  const requests = [
+    importRequest("notes", { id: "a+b" }, "upsert"),
+    importRequest("notes", { id: "r2" }, "create", "key"),
+  ];
+  const put = { eventId: "a", status: 200, body: { id: "a+b" } };
+  const post = { eventId: "b", status: 201, body: { id: "r2" } };
+  const send = vi.spyOn(http, "request").mockResolvedValueOnce({ results: [put, post] });
+  await sendRecordBatch(requests);
+  for (const results of [[], [put], [post, put], [put, { ...post, body: { id: "other" } }], [put, null]]) {
+    send.mockResolvedValueOnce({ results });
+    await expect(sendRecordBatch(requests)).rejects.toMatchObject({ code: "invalid_response" });
+  }
+});
+
 it("replaces a required attachment with one conditional atomic multipart PATCH", async () => {
   const upload = vi.spyOn(http, "upload").mockResolvedValue({ results: [{ body: { id: "CaseSensitive" }, etag: '"next"' }] });
   const file = new File(["new"], "new.txt");

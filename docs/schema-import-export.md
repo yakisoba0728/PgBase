@@ -38,6 +38,10 @@ pgbase schema types --lang ts --schema pgbase-schema.json     # from an export, 
 
 Without `--out` the declarations go to standard output; `--out` writes the file and prints its path. `--schema FILE` (or `-` for standard input) reads an exported document instead of connecting, which suits CI checks that regenerate the file and fail on a diff. Without `--schema` the command needs the usual database configuration (`PGBASE_DATABASE_URL` and the rest of the server environment). An unknown language, an unreadable document or an unsupported field type exits with status 2.
 
+The CLI accepts a single UTF-8 JSON document with or without a leading byte order mark, including files with Windows line endings. Use different files for `--schema` and `--out`. An explicitly empty file argument is an error. Use `-` for standard input or output. Never redirect output over the input with `>`. The shell can truncate the file before PgBase starts.
+
+For a regular file, `--out` writes and syncs a temporary file in the destination directory before replacing the previous output. A failed write leaves the previous file intact. The directory must be writable. On Windows, close any program that locks the destination and avoid redirecting standard output to the same file as `--out`.
+
 `GET /api/admin/schema/types?lang=ts|dart` returns the same output to an administrator as a download (`lang` defaults to `ts`; any other value answers 400 `invalid_request` with `details.lang: ["unsupported"]`). The export tab of the Schema transfer page has TypeScript and Dart download buttons. They always cover the whole schema, including collections unticked in the export picker. The TypeScript administrator SDK exposes the endpoint as `schemaTypes("ts" | "dart")`.
 
 Output is deterministic: collections and realms are sorted by name, fields keep their declared order, and no timestamp is embedded, so the same schema always produces the same bytes. Each collection or view gets a record type, each collection (not view) a create input type, and each auth realm a profile and profile input type. Type names are the PascalCase name plus `Record`, `Create`, `Profile` or `ProfileInput`; when two names collapse to the same identifier (`post_stats` and `post__stats`), the later one in name order gets a numeric suffix.
@@ -48,27 +52,30 @@ Field types follow the wire format, not the PostgreSQL column type:
 | --- | --- | --- |
 | `text`, `editor`, `uuid`, `password` | `string` / `String` | `text` with `allowedValues` is a string literal union in TypeScript |
 | `jsonb` with `allowedValues` | `Array<"a" \| "b">` / `List<String>` | |
-| `jsonb` | `unknown` / `JsonValue` | |
+| `jsonb` | `unknown` / `JsonValue` | A required JSONB value may contain JSON `null`. Dart preserves it as `JsonNull`. |
 | `integer` | `number` / `int` | |
 | `bigint` | `string` / `BigInt` | decimal string in records |
 | `numeric` | `string` / `ExactDecimal` | exact decimal string in records |
 | `boolean` | `boolean` / `bool` | |
 | `timestamptz`, `autodate` | `string` / `DateTime` | RFC 3339 |
 | `geoPoint` | `PgBaseGeoPoint` (`{lon, lat}`) | |
-| `relation` single / multiple | `string` / `string[]` | record IDs; a multiple relation is never null |
+| `relation` single | `string \| null` / `String?` | The server returns `null` when the related record is unavailable to the caller, even for a required relation. |
+| `relation` multiple | `string[]` / `List<String>` | An array of visible record IDs, possibly empty. |
 | `file` | not in the record body | read attachments through the files API |
 
-A field that is not `required` is `T | null` in a record; a `hidden` field is optional because only administrators receive it. Create inputs omit `autodate` and `file` fields; a field is optional on create when it is not required, has a default, or is a text field with an `autogeneratePattern`. A non-required field also accepts `null` on create to store no value, except `editor`, `geoPoint`, `jsonb` with `allowedValues` and multiple relation fields (and single relations with `minSelect`): the server rejects `null` for those with 422, so their create type is optional but not nullable. Leave them out instead. Collections with text record IDs accept an optional `id` on create. Auth realm profiles are different: numbers are exact JSON numbers rather than strings, unset attributes are absent rather than null, file fields are arrays of attachment IDs, and password attributes appear only in the input type.
+Most fields that are not `required` are `T | null` in a record. A `hidden` field is optional because only administrators receive it. Create inputs omit `autodate` and `file` fields. A field is optional on create when it is not required, has a default, or is a text field with an `autogeneratePattern`. A non-required field also accepts `null` on create to store no value, except `editor`, `geoPoint`, `jsonb` with `allowedValues`, multiple relations and single relations with a positive `minSelect`. Leave those fields out to avoid a 422 response. For text record IDs, supply `id` unless the collection generates one.
+
+In auth realm profiles, numbers are exact JSON numbers, unset attributes are absent, file fields are arrays of attachment IDs, and password attributes appear only in the input type. A single relation in a profile can return `null` under the same visibility rules as a record. Required relations still require an ID on creation.
 
 ## Record data
 
 Schema import and export move collection definitions only. To move the records of one collection, use the administrator records view. **Export** writes a JSON array of records with exact values: ids, `bigint` and `numeric` values are strings, and JSONB numbers keep every digit. **Import** reads that same file back into a collection. No full-database backup restore is needed.
 
-Import checks the whole file in the browser before sending anything. Every row must be an object. A row's `id` must be a UUID, or fit the collection's text id policy lengths, and must not repeat. Every other key must be a field of the collection, and its value must have the JSON type the server accepts. Problems are listed by row and field, and the import stays disabled until the file is fixed.
+The importer accepts UTF-8, UTF-16LE and UTF-16BE. UTF-16 files must start with a byte order mark. The browser rejects undecodable bytes and checks the whole file before sending anything. Every row must be an object. UUIDs are compared in lowercase. Text IDs are case-sensitive and must satisfy the collection's length limits and naming rules. Supply an ID on every row if the collection cannot generate one. Duplicate IDs, unknown fields and incompatible value types are listed by row and field. The server checks custom ID patterns when it processes the batch.
 
 These keys are left out of every request and listed in the preview:
 
-- `created_at`, `updated_at` and `expand`: the server sets or computes them.
+- The server sets `created_at` and `updated_at` and computes relation expansions. A legacy collection with a stored field named `expand` keeps that field.
 - `autodate` fields: they are read-only.
 - Password fields: an export holds only an empty placeholder, so auth records whose password is required are refused.
 - File fields: version 1 does not import attachments. Upload them again after the import.
@@ -77,14 +84,18 @@ Relations are written as the raw ids in the file, so the target records must alr
 
 There are two modes:
 
-- **Create** sends `POST /api/v1/collections/{name}/records` per row and keeps the row's id when it has one. Every create carries an `Idempotency-Key` derived from the loaded file and the row number. Sending a chunk again after a lost response therefore replays it instead of creating duplicates. An id that already exists refuses its chunk with `409 record_id_conflict`.
+- **Create** sends `POST /api/v1/collections/{name}/records` per row and keeps the row's id when it has one. Every create carries an `Idempotency-Key` made from a random prefix for this open dialog and the row number. The server keeps each successful result for 24 hours. An id that already exists refuses its chunk with `409 record_id_conflict`.
 - **Upsert by id** sends `PUT /api/v1/collections/{name}/records/{id}`. When the id exists, PgBase updates that record with the fields in the file. Otherwise it creates the record with that id. Every row needs an id.
 
 Rows go through the administrator batch endpoint (`POST /api/v1/collections/batch?fields=id`, generic `requests` envelope). Chunks are sized by the runtime `batch.maxRequests` setting and by the JSON batch body cap, which is the smaller of `batch.maxBodyBytes` and 48 MiB plus 4 KiB (a larger `batch.maxBodyBytes` applies only to multipart batches). Import needs Batch turned on. Each chunk commits or rolls back as a whole, and the import stops at the first refused chunk. Every row before that chunk is saved and no row after it is sent.
 
-The report shows the chunk's row range, the error code and any per-field codes. The server does not say which row in a chunk failed. From the report you can do one of two things:
+Choose the mode and **Start at row** before starting. They stay fixed for the current run. The report shows the chunk's row range, the error code and any per-field codes. The server does not say which row in a chunk failed. When the server confirms it refused the batch, you can take either action.
 
-- Fix the file and import again from the chunk's first row. The **Start at row** field is set to that row, and it also works after a reload.
+- Fix the file, open it again and set **Start at row** to the first refused row.
 - Skip the chunk and continue. **Download skipped rows** then saves the skipped rows in export format, so you can fix them and import them later.
+
+If the response was lost, the batch may already have committed. The dialog keeps the affected rows separate and prevents skipping them. For **Create**, retry within 24 hours in the same dialog to reuse the original request keys. After that window, the dialog blocks retries of unconfirmed creates. Check which rows were saved before opening the file again. Reopening generates fresh keys and can duplicate records. For **Upsert by id**, check the records first because retrying updates already saved rows.
+
+If the server's batch limits change, choose **Refresh batch limits**. Retrying a smaller batch keeps the remaining unconfirmed rows in the report. Rows already saved are excluded from the new size check.
 
 **Stop** lets the chunk in flight finish and then reports the row to resume from. After an import, the collection's record lists reload. Files of up to 64 MiB are accepted, the most an export writes. There is no CLI or SDK helper for record import. A script can follow the same batch contract (see [Public API](public-api.md)).

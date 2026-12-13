@@ -73,7 +73,7 @@ func TestSchemaTypesGeneratesFromTheLiveSchema(t *testing.T) {
 		t.Fatalf("CLI output differs from the exported document's types:\n%s", stdout.String())
 	}
 	for _, fragment := range []string{
-		"export type ArticlesRecord = {", "  price: string | null;\n", "  views: string | null;\n", "  author: string;\n",
+		"export type ArticlesRecord = {", "  price: string | null;\n", "  views: string | null;\n", "  author: string | null;\n", "  author: string;\n",
 		"  articles: { record: ArticlesRecord; create: ArticlesCreate };\n", "  authors: { record: AuthorsRecord; create: AuthorsCreate };\n",
 	} {
 		if !strings.Contains(stdout.String(), fragment) {

@@ -6,7 +6,7 @@ import { ApiError, captureSessionScope } from "../api/http";
 import { sendRecordBatch, type RecordData } from "../api/records";
 import { downloadBlob } from "../app/download";
 import { formatBytes } from "../app/format";
-import { errorText } from "../app/queries";
+import { errorText, markStale } from "../app/queries";
 import { Button, FileButton } from "../components/Button";
 import { TaskDialog } from "../components/Dialog";
 import { Notice } from "../components/Feedback";
@@ -17,7 +17,9 @@ import { hasMessage, useT, type MessageKey, type Translate } from "../i18n";
 import { settingsQuery } from "../system/queries";
 import { RecordExport } from "./bulk";
 import {
+  batchRefused,
   countChunks,
+  decodeImportFile,
   importFileLimit,
   importLimits,
   planImport,
@@ -38,6 +40,7 @@ const problemKeys: Record<ImportProblemCode, MessageKey> = {
   empty: "records.importProblem.empty",
   not_object: "records.importProblem.not_object",
   invalid_id: "records.importProblem.invalid_id",
+  id_required: "records.importProblem.id_required",
   duplicate_id: "records.importProblem.duplicate_id",
   unknown_field: "records.importProblem.unknown_field",
   type_mismatch: "records.importProblem.type_mismatch",
@@ -91,7 +94,7 @@ export function RecordImportDialog({ collection, disabled }: { collection: Colle
     }
     setBusy(true);
     try {
-      const file = readImportFile(await picked.text(), collection);
+      const file = readImportFile(decodeImportFile(new Uint8Array(await picked.arrayBuffer())), collection);
       setLoaded({ name: picked.name, file, key: importKey() });
     } catch {
       toast(t("records.importUnreadable"), "danger");
@@ -114,15 +117,20 @@ export function RecordImportDialog({ collection, disabled }: { collection: Colle
 
 interface RunState {
   state: "running" | "failed" | "attention" | "done";
-  /** The first row not yet saved. */
+  /** The next row to process. */
   next: number;
   error?: string;
 }
 
-/** A row in the report: a refused chunk, and whether the operator chose to skip it. */
+/** A row in the report: a failed request, and whether the operator chose to skip it. */
 interface Report extends ImportFailure {
   skipped: boolean;
+  unconfirmed: boolean;
+  firstSentAt: number;
 }
+
+// Matches the create receipt lifetime in internal/recordops/idempotency.go.
+const receiptLifetime = 24 * 60 * 60 * 1000;
 
 function ImportPanel({ collection, loaded, running, onClose }: { collection: Collection; loaded: Loaded; running: { current: boolean }; onClose: () => void }) {
   const t = useT();
@@ -134,6 +142,7 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
   const [start, setStart] = useState("1");
   const [run, setRun] = useState<RunState | null>(null);
   const [report, setReportState] = useState<Report[]>([]);
+  const [replayExpired, setReplayExpired] = useState(false);
   // A run started right after a skip must see that skip, not the report of the render that started it.
   const reportNow = useRef<Report[]>([]);
   const setReport = (next: Report[]) => {
@@ -142,6 +151,10 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
   };
   // Rows saved by every run of this dialog, for the closing toast.
   const savedRows = useRef(0);
+  // Only confirmed writes advance the beginning of a batch whose response was lost.
+  const lastReport = report.at(-1);
+  const pending = lastReport?.unconfirmed ? lastReport : undefined;
+  const unconfirmedEnd = pending?.to ?? 0;
   const abort = useRef<AbortController | null>(null);
   const left = useRef(false);
   useEffect(() => {
@@ -152,39 +165,79 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
     };
   }, []);
 
-  const batch = settings.data?.batch;
+  // A refetch keeps the old data in the cache, even on error. Do not preview or send with those limits.
+  const batch = settings.isSuccess && settings.fetchStatus === "idle" ? settings.data.batch : undefined;
   // A JSON batch is capped below batch.maxBodyBytes (which sizes multipart bodies), so chunks use the smaller cap.
-  const limits = batch ? importLimits(batch) : undefined;
+  const limits = useMemo(() => batch ? importLimits(batch) : undefined, [batch]);
   const plan = useMemo(() => (file.problemCount === 0 ? planImport(file, collection.name, mode, loaded.key) : null), [file, collection.name, mode, loaded.key]);
-  const extra = plan && limits ? planProblems(file, plan, mode, limits) : { problems: [], count: 0 };
-  const problems = [...file.problems, ...extra.problems];
-  const problemCount = file.problemCount + extra.count;
   const startRow = Number(start);
   const startValid = Number.isInteger(startRow) && startRow >= 1 && startRow <= total;
+  const first = run?.state === "done" ? total : startValid ? startRow - 1 : 0;
+  const extra = useMemo(() => plan && limits ? planProblems(file, plan, mode, limits, first) : { problems: [], count: 0 }, [file, plan, mode, limits, first]);
+  const problems = [...file.problems, ...extra.problems];
+  const problemCount = file.problemCount + extra.count;
   const isRunning = run?.state === "running";
   running.current = isRunning;
-  const ready = plan !== null && limits !== undefined && batch?.enabled === true && problemCount === 0 && startValid && !isRunning;
+  // planProblems reports in file order, even when the preview is capped. A later oversized row
+  // must not prevent us from settling a request whose response was lost.
+  const firstProblem = extra.problems[0];
+  const oversized = firstProblem?.code === "row_too_large";
+  const replayOnly = pending !== undefined && !replayExpired && oversized && (firstProblem.row ?? -1) >= pending.to;
+  const canBegin = (from: number) => {
+    if (!plan || !limits || !batch?.enabled || isRunning) return false;
+    if (!Number.isInteger(from) || from < 0 || from >= total) return false;
+    if (pending && (from !== pending.from || replayExpired)) return false;
+    if (from === first) return problemCount === 0 || replayOnly;
+    // A skip starts after the refused chunk. Recheck that suffix when the full retry would fail.
+    return (from > first && problemCount === 0) || planProblems(file, plan, mode, limits, from).count === 0;
+  };
+  const ready = startValid && canBegin(first);
   const skippedRows = report.filter((entry) => entry.skipped);
   const skippedCount = skippedRows.reduce((sum, entry) => sum + entry.to - entry.from, 0);
 
-  /** Lists start over (the import's rows can land anywhere in their order); open records and their files reload. */
+  /** An ETag change remounts the editor. Only its own explicit reload can preserve unsaved edits. */
   const refresh = () => {
+    void markStale(queryClient);
     void queryClient.resetQueries({ queryKey: ["records", collection.name, "list"] });
-    void queryClient.invalidateQueries({ queryKey: ["records", collection.name], predicate: (query) => query.queryKey[2] !== "list" });
+    void queryClient.invalidateQueries({
+      queryKey: ["records", collection.name],
+      predicate: (query) => query.queryKey[2] !== "list" && query.queryKey[2] !== "one",
+    });
   };
 
   const begin = async (from: number) => {
-    if (!plan || !limits || isRunning) return;
+    if (!plan || !limits || !canBegin(from) || running.current) return;
     const scope = captureSessionScope();
     const controller = new AbortController();
     abort.current = controller;
     running.current = true;
     setRun({ state: "running", next: from });
+    const skipped = reportNow.current.filter((entry) => entry.skipped);
+    const remaining = (next: number) => pending && next < pending.to ? { ...pending, from: next } : undefined;
+    let at = from;
+    let firstSentAt = 0;
+    const expired = new Error("Import receipt expired");
     const outcome = await runImport(plan, from, {
       limits,
+      unconfirmedEnd,
       signal: controller.signal,
-      send: (requests) => scope.run(() => sendRecordBatch(requests)),
-      onProgress: (next) => setRun((current) => (current ? { ...current, next } : current)),
+      send: (requests) => {
+        const now = Date.now();
+        firstSentAt = pending && at < pending.to ? pending.firstSentAt : now;
+        // Recheck every split retry, including after a suspended tab resumes.
+        if (mode === "create" && now - firstSentAt >= receiptLifetime) throw expired;
+        return scope.run(() => sendRecordBatch(requests));
+      },
+      onProgress: (next) => {
+        at = next;
+        if (reportNow.current.at(-1)?.skipped === false) {
+          const rest = remaining(next);
+          setReport(rest ? [...skipped, rest] : skipped);
+        }
+        // runImport checks the signal before sending each subsequent chunk.
+        if (replayOnly && next === unconfirmedEnd) controller.abort();
+        setRun((current) => (current ? { ...current, next } : current));
+      },
     });
     running.current = false;
     // A replaced session's caches are not this run's to touch.
@@ -192,50 +245,76 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
       if (!left.current) onClose();
       return;
     }
-    if (outcome.next > from) refresh();
+    if (outcome.next > from || (outcome.failure && !batchRefused(outcome.failure.error))) refresh();
     setStart(String(Math.min(outcome.next + 1, total)));
     savedRows.current += outcome.next - from;
+    const rest = remaining(outcome.next);
+    const notifyAway = (detail?: string) => {
+      const summary = [
+        savedRows.current > 0 && t("records.imported", { count: savedRows.current }),
+        skipped.length > 0 && t("records.importSkippedRanges", { ranges: skipped.map((entry) => `${entry.from + 1}–${entry.to}`).join(", ") }),
+        detail,
+      ].filter(Boolean).join(" ");
+      const message = t(detail ? "records.importAway" : "records.importAwayDone", { name: collection.name, summary });
+      toast(message, detail || skipped.length > 0 ? "danger" : "success");
+    };
     if (outcome.failure) {
       const failure = outcome.failure;
-      // A retried chunk refused again replaces its earlier entry instead of repeating it.
-      const last = reportNow.current.at(-1);
-      const earlier = last && !last.skipped && last.from === failure.from && last.to === failure.to ? reportNow.current.slice(0, -1) : reportNow.current;
-      setReport([...earlier, { ...failure, skipped: false }]);
-      const error = failureText(t, failure.error);
-      if (left.current) toast(`${t("records.importFailedRows", { from: failure.from + 1, to: failure.to })} ${error}`, "danger");
+      // A refused smaller retry cannot settle the original commit, even for its own rows.
+      const entry = rest ?? { ...failure, firstSentAt, skipped: false, unconfirmed: !batchRefused(failure.error) };
+      setReport([...skipped, entry]);
+      if (failure.error === expired) setReplayExpired(true);
+      const error = failure.error === expired ? t("records.importExpired") : failureText(t, failure.error);
+      if (left.current) notifyAway(`${t(entry.unconfirmed ? "records.importUnknown" : "records.importFailedRows", { from: entry.from + 1, to: entry.to })} ${error}`);
       setRun({ state: "failed", next: outcome.next, error });
       return;
     }
+    setReport(rest ? [...skipped, rest] : skipped);
     if (outcome.stopped) {
-      if (left.current) toast(t("records.importStopped", { next: outcome.next + 1 }), "danger");
+      if (left.current) notifyAway(rest ? t("records.importUnknown", { from: rest.from + 1, to: rest.to }) : t("records.importStopped", { next: outcome.next + 1 }));
       setRun({ state: "attention", next: outcome.next });
       return;
     }
-    if (!reportNow.current.some((entry) => entry.skipped)) {
+    if (left.current) {
+      notifyAway();
+      return;
+    }
+    if (skipped.length === 0) {
       toast(t("records.imported", { count: savedRows.current }));
-      if (!left.current) onClose();
+      onClose();
       return;
     }
     setRun({ state: "done", next: outcome.next });
   };
 
+  const failedOpen = run?.state === "failed" ? lastReport : undefined;
+  const canSkip = failedOpen && !failedOpen.skipped && !pending && (failedOpen.to === total || canBegin(failedOpen.to));
+
   /** Gives up on the refused chunk (its rows go to the skipped file) and carries on after it. */
   const skipFailed = () => {
-    const last = report.at(-1);
-    if (!last || last.skipped || run?.state !== "failed") return;
+    const last = failedOpen;
+    if (!last || !canSkip || running.current) return;
+    setStart(String(Math.min(last.to + 1, total)));
     setReport(report.map((entry) => (entry === last ? { ...entry, skipped: true } : entry)));
     if (last.to < total) void begin(last.to);
     else setRun({ state: "done", next: total });
   };
 
   const downloadSkipped = () => {
-    const out = new RecordExport();
-    out.append(skippedRows.flatMap((entry) => file.source.slice(entry.from, entry.to)) as RecordData[]);
+    const out = RecordExport.forCollection(collection);
+    if (!out.append(skippedRows.flatMap((entry) => file.source.slice(entry.from, entry.to)) as RecordData[])) {
+      toast(t("records.importSkippedTooLarge", { limit: formatBytes(importFileLimit) }), "danger");
+      return;
+    }
     downloadBlob(`${collection.name}-skipped.json`, out.blob());
   };
 
-  const failedOpen = run?.state === "failed" ? report.at(-1) : undefined;
-  const chunks = plan && limits && startValid ? countChunks(plan.sizes, startRow - 1, limits) : 0;
+  const reportTitle = t(pending ? "records.importCheck" : "records.importReport");
+  const reportHint = pending ? t(mode === "create" ? "records.importCheckCreate" : "records.importCheckUpsert") : t("records.importReportHint");
+  const problemTitle = replayOnly ? t("records.importReplayOnly", { from: pending.from + 1, to: pending.to })
+    : oversized ? t("records.importLimitProblems") : t("records.importProblems", { count: problemCount });
+  const chunks = useMemo(() => plan && limits && startValid && problemCount === 0
+    ? countChunks(plan.sizes, first, limits, unconfirmedEnd) : 0, [plan, limits, startValid, problemCount, first, unconfirmedEnd]);
   const skippedFields = [
     file.skipped.system.length > 0 && t("records.importSkipSystem", { fields: file.skipped.system.join(", ") }),
     file.skipped.generated.length > 0 && t("records.importSkipGenerated", { fields: file.skipped.generated.join(", ") }),
@@ -253,7 +332,7 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
         </ul>
       )}
       {problemCount > 0 && (
-        <Notice tone="danger" title={t("records.importProblems", { count: problemCount })}>
+        <Notice tone="danger" title={problemTitle}>
           <ul className="record-import-list">
             {problems.slice(0, problemsShown).map((problem, index) => <li key={index}>{problemText(t, problem, collection, limits)}</li>)}
           </ul>
@@ -264,13 +343,18 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
       {batch && !batch.enabled && <Notice tone="danger">{t("records.importBatchDisabled")}</Notice>}
       {file.problemCount === 0 && (
         <div className="form">
-          <Field kind="select" label={t("records.importMode")} value={mode} disabled={isRunning} onChange={(event) => setMode(event.target.value as ImportMode)}
+          <Field kind="select" label={t("records.importMode")} value={mode} disabled={run !== null} onChange={(event) => setMode(event.target.value as ImportMode)}
             hint={mode === "create" ? t("records.importModeCreateHint") : t("records.importModeUpsertHint")}
             options={[{ value: "create", label: t("records.importModeCreate") }, { value: "upsert", label: t("records.importModeUpsert") }]} />
-          <Field label={t("records.importStart")} type="number" inputMode="numeric" min={1} max={total} mono value={start} disabled={isRunning}
+          <Field label={t("records.importStart")} type="number" inputMode="numeric" min={1} max={total} mono value={start} disabled={run !== null}
             onChange={(event) => setStart(event.target.value)}
             error={startValid ? undefined : t("records.importStartInvalid", { total })}
-            hint={limits && startValid ? t("records.importChunks", { chunks, max: limits.maxRequests, bytes: formatBytes(limits.maxBodyBytes) }) : undefined} />
+            hint={limits && chunks > 0 ? t("records.importChunks", { chunks, max: limits.maxRequests, bytes: formatBytes(limits.maxBodyBytes) }) : undefined} />
+          {run?.state !== "done" && (
+            <Button size="sm" variant="transparent" disabled={isRunning} loading={settings.isFetching} onClick={() => void settings.refetch()}>
+              {t("records.importRefreshLimits")}
+            </Button>
+          )}
         </div>
       )}
       {run && (
@@ -278,7 +362,7 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
           title={t("records.importTask")}
           state={run.state === "done" ? "attention" : run.state}
           detail={
-            run.state === "failed" && failedOpen ? t("records.importFailedRows", { from: failedOpen.from + 1, to: failedOpen.to })
+            run.state === "failed" && failedOpen ? t(pending ? "records.importUnknown" : "records.importFailedRows", { from: failedOpen.from + 1, to: failedOpen.to })
               : run.state === "attention" ? t("records.importStopped", { next: run.next + 1 })
                 : run.state === "done" ? t("records.importDoneSkipped", { count: skippedCount })
                   : t("records.importProgress", { done: run.next, total })
@@ -289,9 +373,10 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
         />
       )}
       {report.length > 0 && (
-        <section aria-label={t("records.importReport")}>
-          <h3 className="record-import-heading">{t("records.importReport")}</h3>
-          <p className="txt-hint">{t("records.importReportHint")}</p>
+        <section aria-label={reportTitle}>
+          <h3 className="record-import-heading">{reportTitle}</h3>
+          {pending && !failedOpen && <p>{t("records.importUnknown", { from: pending.from + 1, to: pending.to })}</p>}
+          {!replayExpired && <p className="txt-hint">{reportHint}</p>}
           <ul className="record-import-list">
             {report.map((entry, index) => (
               <li key={index}>
@@ -308,10 +393,11 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
         ) : (
           <Button variant="secondary" onClick={onClose}>{t(run ? "common.close" : "common.cancel")}</Button>
         )}
-        {failedOpen && !isRunning && <Button variant="secondary" onClick={skipFailed}>{t("records.importSkip", { from: failedOpen.from + 1, to: failedOpen.to })}</Button>}
+        {failedOpen && !pending && <Button variant="secondary" disabled={!canSkip} onClick={skipFailed}>{t("records.importSkip", { from: failedOpen.from + 1, to: failedOpen.to })}</Button>}
         {run?.state !== "done" && (
           <Button disabled={!ready} loading={isRunning} onClick={() => void begin(startRow - 1)}>
-            {startRow > 1 && startValid ? t("records.importResume", { row: startRow }) : t("records.importStartButton", { count: total })}
+            {replayOnly ? t("records.importRetryRange", { from: pending.from + 1, to: pending.to })
+              : startRow > 1 && startValid ? t("records.importResume", { row: startRow }) : t("records.importStartButton", { count: total })}
           </Button>
         )}
       </div>
