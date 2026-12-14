@@ -1,12 +1,16 @@
 package publicsite
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/yakisoba0728/PgBase/tests/testsupport"
@@ -182,6 +186,9 @@ func TestHandlerNeverServesOutsideFileWhileSymlinkIsReplaced(t *testing.T) {
 				return
 			}
 			if err := os.Rename(temporary, link); err != nil {
+				if windowsReplaceBlocked(err) {
+					continue
+				}
 				t.Errorf("replace symlink: %v", err)
 				return
 			}
@@ -203,6 +210,15 @@ func TestHandlerNeverServesOutsideFileWhileSymlinkIsReplaced(t *testing.T) {
 	}
 	close(done)
 	swaps.Wait()
+}
+
+// windowsReplaceBlocked reports whether Windows refused to rename over the
+// link because a request still held it open, which it does without
+// FILE_SHARE_DELETE while resolving the link. That swap is skipped; the
+// handler maps the matching open error on its side to 404.
+func windowsReplaceBlocked(err error) bool {
+	const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+	return runtime.GOOS == "windows" && (errors.Is(err, fs.ErrPermission) || errors.Is(err, sharingViolation))
 }
 
 func TestHandlerRequiresAbsoluteExistingDirectory(t *testing.T) {
