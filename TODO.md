@@ -1,5 +1,7 @@
 # pgBase 구현 현황 / TODO
 
+2026-12-14 최신 결과: [PR #243](https://github.com/yakisoba0728/PgBase/pull/243)(Windows 호환성·중단 작업 복구, 2026-12-13)에 이어 Dependabot #231–#242 묶음 [PR #244](https://github.com/yakisoba0728/PgBase/pull/244), Windows symlink test 수정 [PR #245](https://github.com/yakisoba0728/PgBase/pull/245), 이미지의 libzstd1·glibc 보안 패치 [PR #246](https://github.com/yakisoba0728/PgBase/pull/246)을 rebase 병합해 main이 `6f0735c7`(schema 75)이 됐다. 2026-11-30부터 주간 Security 실행의 이미지 scan이 libzstd1 CVE-2026-124851(HIGH)로 실패하고 있었고(PR·push 실행은 이미지 scan을 건너뛰어 드러나지 않음), #246 작업 중 glibc CVE-2026-136270(HIGH)이 추가로 나와 둘 다 Debian 수정판으로 고정했다. 같은 commit으로 [v0.6.0](https://github.com/yakisoba0728/PgBase/releases/tag/v0.6.0)을 게시했다([release run 49296856576](https://github.com/yakisoba0728/PgBase/actions/runs/49296856576), image `sha256:da245b21bcf414bc94d20c1df6b3d91608344abf6c07b1d25aae24c0aa378148`을 `v0.6.0`·`latest`로 승격, 자산 8개 첨부). 첫 시도에서 PostgreSQL 18.3의 `TestAdministratorTOTPConcurrentLoginsConsumeOneCounter`가 실패해 실패 job만 재실행(attempt 2)해 통과했다. 병합된 원격 branch 44개를 지우고 저장소의 병합 후 branch 자동 삭제를 켰다. 운영은 schema 72 그대로다.
+
 2026-11-29 (2차) 최신 결과: 코드베이스 전체 감사(11개 영역, 에이전트 감사 뒤 발견마다 독립 반박 검증)에서 75건 중 73건이 확인됐다. #229(Dependabot #222–#228 묶음, main `6b5dc5e9`)를 rebase 병합한 뒤, 확인된 수정·소유자 결정 항목(#26 compat 필터 all-match, #52 Dokploy build provenance)·신규 기능(#55 schema 타입 생성, #56 관리자 레코드 JSON 가져오기)을 15개 브랜치에서 구현·독립 검토·수리하고 통합 [PR #230](https://github.com/yakisoba0728/PgBase/pull/230)(99 commit)으로 묶었다. migration `000075`로 source는 **schema 75**를 요구한다(stop–migrate–start). 운영은 schema 72 그대로이며 #230 병합 뒤 74·75를 함께 올린다. 세부는 [현재 상태](docs/project-status.md) §23.
 
 2026-11-29 최신 결과: 2026-11-23 운영 업그레이드(schema 72) 기록 뒤 [PR #199](https://github.com/yakisoba0728/PgBase/pull/199)(main `95c0a03a`, migration `000073`, schema 73)를 squash 병합했고, #198·#200–#206을 쌓은 통합 [PR #207](https://github.com/yakisoba0728/PgBase/pull/207)에 Dependabot #209–#221의 변경과 이 기록을 더해 2026-11-24 rebase 병합했다(main `cc2dd661`). 원래 PR #198·#200–#206·#208은 닫혔다. #205가 migration `000074`를 넣어 병합 뒤 source는 **schema 74**를 요구한다(stop–migrate–start). 운영은 소유자가 잠시 종료해 두었고 schema 72 그대로다. 배포·릴리스는 하지 않았다. 세부는 [현재 상태](docs/project-status.md) §22를 따른다.
@@ -19,6 +21,16 @@
 2026-11-15 최신 결과: 관리자 UI 개편을 [PR #142](https://github.com/yakisoba0728/PgBase/pull/142)로, 이어서 크기 확대·모션 강화를 [PR #144](https://github.com/yakisoba0728/PgBase/pull/144)로 병합해 main `5cb9ea0d`를 운영에 배포했다(schema 67 그대로, migration 없음). 세부·검증 범위·남은 일은 [현재 상태](docs/project-status.md) §13과 [다음 작업](docs/next-work.md)을 따른다. 아래 문단과 미완료 표시는 당시 이력이다.
 
 2026-11-13 최신 결과: PR #124·#125·#133 병합, main CI·전체 릴리스 gate 통과, v0.3.1 게시와 운영 schema 66 배포 완료. [다음 작업](docs/next-work.md), [운영 준비 보완](docs/production-readiness-2026-11-13.md), [배포 기록](docs/deployment-2026-11-13.md)을 따른다. 아래 미완료 표시는 날짜별 실행 당시의 이력이며 현재 열린 작업으로 합산하지 않는다. 운영 백업 생성/설정은 소유자 요청으로 제외했다. npm/pub.dev 공개는 별도 소유자 결정이다.
+
+## 2026-12-14 — Dependabot 통합(PR #244), Windows test(PR #245), 이미지 보안 패치(PR #246), v0.6.0
+
+- [x] Dependabot #231–#242를 [PR #244](https://github.com/yakisoba0728/PgBase/pull/244)로 묶어 rebase 병합. #238·#239·#235는 #240(config 1.33.29)에 포함되고, #237(s3 1.118.0)은 `go get`, vite 8.4.2·tiptap 3.35.2는 `npm install`로 다시 적용했다. `ui/admin/dist`는 Node 24.22.3으로 재빌드. vite 8.4.2는 초기 공유 chunk를 entry로 합쳐 `index.html`의 modulepreload가 사라지고 500 kB chunk 경고가 난다(eager JS 555,661 → 553,400 bytes).
+- [x] main push에서만 도는 Windows self-update가 #243부터 `internal/publicsite`의 symlink 교체 test로 실패했다(Windows는 요청이 열고 있는 이름 위 rename을 거부). [PR #245](https://github.com/yakisoba0728/PgBase/pull/245)가 막힌 교체만 건너뛰게 고쳤고 main에서 통과.
+- [x] 주간 Security 이미지 scan 실패(2026-11-30·12-07, libzstd1 CVE-2026-124851). [PR #246](https://github.com/yakisoba0728/PgBase/pull/246)이 `deployments/postgres-client-runtime.sh`에서 libzstd1 `1.5.4+dfsg2-5+deb12u1`과 libc6·libc-bin `2.36-9+deb12u15`(CVE-2026-136270)를 설치한다. 수동 실행 image scan의 HIGH/CRITICAL 0. 고정 버전이 Debian 보안 저장소에서 대체되면 build가 실패한다.
+- [x] 릴리스 [v0.6.0](https://github.com/yakisoba0728/PgBase/releases/tag/v0.6.0): main `6f0735c7`(schema 75). [release run 49296856576](https://github.com/yakisoba0728/PgBase/actions/runs/49296856576) attempt 2 gate 통과(Windows self-update는 skip, 같은 commit의 main [run 49294563788](https://github.com/yakisoba0728/PgBase/actions/runs/49294563788)에서는 통과). image `sha256:da245b21bcf414bc94d20c1df6b3d91608344abf6c07b1d25aae24c0aa378148`을 `v0.6.0`·`latest`로 승격, 자산 8개 첨부, SHA256SUMS 확인. attempt 1은 PostgreSQL 18.3의 `TestAdministratorTOTPConcurrentLoginsConsumeOneCounter` 실패(동시 로그인 하나가 `ErrInvalidCredentials` 대신 rate limit 오류를 받음). 원인 미확정.
+- [x] 원격 정리: 병합·대체된 PR의 branch 44개 삭제, `delete_branch_on_merge` 켬. 열린 PR·issue·Dependabot 경고 0.
+- [ ] 운영 schema 72 → 75: 하지 않았다.
+- [ ] TOTP 동시 로그인 test 간헐 실패의 원인 확인.
 
 ## 2026-11-29 — schema 73(PR #199), 통합 PR #207(schema 74)과 Dependabot 통합
 
