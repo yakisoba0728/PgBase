@@ -1,0 +1,1 @@
+import{Fr as e,Io as t,To as n}from"./index-0Kg1Voj4.js";import{n as r,t as i}from"./AdministratorsView-_311yE-4.js";var a=n();function o(){let n=t();return(0,a.jsx)(e,{title:n(`nav.administrators`),actions:(0,a.jsx)(i,{}),children:(0,a.jsx)(r,{})})}export{o as AdministratorsPage};
