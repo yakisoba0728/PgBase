@@ -183,3 +183,41 @@ func TestLocalStorageNamespacesMayOverlap(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationCancellationAfterIntentDoesNotStartCopy(t *testing.T) {
+	const key = "objects/key"
+	source := &migrationMemoryStore{values: map[string][]byte{key: []byte("source")}}
+	destination := &migrationMemoryStore{values: map[string][]byte{}}
+	scratch := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, created, err := copyVerifiedWithIntent(ctx, source, destination, key, scratch, func() error { cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || created || len(destination.values) != 0 {
+		t.Fatalf("created=%v destination=%v err=%v", created, destination.values, err)
+	}
+	if names, err := os.ReadDir(scratch); err != nil || len(names) != 0 {
+		t.Fatalf("scratch=%v err=%v", names, err)
+	}
+}
+
+type corruptMigrationStore struct{ migrationMemoryStore }
+
+func (s *corruptMigrationStore) Put(ctx context.Context, key string, body io.Reader) error {
+	if err := s.migrationMemoryStore.Put(ctx, key, body); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.values[key][0] ^= 1
+	return nil
+}
+func TestMigrationDiscardsOnlyNewlyWrittenCorruptObject(t *testing.T) {
+	const key = "objects/key"
+	source := &migrationMemoryStore{values: map[string][]byte{key: []byte("source")}}
+	destination := &corruptMigrationStore{migrationMemoryStore{values: map[string][]byte{"other": []byte("keep")}}}
+	intents := 0
+	_, _, created, err := copyVerifiedWithIntent(t.Context(), source, destination, key, t.TempDir(), func() error { intents++; return nil })
+	if err == nil || created || intents != 1 || len(destination.values) != 1 || string(destination.values["other"]) != "keep" {
+		t.Fatalf("intents=%d created=%v destination=%v err=%v", intents, created, destination.values, err)
+	}
+}

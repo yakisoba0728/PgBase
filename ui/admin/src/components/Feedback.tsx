@@ -1,5 +1,6 @@
+import { Alert, EmptyState as StratumEmptyState, Skeleton as Bone } from "@yakihyuk0728/stratum-ui";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { RiAlertLine, RiErrorWarningLine, RiInformationLine, RiRefreshLine, type RemixiconComponentType } from "@remixicon/react";
+import { RiErrorWarningLine, RiRefreshLine, type RemixiconComponentType } from "@remixicon/react";
 import { errorText } from "../app/queries";
 import { useT } from "../i18n";
 import { Button } from "./Button";
@@ -14,7 +15,7 @@ export type SkeletonVariant = "table" | "form" | "sections" | "facts" | "pane" |
 
 const repeat = (count: number, make: (index: number) => ReactNode) => Array.from({ length: count }, (_, index) => make(index));
 // Label and control, in the field's own grid gap.
-const fields = (count: number) => <div className="form">{repeat(count, (row) => <div key={row} className="skeleton-field"><span /><span /></div>)}</div>;
+const fields = (count: number) => <div className="form">{repeat(count, (row) => <div key={row} className="skeleton-field"><Bone /><Bone /></div>)}</div>;
 
 // When the skeleton now on screen first showed (index.html's boot skeleton counts from page start).
 let shownSince = 0;
@@ -25,48 +26,55 @@ export function Skeleton({ variant = "table", className }: { variant?: SkeletonV
   // Read before this one commits: a skeleton still on screen is being replaced, so this one carries on its reveal.
   const [since] = useState(() => {
     const now = performance.now();
-    if (!document.querySelector(".skeleton")) shownSince = now;
+    if (!document.querySelector(".pg-skeleton")) shownSince = now;
     return shownSince - now;
   });
   return (
-    <div className={`skeleton skeleton-${variant}${className ? ` ${className}` : ""}`} role="status" aria-busy="true" style={{ "--skeleton-since": `${since}ms` } as CSSProperties}>
+    <div className={`pg-skeleton skeleton-${variant}${className ? ` ${className}` : ""}`} role="status" aria-busy="true" style={{ "--skeleton-since": `${since}ms` } as CSSProperties}>
       <span className="visually-hidden">{t("common.loading")}</span>
       <div className="skeleton-content" aria-hidden="true">
         {variant === "table" ? (
           <>
-            <div className="skeleton-toolbar"><span /><span /></div>
-            {repeat(7, (row) => <div key={row} className={`skeleton-row${row === 0 ? " skeleton-head" : ""}`}>{repeat(5, (column) => <span key={column} />)}</div>)}
+            <div className="skeleton-toolbar"><Bone /><Bone /></div>
+            {repeat(7, (row) => <div key={row} className={`skeleton-row${row === 0 ? " skeleton-head" : ""}`}>{repeat(5, (column) => <Bone key={column} />)}</div>)}
           </>
         ) : variant === "form" ? (
           fields(4)
         ) : variant === "sections" ? (
           // The real FormSection grid (and its narrow-screen stacking), so titles and fields land where they will be.
-          repeat(2, (row) => <div key={row} className="form-section"><header className="skeleton-heading"><span /><span /></header>{fields(3)}</div>)
+          repeat(2, (row) => <div key={row} className="form-section"><header className="skeleton-heading"><Bone /><Bone /></header>{fields(3)}</div>)
         ) : variant === "facts" ? (
-          <div className="facts">{repeat(7, (row) => <div key={row}><span /><span /></div>)}</div>
+          <div className="facts">{repeat(7, (row) => <div key={row}><Bone /><Bone /></div>)}</div>
         ) : variant === "pane" ? (
           <>
-            <div className="pane-header"><span /></div>
+            <div className="pane-header"><Bone /></div>
             <div className="pane-body">{fields(4)}</div>
           </>
         ) : variant === "cards" ? (
-          repeat(5, (row) => <div key={row} className="skeleton-card"><span /><span /></div>)
+          repeat(5, (row) => <div key={row} className="skeleton-card"><Bone /><Bone /></div>)
         ) : (
-          repeat(variant === "editor" ? 9 : 5, (row) => <div key={row} className="skeleton-line"><span /></div>)
+          repeat(variant === "editor" ? 9 : 5, (row) => <div key={row} className="skeleton-line"><Bone /></div>)
         )}
       </div>
     </div>
   );
 }
 
+// Mirrors index.html across dictionary, chunk and session loading.
+export function BootSkeleton() {
+  return <Skeleton variant="form" className="boot-skeleton" />;
+}
+
 /** Nothing to show: a muted icon, one line, and the screen's own primary action when it has one. */
 export function EmptyState({ icon: Icon, children, action, tone }: { icon?: RemixiconComponentType; children: ReactNode; action?: ReactNode; tone?: "danger" }) {
   return (
-    <div className="empty" data-tone={tone}>
-      {Icon && <Icon className="empty-icon" size={20} aria-hidden />}
-      <p>{children}</p>
-      {action && <div className="empty-action">{action}</div>}
-    </div>
+    <StratumEmptyState
+      className="empty"
+      data-tone={tone}
+      icon={Icon && <Icon size={20} aria-hidden />}
+      description={children}
+      actions={action}
+    />
   );
 }
 
@@ -183,19 +191,11 @@ interface NoticeProps {
   className?: string;
 }
 
-const noticeIcons = { warning: RiAlertLine, danger: RiErrorWarningLine, info: RiInformationLine };
-
 /** The one inline message box: a problem, a risk, a caveat or an undecided outcome, at the top of what it concerns. */
 export function Notice({ tone, title, children, actions, role = "alert", className }: NoticeProps) {
-  const Icon = noticeIcons[tone ?? "warning"];
   return (
-    <div className={className ? `notice ${className}` : "notice"} data-tone={tone ?? "warning"} role={role}>
-      <Icon className="notice-icon" size={16} aria-hidden />
-      <div className="notice-text">
-        {title && <strong>{title}</strong>}
-        {children && <div className="notice-body">{children}</div>}
-        {actions && <div className="notice-actions">{actions}</div>}
-      </div>
-    </div>
+    <Alert className={className ? `notice ${className}` : "notice"} role={role} tone={tone ?? "warning"} title={title} action={actions}>
+      {children && <Alert.Description className="notice-body">{children}</Alert.Description>}
+    </Alert>
   );
 }

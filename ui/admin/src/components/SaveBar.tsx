@@ -49,8 +49,12 @@ export function SaveBar({ dirty, busy = false, onDiscard, form, onSave, saveLabe
         <span key={dirty ? "dirty" : "clean"} className="save-state-text">{dirty ? t("common.unsaved") : (clean ?? t("common.saved"))}</span>
       </span>
       {children}
-      <Button variant="secondary" size="sm" disabled={!dirty || busy} onClick={onDiscard}>{t("common.discard")}</Button>
-      <Button id={id} aria-keyshortcuts="Meta+S Control+S" type={form || !onSave ? "submit" : "button"} size="sm" form={form} loading={busy} disabled={saveDisabled ?? !dirty} onClick={onSave}>{saveLabel ?? t("common.save")}</Button>
+      <div className="toolbar-group save-actions">
+        <Button variant="secondary" size="sm" disabled={!dirty || busy} onClick={onDiscard}>{t("common.discard")}</Button>
+        <Button id={id} aria-keyshortcuts="Meta+S Control+S" type={form || !onSave ? "submit" : "button"} size="sm" form={form} loading={busy} disabled={saveDisabled ?? !dirty} onClick={onSave}>
+          {saveLabel ?? t("common.save")}
+        </Button>
+      </div>
     </>
   );
 }

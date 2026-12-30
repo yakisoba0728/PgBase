@@ -47,49 +47,24 @@ func (s *Service) ConfigureOAuth(providers map[string]OAuthProvider, redirectAll
 func (s *Service) ConfigureOAuthRegistration(enabled bool) { s.oauthRegistration = enabled }
 
 func (s *Service) BeginOAuth(ctx context.Context, provider, redirectURI, clientAddress string) (OAuthAuthorization, error) {
-	if err := validateClientAddress(clientAddress); err != nil {
-		return OAuthAuthorization{}, err
-	}
-	now, err := s.databaseNow(ctx)
-	if err != nil {
-		return OAuthAuthorization{}, err
-	}
-	bucket := s.subjectHash("oauth-begin", "network", clientAddress)
-	if err := s.consumeRateLimit(ctx, bucket, s.currentRatePolicy().NetworkMaxFailures, now); err != nil {
-		return OAuthAuthorization{}, err
-	}
-	return s.beginOAuth(ctx, DefaultCollectionID, provider, redirectURI, redirectURI, uuid.Nil, "")
+	return s.BeginOAuthWithProviderRedirect(ctx, provider, redirectURI, redirectURI, clientAddress)
 }
 
 func (s *Service) BeginOAuthWithProviderRedirect(ctx context.Context, provider, returnURI, providerRedirectURI, clientAddress string) (OAuthAuthorization, error) {
-	if err := validateClientAddress(clientAddress); err != nil {
-		return OAuthAuthorization{}, err
-	}
-	now, err := s.databaseNow(ctx)
-	if err != nil {
-		return OAuthAuthorization{}, err
-	}
-	if err := s.consumeRateLimit(ctx, s.subjectHash("oauth-begin", "network", clientAddress), s.currentRatePolicy().NetworkMaxFailures, now); err != nil {
-		return OAuthAuthorization{}, err
-	}
-	return s.beginOAuth(ctx, DefaultCollectionID, provider, returnURI, providerRedirectURI, uuid.Nil, "")
+	return s.beginOAuthSignIn(ctx, DefaultCollectionID, "network", provider, returnURI, providerRedirectURI, clientAddress)
 }
 
 func (s *Service) BeginOAuthInCollection(ctx context.Context, collectionID uuid.UUID, provider, redirectURI, clientAddress string) (OAuthAuthorization, error) {
-	if collectionID == uuid.Nil || validateClientAddress(clientAddress) != nil {
-		return OAuthAuthorization{}, ErrValidation
-	}
-	now, err := s.databaseNow(ctx)
-	if err != nil {
-		return OAuthAuthorization{}, err
-	}
-	if err := s.consumeRateLimit(ctx, s.subjectHash("oauth-begin", collectionID.String(), clientAddress), s.currentRatePolicy().NetworkMaxFailures, now); err != nil {
-		return OAuthAuthorization{}, err
-	}
-	return s.beginOAuth(ctx, collectionID, provider, redirectURI, redirectURI, uuid.Nil, "")
+	return s.BeginOAuthInCollectionWithProviderRedirect(ctx, collectionID, provider, redirectURI, redirectURI, clientAddress)
 }
 
 func (s *Service) BeginOAuthInCollectionWithProviderRedirect(ctx context.Context, collectionID uuid.UUID, provider, returnURI, providerRedirectURI, clientAddress string) (OAuthAuthorization, error) {
+	return s.beginOAuthSignIn(ctx, collectionID, collectionID.String(), provider, returnURI, providerRedirectURI, clientAddress)
+}
+
+// Default endpoints use the shared network budget. Explicit collection
+// endpoints retain their own bucket even when targeting the default collection.
+func (s *Service) beginOAuthSignIn(ctx context.Context, collectionID uuid.UUID, axis, provider, returnURI, providerRedirectURI, clientAddress string) (OAuthAuthorization, error) {
 	if collectionID == uuid.Nil || validateClientAddress(clientAddress) != nil {
 		return OAuthAuthorization{}, ErrValidation
 	}
@@ -97,7 +72,7 @@ func (s *Service) BeginOAuthInCollectionWithProviderRedirect(ctx context.Context
 	if err != nil {
 		return OAuthAuthorization{}, err
 	}
-	if err := s.consumeRateLimit(ctx, s.subjectHash("oauth-begin", collectionID.String(), clientAddress), s.currentRatePolicy().NetworkMaxFailures, now); err != nil {
+	if err := s.consumeRateLimit(ctx, s.subjectHash("oauth-begin", axis, clientAddress), s.currentRatePolicy().NetworkMaxFailures, now); err != nil {
 		return OAuthAuthorization{}, err
 	}
 	return s.beginOAuth(ctx, collectionID, provider, returnURI, providerRedirectURI, uuid.Nil, "")
@@ -329,8 +304,7 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 	if err != nil {
 		return Session{}, err
 	}
-	var issued Session
-	var operationErr error
+	var result signInResult
 	var newlyCreated bool
 	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var stateID uuid.UUID
@@ -339,7 +313,7 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 		var binding []byte
 		err := tx.QueryRow(ctx, `select id,auth_collection_id,link_user_id,credential_hash from pgbase_meta.user_oauth_states where provider=$1 and state_hash=$2 and provider_redirect_uri=$3 and auth_collection_id=$4 and consumed_at is null and expires_at>CURRENT_TIMESTAMP for update`, provider, s.oauthStateHash(provider, state), redirect, collectionID).Scan(&stateID, &persistedCollectionID, &linkUser, &binding)
 		if errors.Is(err, pgx.ErrNoRows) {
-			operationErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
 		if err != nil {
@@ -353,23 +327,23 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 			var hash string
 			err = scanSessionUser(tx.QueryRow(ctx, `select `+sessionUserColumns+`,u.password_hash from pgbase_meta.users u where id=$1 and active for update`, *linkUser), &user, &hash)
 			if errors.Is(err, pgx.ErrNoRows) {
-				operationErr = ErrInvalidCredentials
+				result.authErr = ErrInvalidCredentials
 				return nil
 			}
 			if err != nil {
 				return err
 			}
 			if !hmac.Equal(binding, s.credentialHash(hash)) {
-				operationErr = ErrInvalidCredentials
+				result.authErr = ErrInvalidCredentials
 				return nil
 			}
 			if user.AuthCollectionID != persistedCollectionID {
-				operationErr = ErrInvalidCredentials
+				result.authErr = ErrInvalidCredentials
 				return nil
 			}
 			_, err = tx.Exec(ctx, `insert into pgbase_meta.user_oauth_identities(auth_collection_id,provider,subject,user_id,created_at) values($1,$2,$3,$4,CURRENT_TIMESTAMP)`, user.AuthCollectionID, provider, identity.Subject, user.ID)
 			if database.Classify(err) == database.KindConflict {
-				operationErr = ErrConflict
+				result.authErr = ErrConflict
 				return nil
 			}
 			if err != nil {
@@ -380,13 +354,13 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 			if errors.Is(err, pgx.ErrNoRows) {
 				var registrationEnabled bool
 				if err := tx.QueryRow(ctx, `select registration_enabled from pgbase_meta.auth_collections where id=$1 for share`, persistedCollectionID).Scan(&registrationEnabled); errors.Is(err, pgx.ErrNoRows) {
-					operationErr = ErrInvalidCredentials
+					result.authErr = ErrInvalidCredentials
 					return nil
 				} else if err != nil {
 					return err
 				}
 				if !s.oauthRegistration || !registrationEnabled || persistedCollectionID == DefaultCollectionID && !s.defaultRegistration {
-					operationErr = ErrInvalidCredentials
+					result.authErr = ErrInvalidCredentials
 					return nil
 				}
 				// An identity is never attached to an existing account by its
@@ -398,7 +372,7 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 						return err
 					}
 					if emailExists {
-						operationErr = ErrConflict
+						result.authErr = ErrConflict
 						return nil
 					}
 				}
@@ -415,7 +389,7 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 				}
 				_, err = tx.Exec(ctx, `insert into pgbase_meta.users(id,auth_collection_id,email,password_hash,password_enabled,active,verified,created_at,updated_at) values($1,$2,$3,'!oauth-only',false,true,$4,$5,$5)`, user.ID, user.AuthCollectionID, user.Email, user.Verified, now)
 				if database.Classify(err) == database.KindConflict {
-					operationErr = ErrConflict
+					result.authErr = ErrConflict
 					return nil
 				}
 				if err != nil {
@@ -427,7 +401,7 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 				newlyCreated = true
 				_, err = tx.Exec(ctx, `insert into pgbase_meta.user_oauth_identities(auth_collection_id,provider,subject,user_id,created_at) values($1,$2,$3,$4,$5)`, persistedCollectionID, provider, identity.Subject, user.ID, now)
 				if database.Classify(err) == database.KindConflict {
-					operationErr = ErrConflict
+					result.authErr = ErrConflict
 					return nil
 				}
 				if err != nil {
@@ -445,26 +419,12 @@ func (s *Service) CompleteOAuthWithFields(ctx context.Context, provider, state, 
 		if _, err := tx.Exec(ctx, `update pgbase_meta.user_oauth_states set consumed_at=CURRENT_TIMESTAMP where id=$1`, stateID); err != nil {
 			return err
 		}
-		active, err := s.mfaRequiredTx(ctx, tx, user)
-		if err != nil {
-			return err
-		}
-		if active {
-			challenge, err := s.insertMFAChallenge(ctx, tx, user.ID, now)
-			if err != nil {
-				return err
-			}
-			operationErr = challenge
-			return nil
-		}
-		issued, err = s.insertSession(ctx, tx, user, now)
+		result, err = s.issueSignInTx(ctx, tx, user, now)
 		return err
 	})
+	issued, err := result.resolve(err)
 	if err != nil {
 		return Session{}, err
-	}
-	if operationErr != nil {
-		return Session{}, operationErr
 	}
 	if newlyCreated && identity.AvatarURL != "" {
 		_ = s.importOAuthAvatar(ctx, issued.User.ID, identity.AvatarURL, identity.AvatarAllowInsecureLoopback)

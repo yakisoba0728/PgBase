@@ -3,11 +3,14 @@ package pgbase
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 
 	"github.com/yakisoba0728/PgBase/internal/api"
 	"github.com/yakisoba0728/PgBase/internal/backup"
 	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/filestore"
+	"github.com/yakisoba0728/PgBase/internal/jobs"
 )
 
 // BackupOptions enables the web backup console in a private local directory.
@@ -20,49 +23,48 @@ type BackupOptions struct {
 	Activate   func(context.Context, RestoreTarget) error
 	manager    *backup.Manager
 	controller *backup.StorageController
-	// finishRelay forwards RunManaged's backup jobs to the serving app's metrics.
-	finishRelay *backupFinishRelay
 }
+
 type BackupS3Options struct {
 	Bucket, Prefix, Region, Endpoint, AccessKey, SecretKey string
 	UsePathStyle                                           bool
 }
+
 type RestoreTarget = backup.Target
 
 // ErrActivationOutcomeUnknown tells custom activation code to retain a target
 // when it cannot prove whether an external supervisor already activated it.
 var ErrActivationOutcomeUnknown = backup.ErrActivationOutcomeUnknown
 
-func withBackupServices(ctx context.Context, dependencies api.Dependencies, files *filestore.Service, pool *database.Pool, options Options) (api.Dependencies, *backup.Manager, error) {
-	if options.Backups.manager != nil {
-		dependencies.Backups = options.Backups.manager
-		dependencies.BackupStorageAdministration = options.Backups.controller
-		return dependencies, nil, nil
+// Both serving modes read the same persisted storage settings. Only the
+// managed host keeps its controller alive through a database replacement.
+func newBackupController(ctx context.Context, pool *database.Pool, options Options) (*backup.StorageController, error) {
+	s3 := options.Backups.S3
+	driver := "local"
+	if s3.Bucket != "" {
+		driver = "s3"
 	}
-	if err := validateBackupOptions(options.Backups); err != nil {
-		return dependencies, nil, err
-	}
-	if options.Backups.Directory == "" {
-		return dependencies, nil, nil
-	}
-	var objects backup.ObjectSource
-	if files != nil {
-		objects = files
-	}
-	localRepository := backup.NewLocalRepository(options.Backups.Directory)
-	controller, err := backup.NewStorageController(ctx, pool, options.TokenSecret, localRepository, backup.StorageConfig{Driver: func() string {
-		if options.Backups.S3.Bucket != "" {
-			return "s3"
-		}
-		return "local"
-	}(), Bucket: options.Backups.S3.Bucket, Prefix: options.Backups.S3.Prefix, Region: options.Backups.S3.Region, Endpoint: options.Backups.S3.Endpoint, AccessKey: options.Backups.S3.AccessKey, SecretKey: options.Backups.S3.SecretKey, UsePathStyle: options.Backups.S3.UsePathStyle, Retention: options.Backups.Retention})
+	local := backup.NewLocalRepository(options.Backups.Directory)
+	controller, err := backup.NewStorageController(ctx, pool, options.TokenSecret, local, backup.StorageConfig{
+		Driver:       driver,
+		Bucket:       s3.Bucket,
+		Prefix:       s3.Prefix,
+		Region:       s3.Region,
+		Endpoint:     s3.Endpoint,
+		AccessKey:    s3.AccessKey,
+		SecretKey:    s3.SecretKey,
+		UsePathStyle: s3.UsePathStyle,
+		Retention:    options.Backups.Retention,
+	})
 	if err != nil {
-		return dependencies, nil, err
+		return nil, err
 	}
-	dependencies.BackupStorageAdministration = controller
 	warnPlaintextBackupEndpoint(ctx, controller, options)
-	alerter := newBackupFailureAlerter(pool, options)
-	manager, err := backup.NewManager(backup.ManagerOptions{
+	return controller, nil
+}
+
+func backupManagerOptions(options Options, controller *backup.StorageController, alerter *backupFailureAlerter) backup.ManagerOptions {
+	return backup.ManagerOptions{
 		Directory:  options.Backups.Directory,
 		Repository: controller,
 		Retention:  options.Backups.Retention,
@@ -70,37 +72,77 @@ func withBackupServices(ctx context.Context, dependencies api.Dependencies, file
 		LogError: func(ctx context.Context, err error) {
 			options.Logger.ErrorContext(ctx, "backup operation failed", "error", err)
 		},
-		OnFailure: func(ctx context.Context, job backup.Job) {
-			alerter.Notify(ctx, job)
-		},
-		OnFinish: func(ctx context.Context, job backup.Job) {
-			recordBackupJob(ctx, optionalRecorder(dependencies.Metrics), job)
-		},
-		Create: func(ctx context.Context, destination string) error {
-			return backup.CreateOnline(ctx, destination, options.DatabaseURL, objects)
-		},
-		Restore: func(ctx context.Context, directory string) error {
-			if options.Backups.Activate == nil {
-				return errors.New("restore activation requires RunManaged or BackupOptions.Activate")
-			}
-			target, err := backup.RestoreNew(ctx, directory, options.DatabaseURL, options.Backups.Directory+"/targets")
+		OnFailure: alerter.Notify,
+	}
+}
+
+// RunManaged owns its manager across database switches. A standalone App
+// closes its own manager. Either way the schedule belongs to this App.
+func (app *App) configureBackups(ctx context.Context, deps *api.Dependencies, files *filestore.Service, worker *jobs.Service) error {
+	manager := app.options.Backups.manager
+	if manager == nil {
+		if err := validateBackupOptions(app.options.Backups); err != nil {
+			return err
+		}
+		if app.options.Backups.Directory != "" {
+			var err error
+			manager, err = app.newBackupManager(ctx, files)
 			if err != nil {
 				return err
 			}
-			err = options.Backups.Activate(ctx, target)
-			if err != nil && !errors.Is(err, ErrActivationOutcomeUnknown) {
-				cleanup, cancel := context.WithTimeout(context.Background(), options.ShutdownTimeout)
-				defer cancel()
-				err = errors.Join(err, backup.DiscardTarget(cleanup, target))
-			}
-			return err
-		},
-	})
-	if err != nil {
-		return dependencies, nil, err
+			app.backupManager = manager
+		}
 	}
-	dependencies.Backups = manager
-	return dependencies, manager, nil
+	if manager != nil {
+		deps.Backups = manager
+		deps.BackupStorageAdministration = app.options.Backups.controller
+	}
+	reconcile, err := installManagedBackupSchedule(ctx, worker, manager, app.runtimeSettings, app.options.Logger)
+	if err != nil {
+		return fmt.Errorf("install managed backup schedule: %w", err)
+	}
+	app.backupSchedule = reconcile
+	return nil
+}
+
+func (app *App) newBackupManager(ctx context.Context, files *filestore.Service) (*backup.Manager, error) {
+	options, pool := app.options, app.pool
+	var objects backup.ObjectSource
+	if files != nil {
+		objects = files
+	}
+	controller, err := newBackupController(ctx, pool, options)
+	if err != nil {
+		return nil, err
+	}
+	app.options.Backups.controller = controller
+	managerOptions := backupManagerOptions(options, controller, newBackupFailureAlerter(pool, options))
+	recorder := app.recorder
+	managerOptions.OnFinish = func(ctx context.Context, job backup.Job) {
+		recordBackupJob(ctx, recorder, job)
+	}
+	managerOptions.Create = func(ctx context.Context, destination string) error {
+		return backup.CreateOnline(ctx, destination, options.DatabaseURL, objects)
+	}
+	managerOptions.Restore = options.restoreBackup
+	return backup.NewManager(managerOptions)
+}
+
+func (options Options) restoreBackup(ctx context.Context, directory string) error {
+	if options.Backups.Activate == nil {
+		return errors.New("restore activation requires RunManaged or BackupOptions.Activate")
+	}
+	target, err := backup.RestoreNew(ctx, directory, options.DatabaseURL, filepath.Join(options.Backups.Directory, "targets"))
+	if err != nil {
+		return err
+	}
+	err = options.Backups.Activate(ctx, target)
+	if err == nil || errors.Is(err, ErrActivationOutcomeUnknown) {
+		return err
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), options.ShutdownTimeout)
+	defer cancel()
+	return errors.Join(err, backup.DiscardTarget(cleanup, target))
 }
 
 func backupLifecycle(registry *HookRegistry) backup.Lifecycle {

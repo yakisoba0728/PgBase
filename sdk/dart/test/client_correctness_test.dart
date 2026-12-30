@@ -7,6 +7,82 @@ import 'package:pgbase/pgbase.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'default and named auth endpoints share request and session handling',
+    () async {
+      final calls = <http.Request>[];
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test'),
+        httpClient: MockClient((request) async {
+          calls.add(request);
+          if (request.url.path.endsWith('/otp/request')) {
+            return http.Response('{"otpId":"one"}', 200);
+          }
+          return http.Response(
+            '{"token":"session-${calls.length}","expiresAt":"later",'
+            '"user":{"id":"one","email":"a@example.test","createdAt":"then"}}',
+            200,
+          );
+        }),
+      );
+      addTearDown(client.close);
+      const email = 'a@example.test';
+      final realm = client.realm('members');
+      await client.requestOtp(email, fields: 'otpId');
+      await client.completeOtp('one', '123456');
+      expect(client.auth.token, 'session-2');
+      await realm.requestOtp(email, fields: 'otpId');
+      await realm.completeOtp('one', '123456');
+      expect(client.auth.token, 'session-4');
+      expect(calls.map((call) => call.url.path), [
+        '/api/v1/auth/otp/request',
+        '/api/v1/auth/otp/complete',
+        '/api/v1/auth/members/otp/request',
+        '/api/v1/auth/members/otp/complete',
+      ]);
+      for (final i in [0, 1]) {
+        expect(calls[i].method, 'POST');
+        expect(calls[i + 2].body, calls[i].body);
+        expect(calls[i + 2].url.query, calls[i].url.query);
+        expect(calls[i + 2].headers['authorization'], 'Bearer session-2');
+      }
+      expect(calls.first.url.queryParameters['fields'], 'otpId');
+    },
+  );
+
+  test('page decoders reject malformed items, counts and cursors consistently', () async {
+    for (final (body, numbered) in [
+      ('{"items":[{},1]}', false),
+      ('{"items":[],"nextCursor":1}', false),
+      ('{"items":[],"totalItems":1.5}', false),
+      (
+        '{"items":[false],"page":1,"perPage":30,"totalItems":1,"totalPages":1}',
+        true,
+      ),
+      (
+        '{"items":[],"page":1,"perPage":30,"totalItems":0,"totalPages":0.5}',
+        true,
+      ),
+    ]) {
+      final client = PgBaseClient(
+        Uri.parse('http://pgbase.test'),
+        httpClient: MockClient((_) async => http.Response(body, 200)),
+      );
+      addTearDown(client.close);
+      final records = client.records('notes');
+      await expectLater(
+        numbered ? records.getList() : records.list(),
+        throwsA(
+          isA<PgBaseProtocolError>().having(
+            (error) => error.code,
+            'code',
+            numbered ? 'invalid_pocketbase_record_page' : 'invalid_record_page',
+          ),
+        ),
+      );
+    }
+  });
+
   test('committed mutations expose ID-only response metadata', () async {
     final calls = <String>[];
     final client = PgBaseClient(
@@ -341,6 +417,58 @@ void main() {
       isFalse,
     );
     await Future.wait([failed, first, second]);
+  });
+
+  test('JSON and record requests share cancellation keys', () async {
+    final transport = ControlledClient();
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: transport,
+    );
+    addTearDown(client.close);
+    final first = client.request('GET', '/info', requestKey: 'editor');
+    final cancelled = expectLater(first, throwsA(isA<PgBaseCancellation>()));
+    final second = client.records('notes').get('one', requestKey: 'editor');
+    final alsoCancelled = expectLater(
+      second,
+      throwsA(isA<PgBaseCancellation>()),
+    );
+    await cancelled;
+    expect(transport.calls.last.aborted, isFalse);
+    client.cancelRequest('editor');
+    await alsoCancelled;
+    expect(transport.calls.every((call) => call.aborted), isTrue);
+  });
+
+  test('reentrant cancellation keeps the newest request', () async {
+    final transport = ControlledClient();
+    final client = PgBaseClient(
+      Uri.parse('http://pgbase.test'),
+      httpClient: transport,
+    );
+    addTearDown(client.close);
+    Future<void> start(String path) => expectLater(
+      client.request('GET', path, requestKey: 'editor'),
+      throwsA(isA<PgBaseCancellation>()),
+    );
+    final first = start('/first');
+    await Future<void>.delayed(Duration.zero);
+    final body = transport.calls.single.body;
+    expect(body.hasListener, isTrue);
+    late final Future<void> latest;
+    body.onCancel = () {
+      latest = start('/latest');
+    };
+    final middle = start('/middle');
+    await first;
+    expect(transport.calls.map((call) => call.request.url.path), [
+      '/first',
+      '/latest',
+    ]);
+    expect(transport.calls.last.aborted, isFalse);
+    client.cancelRequest('editor');
+    await Future.wait([middle, latest]);
+    expect(transport.calls.last.aborted, isTrue);
   });
 
   test('writes and globally disabled reads are independent', () async {

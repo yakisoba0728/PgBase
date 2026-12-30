@@ -47,3 +47,27 @@ func TestEventRelationSnapshotRejectsMisalignedValues(t *testing.T) {
 		t.Fatal("accepted a missing internal identity")
 	}
 }
+
+func TestEventRelationsGroupLookupsAndPreserveOriginalOrder(t *testing.T) {
+	target, first, second, hidden := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	many := schema.Field{ID: uuid.New(), Name: "authors", Type: schema.TypeRelation, Relation: &schema.RelationSpec{TargetCollectionID: target, Cardinality: schema.RelationMultiple}}
+	one := schema.Field{ID: uuid.New(), Name: "editor", Type: schema.TypeRelation, Relation: &schema.RelationSpec{TargetCollectionID: target, Cardinality: schema.RelationSingle}}
+	raw, err := json.Marshal(map[uuid.UUID]recordartifact.RelationSnapshot{
+		many.ID: {TargetCollectionID: target, Cardinality: schema.RelationMultiple, IDs: []uuid.UUID{second, hidden, first}},
+		one.ID:  {TargetCollectionID: target, Cardinality: schema.RelationSingle, IDs: []uuid.UUID{hidden}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := Event{Record: map[string]any{"authors": []any{"b", "x", "a"}, "editor": "x"}}
+	groups, err := collectEventRelations(schema.Collection{Fields: []schema.Field{many, one}}, []Event{event}, [][]byte{raw})
+	if err != nil || len(groups) != 1 || groups[target] == nil || len(groups[target].ids) != 3 || len(groups[target].projections) != 2 {
+		t.Fatalf("groups = %#v, err = %v", groups, err)
+	}
+	for _, projection := range groups[target].projections {
+		projection.apply(map[uuid.UUID]bool{first: true, second: true})
+	}
+	if fmt.Sprint(event.Record["authors"]) != "[b a]" || event.Record["editor"] != nil {
+		t.Fatalf("record = %#v", event.Record)
+	}
+}

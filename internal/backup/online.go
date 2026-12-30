@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,13 +76,10 @@ func CreateOnline(ctx context.Context, destination, databaseURL string, objects 
 	if err = tx.QueryRow(ctx, `SELECT pg_export_snapshot(),current_setting('server_version_num')::int`).Scan(&snapshot, &version); err != nil {
 		return err
 	}
-	dumpTool := postgresTool("pg_dump", version/10000)
-	major, err := toolMajor(ctx, dumpTool)
+	major := version / 10000
+	dumpTool, err := checkedDumpTool(ctx, major)
 	if err != nil {
 		return err
-	}
-	if major != version/10000 {
-		return fmt.Errorf("pg_dump major %d does not match PostgreSQL major %d", major, version/10000)
 	}
 	keys, err := snapshotObjectKeys(ctx, tx)
 	if err != nil {
@@ -107,7 +103,7 @@ func CreateOnline(ctx context.Context, destination, databaseURL string, objects 
 		return err
 	}
 	dump := filepath.Join(temporary, "database.dump")
-	if err = run(ctx, dumpTool, []string{"--format=custom", "--no-owner", "--no-acl", "--schema=pgbase_meta", "--schema=app", "--schema=pgbase_relation", "--extension=*", "--snapshot", snapshot, "--file", dump}, command.env); err != nil {
+	if err = runDump(ctx, dumpTool, dump, snapshot, command.env); err != nil {
 		return err
 	}
 	manifest := Manifest{Format: FormatVersion, CreatedAt: time.Now().UTC(), PostgreSQLMajor: major, Files: []File{}}
@@ -121,38 +117,20 @@ func CreateOnline(ctx context.Context, destination, databaseURL string, objects 
 				return err
 			}
 		}
-		relative, err := cleanRelative(key)
-		if err != nil {
-			return err
-		}
-		path := filepath.Join(temporary, "files", relative)
-		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return err
-		}
-		source, err := objects.OpenObject(ctx, key)
-		if err != nil {
-			return fmt.Errorf("read referenced backup object: %w", err)
-		}
-		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			_ = source.Close()
-			return err
-		}
-		item, copyErr := copyChecksum(ctx, out, source, key)
-		err = errors.Join(copyErr, out.Close(), source.Close())
+		item, err := copySnapshotObject(ctx, objects, temporary, key)
 		if err != nil {
 			return err
 		}
 		manifest.Files = append(manifest.Files, item)
 	}
-	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	encoded, err := encodeManifest(manifest)
 	if err != nil {
 		return err
 	}
-	if len(encoded)+1 > maximumManifestBytes {
+	if len(encoded) > maximumManifestBytes {
 		return errors.New("backup manifest exceeds limit")
 	}
-	if err = os.WriteFile(filepath.Join(temporary, "manifest.json"), append(encoded, '\n'), 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(temporary, "manifest.json"), encoded, 0600); err != nil {
 		return err
 	}
 	// The exported snapshot's connection must still be alive before publication.
@@ -166,6 +144,28 @@ func CreateOnline(ctx context.Context, destination, databaseURL string, objects 
 		return err
 	}
 	return os.Rename(temporary, destination)
+}
+
+func copySnapshotObject(ctx context.Context, objects ObjectSource, temporary, key string) (result File, resultErr error) {
+	relative, err := cleanRelative(key)
+	if err != nil {
+		return File{}, err
+	}
+	path := filepath.Join(temporary, "files", relative)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return File{}, err
+	}
+	source, err := objects.OpenObject(ctx, key)
+	if err != nil {
+		return File{}, fmt.Errorf("read referenced backup object: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, source.Close()) }()
+	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return File{}, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, out.Close()) }()
+	return copyChecksum(ctx, out, source, key)
 }
 
 func snapshotObjectKeys(ctx context.Context, tx pgx.Tx) ([]string, error) {

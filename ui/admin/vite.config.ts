@@ -83,9 +83,35 @@ function pretendardInterfaceSubset(): Plugin {
 
 export default defineConfig({
   base: "/admin/",
-  plugins: [react(), pretendardInterfaceSubset()],
+  plugins: [
+    react(),
+    pretendardInterfaceSubset(),
+    {
+      name: "stratum-license",
+      apply: "build",
+      async generateBundle() {
+        const source = await readFile(join(root, "node_modules/@yakihyuk0728/stratum-ui/LICENSE"));
+        this.emitFile({ type: "asset", fileName: "licenses/stratum-ui.txt", source });
+      },
+    },
+  ],
   // font-src and img-src forbid inlined data: fonts, so every asset is emitted as a file.
-  build: { assetsInlineLimit: 0 },
+  build: {
+    assetsInlineLimit: 0,
+    // Keep the runtime and design system cacheable across page edits. Let
+    // the bundler split screen code, dictionaries and the rich editor on demand.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            { name: "react", test: /node_modules\/(react|react-dom|scheduler|react-router)\// },
+            { name: "stratum", test: /node_modules\/@yakihyuk0728\/stratum-ui\/.*\.js$/ },
+          ],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       "/api": "http://localhost:8090",

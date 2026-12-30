@@ -31,10 +31,7 @@ func (s *Service) ResetAdministratorPassword(ctx context.Context, email, passwor
 	}
 	now := s.clock.Now().UTC()
 	var administrator Administrator
-	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
-			return err
-		}
+	err = s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		var resetErr error
 		store := NewStore(tx)
 		administrator, resetErr = store.ResetAdministratorPassword(ctx, normalizedEmail, passwordHash, now)
@@ -149,12 +146,9 @@ func (s *Service) issuePasswordReset(ctx context.Context, normalized string, now
 		s.mailMonitor.Failed(ctx, "admin_password_reset", mailer.StageIssue, uuid.Nil, err, started)
 		return
 	}
-	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	err = s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		// Recheck active state after any concurrent account mutation, and keep
 		// that decision serialized until the recovery credential is persisted.
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
-			return err
-		}
 		store := NewStore(tx)
 		administratorID, err := store.AdministratorID(ctx, normalized)
 		if err != nil {
@@ -218,12 +212,9 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, password s
 		return err
 	}
 	now := s.clock.Now().UTC()
-	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	return s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		// Account management locks admins before deleting recovery credentials.
 		// Enter that same lifecycle fence before locking a recovery token.
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
-			return err
-		}
 		store := NewStore(tx)
 		administratorID, err := store.ConsumePasswordReset(ctx, tokenHash, now)
 		if err != nil {

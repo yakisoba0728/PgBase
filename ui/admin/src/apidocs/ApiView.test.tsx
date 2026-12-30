@@ -1,3 +1,4 @@
+import { setViewport } from "../test/viewport";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, createMemoryRouter, RouterProvider } from "react-router";
@@ -6,7 +7,7 @@ import * as authApi from "../api/authCollections";
 import * as api from "../api/collections";
 import { ApiView } from "./ApiView";
 import { setLanguage } from "../i18n";
-afterEach(() => { cleanup(); window.history.replaceState(null, "", "/"); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); window.history.replaceState(null, "", "/"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it("offers a retry when the collection's rules fail to load", async () => {
   setLanguage("en");
   const rules = { list: { op: "allow" }, view: { op: "allow" }, create: { op: "deny" }, update: { op: "deny" }, delete: { op: "deny" } } as api.CollectionRules;
@@ -45,10 +46,9 @@ it("opens the list endpoint by default on desktop and closes without writing a s
 });
 
 it("selects nothing by default on small screens", () => {
-  vi.stubGlobal("innerWidth", 600);
+  setViewport(600);
   const { router, client } = renderApi();
   expect(screen.queryByRole("region", { name: "Endpoint" })).toBeNull();
-  vi.unstubAllGlobals();
   cleanup(); router.dispose(); client.clear();
 });
 

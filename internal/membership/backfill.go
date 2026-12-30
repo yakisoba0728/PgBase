@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/yakisoba0728/PgBase/internal/database"
 )
 
 type backfillCollection struct {
@@ -32,107 +31,113 @@ func (s *Service) Backfill(ctx context.Context) (BackfillProgress, error) {
 	if err := s.ready(); err != nil {
 		return BackfillProgress{}, err
 	}
-	var progress BackfillProgress
-	err := database.Retry(ctx, func() error {
-		return s.pool.InTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-			if err := pinSchemaShared(ctx, tx); err != nil {
-				return err
-			}
-			if err := requireCompleteInstallation(ctx, tx); err != nil {
-				return err
-			}
-			status, err := scanStatus(tx.QueryRow(ctx, capabilitySelect+` for share`))
-			if err != nil {
-				return fmt.Errorf("read backfill capability: %w", err)
-			}
-			if err := requireState(status, StateDualWrite, 4); err != nil || status.Generation < 1 ||
-				status.MinimumWriterVersion != WriterA {
-				return ErrInvalidState
-			}
-			now, err := databaseTime(ctx, tx)
-			if err != nil {
-				return err
-			}
-			collection, found, err := nextBackfillCollection(ctx, tx, status.Generation)
-			if err != nil {
-				return err
-			}
-			if !found {
-				progress = BackfillProgress{Generation: status.Generation}
-				progress.Done, err = backfillDone(ctx, tx, status.Generation)
-				return err
-			}
-			keys, err := readBackfillKeys(ctx, tx, collection, s.backfillBatch)
-			if err != nil {
-				return err
-			}
-			progress = BackfillProgress{
-				Generation: status.Generation, Collection: collection.id, Scanned: len(keys),
-			}
-			if len(keys) == 0 {
-				if err := validateBackfillCollection(ctx, tx, collection, now); err != nil {
-					return err
-				}
-				progress.Ready = true
-				progress.Done, err = backfillDone(ctx, tx, status.Generation)
-				return err
-			}
+	return runPinned(ctx, s, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, pinSchemaShared, func(tx pgx.Tx) (BackfillProgress, error) {
+		status, err := scanStatus(tx.QueryRow(ctx, capabilitySelect+` for share`))
+		if err != nil {
+			return BackfillProgress{}, fmt.Errorf("read backfill capability: %w", err)
+		}
+		if err := requireState(status, StateDualWrite, 4); err != nil || status.Generation < 1 ||
+			status.MinimumWriterVersion != WriterA {
+			return BackfillProgress{}, ErrInvalidState
+		}
+		now, err := databaseTime(ctx, tx)
+		if err != nil {
+			return BackfillProgress{}, err
+		}
+		collection, found, err := nextBackfillCollection(ctx, tx, status.Generation)
+		if err != nil {
+			return BackfillProgress{}, err
+		}
 
-			live, err := lockBackfillRows(ctx, tx, collection.tableName, keys)
-			if err != nil {
-				return err
+		progress := BackfillProgress{Generation: status.Generation}
+		if found {
+			if err := s.backfillCollection(ctx, tx, collection, now, &progress); err != nil {
+				return BackfillProgress{}, err
 			}
-			ids := make([]uuid.UUID, 0, len(keys))
-			ordinals := make([]int64, 0, len(keys))
-			for _, key := range keys {
-				if _, exists := live[key.id]; !exists {
-					continue
-				}
-				collection.lastAssigned++
-				ids = append(ids, key.id)
-				ordinals = append(ordinals, collection.lastAssigned)
-			}
-			if len(ids) > 0 {
-				table := pgx.Identifier{"app", collection.tableName}.Sanitize()
-				tag, err := tx.Exec(ctx, `insert into pgbase_meta.record_creation_ordinals
+		}
+		progress.Done, err = backfillDone(ctx, tx, status.Generation)
+		return progress, err
+	})
+}
+
+func (s *Service) backfillCollection(ctx context.Context, tx pgx.Tx, collection backfillCollection,
+	now time.Time, progress *BackfillProgress,
+) error {
+	keys, err := readBackfillKeys(ctx, tx, collection, s.backfillBatch)
+	if err != nil {
+		return err
+	}
+	progress.Collection, progress.Scanned = collection.id, len(keys)
+	if len(keys) > 0 {
+		progress.Inserted, err = advanceBackfill(ctx, tx, &collection, keys, progress.Generation, now)
+		if err != nil {
+			return err
+		}
+	}
+	// Empty and short batches share the same final validation. A full batch
+	// leaves the final check to the next transaction.
+	if len(keys) < s.backfillBatch {
+		if err := validateBackfillCollection(ctx, tx, collection, now); err != nil {
+			return err
+		}
+		progress.Ready = true
+	}
+	return nil
+}
+
+// Advance the scan past every key, including rows deleted before locking.
+// Only live records consume ordinals.
+func advanceBackfill(ctx context.Context, tx pgx.Tx, collection *backfillCollection, keys []recordKey,
+	generation int64, now time.Time,
+) (int, error) {
+	live, err := lockBackfillRows(ctx, tx, collection.tableName, keys)
+	if err != nil {
+		return 0, err
+	}
+	ids, ordinals := collection.assignOrdinals(keys, live)
+	if len(ids) > 0 {
+		table := pgx.Identifier{"app", collection.tableName}.Sanitize()
+		tag, err := tx.Exec(ctx, `insert into pgbase_meta.record_creation_ordinals
 					(collection_id, record_id, ordinal)
 					select $1, input.record_id, input.ordinal
 					from unnest($2::uuid[], $3::bigint[]) as input(record_id, ordinal)
 					join `+table+` as root on root.id = input.record_id
 					on conflict (collection_id, record_id) do nothing`, collection.id, ids, ordinals)
-				if err != nil {
-					return fmt.Errorf("insert backfilled record ordinals: %w", err)
-				}
-				if tag.RowsAffected() != int64(len(ids)) {
-					return ErrMembershipDrift
-				}
-			}
-			last := keys[len(keys)-1]
-			tag, err := tx.Exec(ctx, `update pgbase_meta.record_membership_backfills set
+		if err != nil {
+			return 0, fmt.Errorf("insert backfilled record ordinals: %w", err)
+		}
+		if tag.RowsAffected() != int64(len(ids)) {
+			return 0, ErrMembershipDrift
+		}
+	}
+	last := keys[len(keys)-1]
+	tag, err := tx.Exec(ctx, `update pgbase_meta.record_membership_backfills set
 				checkpoint_created_at = $2, checkpoint_record_id = $3,
 				last_assigned_ordinal = $4, updated_at = $5
 				where collection_id = $1 and generation = $6 and state = 'backfilling'`,
-				collection.id, last.createdAt, last.id, collection.lastAssigned, now, status.Generation)
-			if err := rowsAffectedOne(tag, err, "advance record membership backfill"); err != nil {
-				return err
-			}
-			progress.Inserted = len(ids)
-			collection.checkpointCreatedAt = &last.createdAt
-			collection.checkpointRecordID = &last.id
-			if len(keys) < s.backfillBatch {
-				if err := validateBackfillCollection(ctx, tx, collection, now); err != nil {
-					return err
-				}
-				progress.Ready = true
-			}
-			progress.Done, err = backfillDone(ctx, tx, status.Generation)
-			return err
-		})
-	}, nil)
-	if err != nil {
-		return BackfillProgress{}, err
+		collection.id, last.createdAt, last.id, collection.lastAssigned, now, generation)
+	if err := rowsAffectedOne(tag, err, "advance record membership backfill"); err != nil {
+		return 0, err
 	}
-	return progress, nil
+
+	collection.checkpointCreatedAt = &last.createdAt
+	collection.checkpointRecordID = &last.id
+	return len(ids), nil
+}
+
+func (collection *backfillCollection) assignOrdinals(keys []recordKey, live map[uuid.UUID]struct{}) ([]uuid.UUID, []int64) {
+	ids := make([]uuid.UUID, 0, len(keys))
+	ordinals := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		if _, exists := live[key.id]; !exists {
+			continue
+		}
+		collection.lastAssigned++
+		ids = append(ids, key.id)
+		ordinals = append(ordinals, collection.lastAssigned)
+	}
+
+	return ids, ordinals
 }
 
 func nextBackfillCollection(ctx context.Context, tx pgx.Tx, generation int64) (backfillCollection, bool, error) {

@@ -1,3 +1,4 @@
+import { Badge } from "@yakihyuk0728/stratum-ui";
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PaneHeader } from "../components/SplitView";
@@ -28,7 +29,7 @@ export function LogDetail({ id, onClose, onFilterRoute }: LogDetailProps) {
   const rows: [string, ReactNode][] = entry
     ? [
         [t("ops.logs.time"), <>{time(entry.at, true)} <span className="txt-hint mono">{entry.at}</span></>],
-        [t("ops.logs.status"), <span className="chip mono" data-tone={statusTone(entry.status)}>{entry.status}</span>],
+        [t("ops.logs.status"), <Badge className="mono" tone={statusTone(entry.status)}>{entry.status}</Badge>],
         [t("ops.logs.method"), <span className="mono">{entry.method}</span>],
         [t("ops.logs.route"), <span className="mono">{entry.route}</span>],
         [t("ops.logs.duration"), <span className="mono">{String(entry.durationMs)} ms</span>],

@@ -134,7 +134,7 @@ func resolveExpandNode(
 ) (*expandNode, error) {
 	candidates := make([]expandNode, 0, 2)
 	if field, ok := collectionField(current, segment); ok && field.Type == schema.TypeRelation && field.Relation != nil {
-		target, ok := catalogCollectionByID(catalog, field.Relation.TargetCollectionID)
+		target, ok := catalog.CollectionByID(field.Relation.TargetCollectionID)
 		if !ok {
 			return nil, schema.ErrConflict
 		}
@@ -329,13 +329,6 @@ func collectionField(collection schema.Collection, name string) (schema.Field, b
 		}
 	}
 	return schema.Field{}, false
-}
-
-func catalogCollectionByID(catalog schema.Catalog, id uuid.UUID) (schema.Collection, bool) {
-	if id == uuid.Nil {
-		return schema.Collection{}, false
-	}
-	return derivedCatalog(catalog).collectionByID(catalog, id)
 }
 
 func expandBudgetError() error { return validation("expand", "expand_budget_exceeded") }

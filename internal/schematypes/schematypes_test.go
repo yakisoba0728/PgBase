@@ -232,7 +232,7 @@ func TestGenerateDistinguishesResponseNullsFromRequiredInput(t *testing.T) {
 // TestGenerateInputNullMatchesCodec pins create-input nullability to what
 // decodeFieldValueMode in internal/query/codec.go accepts: null clears a
 // non-required scalar, text, select, date, UUID, password or single relation,
-// but editor, geoPoint, multi-select jsonb and multiple relation values (and a
+// but editor, geoPoint and multiple relation values (and a
 // single relation with minSelect) reject null with 422.
 func TestGenerateInputNullMatchesCodec(t *testing.T) {
 	one := 1
@@ -276,12 +276,12 @@ func TestGenerateInputNullMatchesCodec(t *testing.T) {
 	text := string(output)
 	create := text[strings.Index(text, "export type CCreate = {"):]
 	create = create[:strings.Index(create, "};")]
-	for _, nullable := range []string{"f_boolean", "f_integer", "f_bigint", "f_numeric", "f_text", "f_select", "f_password", "f_uuid", "f_timestamptz", "f_single"} {
+	for _, nullable := range []string{"f_boolean", "f_integer", "f_bigint", "f_numeric", "f_text", "f_select", "f_password", "f_uuid", "f_timestamptz", "f_single", "f_multi"} {
 		if !regexp.MustCompile(`(?m)^  ` + nullable + `\?: .* \| null;$`).MatchString(create) {
 			t.Errorf("%s: create input should accept null:\n%s", nullable, create)
 		}
 	}
-	for _, rejected := range []string{"f_editor", "f_geo", "f_multi", "f_multiple", "f_single_min"} {
+	for _, rejected := range []string{"f_editor", "f_geo", "f_multiple", "f_single_min"} {
 		line := regexp.MustCompile(`(?m)^  ` + rejected + `(\?)?: (.*);$`).FindStringSubmatch(create)
 		if line == nil {
 			t.Errorf("%s: missing from create input:\n%s", rejected, create)

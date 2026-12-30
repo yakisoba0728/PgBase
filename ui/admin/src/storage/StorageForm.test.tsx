@@ -12,7 +12,7 @@ const warning = /travel unencrypted/;
 
 it("warns under a backup endpoint that sends archives over plain http", () => {
   render(<StorageFields draft={{ ...draft, endpoint: "http://minio:9000" }} onChange={() => {}} errors={{}} secretConfigured={false} backups />);
-  expect(screen.getByRole("status")).toHaveTextContent(warning);
+  expect(screen.getByText(warning).closest('[role="status"]')).toHaveTextContent(warning);
 });
 
 it("does not warn for https, private IP literals or file storage", () => {

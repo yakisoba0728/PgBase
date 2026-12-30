@@ -49,12 +49,42 @@ func (s *Service) resolveRecordIDInCatalog(ctx context.Context, db recordidentit
 	return internal, nil
 }
 
-// recordIDErrorFirst preserves the pre-transaction error order of an owned
-// update or delete whose ID resolution moved into the main transaction: a
-// record ID error still outranks a later preparation failure.
-func (s *Service) recordIDErrorFirst(ctx context.Context, deferred bool, collectionName string, internal uuid.UUID, public string, err error) error {
-	if deferred {
-		if _, resolveErr := s.resolveRecordID(ctx, collectionName, internal, public); resolveErr != nil {
+// Borrowed updates and deletes resolve the target before preparation. Owned
+// transactions defer it until the schema is pinned, avoiding an extra catalog
+// transaction while resolving the original request on every retry.
+type mutationTarget struct {
+	collection string
+	internal   uuid.UUID
+	public     string
+	deferred   bool
+}
+
+func (s *Service) prepareMutationTarget(ctx context.Context, collection string, internal uuid.UUID, public string) (mutationTarget, error) {
+	_, borrowed, err := s.pool.BorrowedTransaction(ctx)
+	if err != nil {
+		return mutationTarget{}, err
+	}
+	if borrowed {
+		internal, err = s.resolveRecordID(ctx, collection, internal, public)
+		if err != nil {
+			return mutationTarget{}, err
+		}
+	}
+	return mutationTarget{collection: collection, internal: internal, public: public, deferred: !borrowed}, nil
+}
+
+func (s *Service) resolveMutationTarget(ctx context.Context, tx pgx.Tx, catalog schema.Catalog, target mutationTarget) (uuid.UUID, error) {
+	if !target.deferred {
+		return target.internal, nil
+	}
+	return s.resolveRecordIDInCatalog(ctx, tx, catalog, target.collection, target.internal, target.public)
+}
+
+// Record identity errors still outrank later preparation failures even when
+// normal ID resolution was deferred to the main transaction.
+func (s *Service) recordIDErrorFirst(ctx context.Context, target mutationTarget, err error) error {
+	if target.deferred {
+		if _, resolveErr := s.resolveRecordID(ctx, target.collection, target.internal, target.public); resolveErr != nil {
 			return resolveErr
 		}
 	}
@@ -126,7 +156,6 @@ func cloneRecordData(source map[string]any) map[string]any {
 // hidden one.
 func (s *Service) resolveRelationIdentities(ctx context.Context, tx recordidentity.DB, catalog schema.Catalog, collection schema.Collection, principal Principal, input map[string]json.RawMessage) (map[string]json.RawMessage, error) {
 	result := cloneRawInput(input)
-	collections := catalogCollectionsByID(catalog)
 	uniformMissing := principal.Kind == PrincipalUser || principal.Kind == identity.Anonymous
 	type missingTarget struct {
 		collection uuid.UUID
@@ -141,7 +170,7 @@ func (s *Service) resolveRelationIdentities(ctx context.Context, tx recordidenti
 		if !present || string(raw) == "null" {
 			continue
 		}
-		target, ok := collections[field.Relation.TargetCollectionID]
+		target, ok := catalog.CollectionByID(field.Relation.TargetCollectionID)
 		if !ok {
 			return nil, schema.ErrConflict
 		}

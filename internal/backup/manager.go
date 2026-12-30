@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 var ErrBusy = errors.New("another backup operation is running")
@@ -196,19 +197,12 @@ func writeReceipt(path string, value any, publish func(string, string) error) er
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".receipt-")
-	if err != nil {
+	return durablefile.WithSyncedTemp(filepath.Dir(path), ".receipt-", func(file *os.File) error {
+		_, err := file.Write(append(raw, '\n'))
 		return err
-	}
-	name := temporary.Name()
-	defer func() { _ = os.Remove(name) }()
-	_, writeErr := temporary.Write(append(raw, '\n'))
-	err = errors.Join(writeErr, temporary.Sync(), temporary.Close())
-	if err != nil {
-		return err
-	}
-	return publish(name, path)
+	}, func(name string) error { return publish(name, path) }, nil)
 }
+
 func (m *Manager) persistJob(job Job) error {
 	return writeReceipt(filepath.Join(m.options.Directory, job.ID+".job.json"), job, DurableRename)
 }
@@ -418,57 +412,61 @@ func (m *Manager) executeOperation(ctx context.Context, job Job) error {
 		_, err = m.publish(ctx, directory, job.BackupID, time.Time{})
 		return err
 	}
-	file, err := m.options.Repository.Open(ctx, job.BackupID)
-	if err != nil {
-		return err
-	}
-	if err = Progress(ctx, "validating_archive"); err != nil {
-		_ = file.Close()
-		return err
-	}
-	entry, metadataErr := m.options.Repository.Get(ctx, job.BackupID)
-	if metadataErr != nil {
-		_ = file.Close()
-		return metadataErr
-	}
-	verified := newVerifiedReadCloser(file, entry)
-	err = Unpack(ctx, verified, directory)
-	err = errors.Join(err, verified.Close())
-	if err != nil {
+	if err := m.unpackForRestore(ctx, job.BackupID, directory); err != nil {
 		return err
 	}
 	return m.options.Restore(ctx, directory)
 }
 
+// End the repository read lease before switching the application to a new
+// database. A failed validation or failed close must prevent activation.
+func (m *Manager) unpackForRestore(ctx context.Context, id, directory string) (resultErr error) {
+	file, err := m.options.Repository.Open(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	if err := Progress(ctx, "validating_archive"); err != nil {
+		return err
+	}
+	entry, err := m.options.Repository.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return Unpack(ctx, newVerifiedReadCloser(file, entry), directory)
+}
+
+func archiveEntry(id string, manifest Manifest, size int64, digest []byte) Entry {
+	return Entry{ID: id, CreatedAt: manifest.CreatedAt, Size: size, PostgreSQLMajor: manifest.PostgreSQLMajor,
+		SHA256: hex.EncodeToString(digest), StorageFormat: s3StorageFormat}
+}
+
 // publish stores a verified backup directory. A non-zero importedAt marks an
 // uploaded archive and orders it for retention by its upload time.
 func (m *Manager) publish(ctx context.Context, directory, id string, importedAt time.Time) (Entry, error) {
-	file, err := os.CreateTemp(m.options.Directory, ".archive-")
-	if err != nil {
-		return Entry{}, err
-	}
-	name := file.Name()
-	defer func() { _ = os.Remove(name) }()
+	var entry Entry
+	var manifest Manifest
 	digest := sha256.New()
-	manifest, err := packVerifiedArchive(ctx, directory, io.MultiWriter(file, digest), maximumUnpackedBytes)
-	err = errors.Join(err, file.Sync(), file.Close())
-	if err != nil {
-		return Entry{}, err
-	}
-	info, err := os.Stat(name)
-	if err != nil {
-		return Entry{}, err
-	}
-	if info.Size() > MaximumArchiveBytes {
-		return Entry{}, errors.New("backup archive exceeds limit")
-	}
-	entry := Entry{ID: id, CreatedAt: manifest.CreatedAt, Size: info.Size(), PostgreSQLMajor: manifest.PostgreSQLMajor, SHA256: hex.EncodeToString(digest.Sum(nil)), StorageFormat: s3StorageFormat, ImportedAt: importedAt}
-	archive, err := os.Open(name)
-	if err != nil {
-		return Entry{}, err
-	}
-	err = m.options.Repository.Publish(ctx, entry, archive)
-	err = errors.Join(err, archive.Close())
+	err := durablefile.WithSyncedTemp(m.options.Directory, ".archive-", func(file *os.File) error {
+		var err error
+		manifest, err = packVerifiedArchive(ctx, directory, io.MultiWriter(file, digest), maximumUnpackedBytes)
+		return err
+	}, func(name string) error {
+		info, err := os.Stat(name)
+		if err != nil {
+			return err
+		}
+		if info.Size() > MaximumArchiveBytes {
+			return errors.New("backup archive exceeds limit")
+		}
+		entry = archiveEntry(id, manifest, info.Size(), digest.Sum(nil))
+		entry.ImportedAt = importedAt
+		archive, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		return errors.Join(m.options.Repository.Publish(ctx, entry, archive), archive.Close())
+	}, nil)
 	if err != nil {
 		return Entry{}, err
 	}

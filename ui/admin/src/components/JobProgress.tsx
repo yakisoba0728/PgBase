@@ -1,3 +1,4 @@
+import { Progress, Spinner } from "@yakihyuk0728/stratum-ui";
 import type { ReactNode } from "react";
 
 interface JobProgressProps {
@@ -18,10 +19,11 @@ const tones = { running: "accent", done: "success", failed: "danger", attention:
 
 /** One long-running server job: what it is, where it stands, measured progress, and its action. */
 export function JobProgress({ title, detail, meta, state, done, total, error, action }: JobProgressProps) {
-  const measured = total !== undefined && total > 0 && done !== undefined;
+  const measured = total !== undefined && Number.isFinite(total) && total > 0 && done !== undefined && Number.isFinite(done);
+  const value = measured ? Math.min(total, Math.max(0, done)) : 0;
   return (
     <section className="job-progress" data-tone={tones[state]} aria-live="polite" aria-label={title}>
-      {state === "running" ? <span className="loader" aria-hidden /> : <span className="dot" />}
+      {state === "running" ? <Spinner size="sm" aria-hidden /> : <span className="dot" />}
       <div className="job-progress-text">
         <strong>{title}</strong>
         <span>{detail}</span>
@@ -30,8 +32,8 @@ export function JobProgress({ title, detail, meta, state, done, total, error, ac
       </div>
       {measured && (
         <div className="job-progress-bar">
-          <progress className="progress-bar" value={done} max={total} />
-          <span className="mono">{Math.floor((done / total) * 100)}%</span>
+          <Progress label={title} value={value} max={total} />
+          <span className="mono">{Math.floor((value / total) * 100)}%</span>
         </div>
       )}
       {action}

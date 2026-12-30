@@ -335,14 +335,14 @@ func TestExpandCatalogLookupFailsClosedForForgedMapKeysAndDuplicateIDs(t *testin
 	forged := schema.Catalog{Collections: map[string]schema.Collection{
 		"constructor": {ID: id, Name: "actual", TableName: "actual"},
 	}}
-	if _, found := catalogCollectionByID(forged, id); found {
+	if _, found := forged.CollectionByID(id); found {
 		t.Fatal("catalog lookup trusted a map entry whose key did not match its collection name")
 	}
 	duplicate := schema.Catalog{Collections: map[string]schema.Collection{
 		"first":  {ID: id, Name: "first", TableName: "first"},
 		"second": {ID: id, Name: "second", TableName: "second"},
 	}}
-	if _, found := catalogCollectionByID(duplicate, id); found {
+	if _, found := duplicate.CollectionByID(id); found {
 		t.Fatal("catalog lookup accepted duplicate collection IDs")
 	}
 }

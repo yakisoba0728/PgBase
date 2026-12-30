@@ -105,10 +105,6 @@ func migrationHistoryFinding(status migrate.Status) (Finding, bool) {
 	}
 }
 
-func finding(code, message string) Finding {
-	return Finding{Severity: "error", Code: code, Message: message}
-}
-
 // pinDeparseStyles fixes the literal styles PostgreSQL uses when it renders a
 // stored expression back to text. Every drift check that compares pg_get_expr
 // output against a pinned expectation depends on them: an operator or managed

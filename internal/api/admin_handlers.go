@@ -127,7 +127,7 @@ func (e adminEndpoints) setup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeStrictJSON(r, &input); err != nil {
 		outcome = observability.OutcomeValidation
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	if e.auth == nil {
@@ -138,7 +138,7 @@ func (e adminEndpoints) setup(w http.ResponseWriter, r *http.Request) {
 	subject, ok := clientAddress(r, currentTrustedProxies(e.trustedProxies))
 	if !ok {
 		outcome = observability.OutcomeValidation
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	session, err := e.auth.Setup(r.Context(), input.SetupToken, input.Email, input.Password, subject)
@@ -165,7 +165,7 @@ func (e adminEndpoints) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeStrictJSON(r, &input); err != nil {
 		outcome = observability.OutcomeValidation
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	if e.auth == nil {
@@ -178,7 +178,7 @@ func (e adminEndpoints) login(w http.ResponseWriter, r *http.Request) {
 	subject, ok := clientIP(r, currentTrustedProxies(e.trustedProxies))
 	if !ok {
 		outcome = observability.OutcomeValidation
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	var session adminauth.Session
@@ -202,7 +202,7 @@ func (e adminEndpoints) requestPasswordReset(w http.ResponseWriter, r *http.Requ
 		Email string `json:"email"`
 	}
 	if err := decodeStrictJSON(r, &input); err != nil {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	service, ok := e.auth.(adminPasswordReset)
@@ -212,7 +212,7 @@ func (e adminEndpoints) requestPasswordReset(w http.ResponseWriter, r *http.Requ
 	}
 	address, ok := clientIP(r, currentTrustedProxies(e.trustedProxies))
 	if !ok {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	if err := service.RequestPasswordReset(r.Context(), input.Email, address); err != nil {
@@ -229,7 +229,7 @@ func (e adminEndpoints) confirmPasswordReset(w http.ResponseWriter, r *http.Requ
 		NewPassword string `json:"newPassword"`
 	}
 	if err := decodeStrictJSON(r, &input); err != nil {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	service, ok := e.auth.(adminPasswordReset)
@@ -254,7 +254,7 @@ func (e adminEndpoints) completeEmailOTP(w http.ResponseWriter, r *http.Request)
 		OTPCode string `json:"otpCode"`
 	}
 	if err := decodeStrictJSON(r, &input); err != nil {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	service, ok := e.auth.(adminEmailOTP)
@@ -264,7 +264,7 @@ func (e adminEndpoints) completeEmailOTP(w http.ResponseWriter, r *http.Request)
 	}
 	address, ok := clientIP(r, currentTrustedProxies(e.trustedProxies))
 	if !ok {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	session, err := service.CompleteEmailOTPWithTOTP(r.Context(), input.OTPID, input.Code, address, input.OTPCode)

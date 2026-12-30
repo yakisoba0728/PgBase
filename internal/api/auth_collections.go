@@ -2,11 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/schema"
@@ -109,25 +106,33 @@ func (e authCollectionEndpoints) methods(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, methods)
 }
 
-func (e authCollectionEndpoints) otpRequest(w http.ResponseWriter, r *http.Request) {
-	projection, ok := compileAuthProjection(w, r)
-	if !ok {
-		return
-	}
+func (e authCollectionEndpoints) emailRequest(w http.ResponseWriter, r *http.Request) (uuid.UUID, string, string, bool) {
 	collection, err := e.resolve(r)
 	var in struct {
 		Email string `json:"email"`
 	}
 	if err != nil || decodeStrictJSON(r, &in) != nil {
 		writeUserAuthError(w, r, userauth.ErrValidation)
-		return
+		return uuid.Nil, "", "", false
 	}
 	address, ok := clientAddress(r, e.dependencies.trustedProxies())
 	if !ok {
 		writeUserAuthError(w, r, userauth.ErrValidation)
+		return uuid.Nil, "", "", false
+	}
+	return collection.ID, in.Email, address, true
+}
+
+func (e authCollectionEndpoints) otpRequest(w http.ResponseWriter, r *http.Request) {
+	projection, ok := compileAuthProjection(w, r)
+	if !ok {
 		return
 	}
-	value, err := e.dependencies.AuthCollections.RequestEmailOTPInCollection(r.Context(), collection.ID, in.Email, address)
+	collectionID, email, address, ok := e.emailRequest(w, r)
+	if !ok {
+		return
+	}
+	value, err := e.dependencies.AuthCollections.RequestEmailOTPInCollection(r.Context(), collectionID, email, address)
 	if err != nil {
 		writeUserAuthError(w, r, err)
 		return
@@ -154,7 +159,7 @@ func (e authCollectionEndpoints) otpComplete(w http.ResponseWriter, r *http.Requ
 		writeUserAuthError(w, r, err)
 		return
 	}
-	writeAuthProjectedJSON(w, http.StatusOK, projection, userSessionResponse{Token: value.RawToken, User: publicUser(value.User), ExpiresAt: value.ExpiresAt})
+	writeAuthProjectedJSON(w, http.StatusOK, projection, signInSession(value))
 }
 func (e authCollectionEndpoints) oauthStart(w http.ResponseWriter, r *http.Request) {
 	projection, ok := compileAuthProjection(w, r)
@@ -181,8 +186,7 @@ func (e authCollectionEndpoints) oauthStart(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var value userauth.OAuthAuthorization
-	if in.Provider == "apple" && e.dependencies.PublicURL != nil {
-		bridge := e.dependencies.PublicURL.ResolveReference(&url.URL{Path: "/api/v1/auth/oauth/apple/callback"}).String()
+	if bridge := e.dependencies.oauthBridge(in.Provider); bridge != "" {
 		value, err = e.dependencies.AuthCollections.BeginOAuthInCollectionWithProviderRedirect(requestContext, collection.ID, in.Provider, in.RedirectURI, bridge, address)
 	} else {
 		value, err = e.dependencies.AuthCollections.BeginOAuthInCollection(requestContext, collection.ID, in.Provider, in.RedirectURI, address)
@@ -191,14 +195,7 @@ func (e authCollectionEndpoints) oauthStart(w http.ResponseWriter, r *http.Reque
 		writeUserAuthError(w, r, err)
 		return
 	}
-	writeAuthProjectedJSON(w, http.StatusOK, projection, struct {
-		AuthorizationURL    string    `json:"authorizationUrl"`
-		ExpiresAt           time.Time `json:"expiresAt"`
-		State               string    `json:"state"`
-		CodeVerifier        string    `json:"codeVerifier"`
-		CodeChallenge       string    `json:"codeChallenge"`
-		CodeChallengeMethod string    `json:"codeChallengeMethod"`
-	}{value.AuthorizationURL, value.ExpiresAt, value.State, value.CodeVerifier, value.CodeChallenge, value.CodeChallengeMethod})
+	writeAuthProjectedJSON(w, http.StatusOK, projection, oauthResponse(value))
 }
 
 func authCollectionResponse(v userauth.AuthCollection) any {
@@ -324,18 +321,8 @@ func (e authCollectionEndpoints) credentials(register bool) http.Handler {
 			writeUserAuthError(w, r, userauth.ErrInvalidCredentials)
 			return
 		}
-		var in struct {
-			Email    string          `json:"email"`
-			Password string          `json:"password"`
-			Fields   json.RawMessage `json:"fields"`
-		}
-		if decodeStrictJSON(r, &in) != nil || !register && in.Fields != nil {
-			writeUserAuthError(w, r, userauth.ErrValidation)
-			return
-		}
-		address, ok := clientAddress(r, e.dependencies.trustedProxies())
+		in, address, ok := e.dependencies.readCredentials(w, r, register)
 		if !ok {
-			writeUserAuthError(w, r, userauth.ErrValidation)
 			return
 		}
 		var session userauth.Session
@@ -344,32 +331,15 @@ func (e authCollectionEndpoints) credentials(register bool) http.Handler {
 		} else {
 			session, err = e.dependencies.AuthCollections.LoginInCollection(r.Context(), collection.ID, in.Email, in.Password, address)
 		}
-		if err != nil {
-			writeUserAuthError(w, r, err)
-			return
-		}
-		status := http.StatusOK
-		if register {
-			status = http.StatusCreated
-		}
-		writeAuthProjectedJSON(w, status, projection, userSessionResponse{Token: session.RawToken, User: publicUser(session.User), ExpiresAt: session.ExpiresAt})
+		writeCredentialSession(w, r, projection, register, session, err)
 	})
 }
 func (e authCollectionEndpoints) reset(w http.ResponseWriter, r *http.Request) {
-	collection, err := e.resolve(r)
-	var in struct {
-		Email string `json:"email"`
-	}
-	if err != nil || decodeStrictJSON(r, &in) != nil {
-		writeUserAuthError(w, r, userauth.ErrValidation)
-		return
-	}
-	address, ok := clientAddress(r, e.dependencies.trustedProxies())
+	collectionID, email, address, ok := e.emailRequest(w, r)
 	if !ok {
-		writeUserAuthError(w, r, userauth.ErrValidation)
 		return
 	}
-	if err := e.dependencies.AuthCollections.RequestPasswordResetInCollection(r.Context(), collection.ID, in.Email, address); err != nil {
+	if err := e.dependencies.AuthCollections.RequestPasswordResetInCollection(r.Context(), collectionID, email, address); err != nil {
 		writeUserAuthError(w, r, err)
 		return
 	}

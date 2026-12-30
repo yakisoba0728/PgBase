@@ -29,23 +29,21 @@ func (r *Runner) Status(ctx context.Context) (status Status, err error) {
 	if err != nil {
 		return Status{}, err
 	}
-	empty := inspectHistory(r.migrations, nil)
-	status.Latest = empty.latest
-	applied, present, err := readAppliedIfPresent(ctx, r.pool)
+	if len(r.migrations) > 0 {
+		status.Latest = r.migrations[len(r.migrations)-1].Version
+	}
+	applied, _, err := readAppliedIfPresent(ctx, r.pool)
 	if err != nil {
 		var issue *HistoryIssue
-		if errors.As(err, &issue) {
-			status.Current = issue.appliedVersion
-			status.Dirty = true
-			status.Issue = issue
-			return status, nil
+		if !errors.As(err, &issue) {
+			return Status{}, err
 		}
-		return Status{}, err
-	}
-	if !present {
-		status.Compatible = policy.compatible(empty.state)
+		status.Current = issue.appliedVersion
+		status.Dirty = true
+		status.Issue = issue
 		return status, nil
 	}
+	// An absent ledger is equivalent to an empty one for status reads.
 	history := inspectHistory(r.migrations, applied)
 	if history.err != nil {
 		return Status{}, history.err

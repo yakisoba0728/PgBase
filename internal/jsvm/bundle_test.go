@@ -217,6 +217,7 @@ func TestLoadBundleBoundsJobTimeout(t *testing.T) {
 		{`"timeoutMs":300000,`, true},
 		{`"timeoutMs":-1,`, false},
 		{`"timeoutMs":300001,`, false},
+		{`"timeoutMs":9223372036854775807,`, false},
 	} {
 		directory := t.TempDir()
 		writeFile(t, directory, "pgbase.scripts.json", `{

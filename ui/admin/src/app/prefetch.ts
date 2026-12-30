@@ -35,6 +35,10 @@ export function navTarget(pathname: string): string {
  */
 export function warmPath(pathname: string, search = "") {
   preloadScreen(pathname);
+  prefetchData(pathname, search);
+}
+
+export function prefetchData(pathname: string, search: string) {
   const [section = "", name, tab] = pathname.replace(/^\/+/, "").split("/");
   const params = new URLSearchParams(search);
   const run = (task: () => Promise<unknown>) => void task().catch(() => {});

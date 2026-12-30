@@ -3,9 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"slices"
@@ -25,12 +23,11 @@ type watchedJavaScriptSnapshot struct {
 var errWatchedApplicationStopped = errors.New("watched PgBase application stopped without an error")
 
 func runJavaScriptWatch(ctx context.Context, args []string, env environment, streams IO) error {
-	flags := flag.NewFlagSet("js serve", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("js serve")
 	watch := flags.Bool("watch", false, "")
 	directory := flags.String("dir", "", "")
 	poll := flags.Duration("poll", 250*time.Millisecond, "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || !*watch || *poll < 50*time.Millisecond || *poll > 5*time.Second {
+	if !parseFlagsOnly(flags, args) || !*watch || *poll < 50*time.Millisecond || *poll > 5*time.Second {
 		return configurationError{err: errors.New("invalid JavaScript watch usage"), message: javaScriptUsage}
 	}
 	options, err := config.LoadEnv(javaScriptEnvironment(env, *directory))

@@ -1,3 +1,4 @@
+import { authCollectionTabs, authCollectionURL, authRoot as root, isAuthView, type AuthView } from "../app/collectionRoutes";
 import { useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,9 +23,6 @@ import { administrationQuery, authCollectionsQuery, refreshUserLists, tokenPolic
 import { TokensTab } from "./TokensTab";
 import "../styles/auth.css";
 
-const tabs = ["policy", "providers", "tokens", "mail"] as const;
-type Tab = (typeof tabs)[number];
-const root = "/auth/collections";
 // The built-in "users" collection cannot be deleted (userauth.DefaultCollectionID).
 const defaultCollectionId = "00000000-0000-0000-0000-000000000001";
 
@@ -51,8 +49,8 @@ export function AuthCollectionsIndex() {
               </thead>
               <tbody>
                 {collections.map((collection) => (
-                  <Row key={collection.id} className="auth-link-row" onOpen={() => navigate(`${root}/${encodeURIComponent(collection.name)}`)}>
-                    <td><Link className="mono" to={`${root}/${encodeURIComponent(collection.name)}`}>{collection.name}</Link></td>
+                  <Row key={collection.id} className="auth-link-row" onOpen={() => navigate(authCollectionURL(collection.name))}>
+                    <td><Link className="mono" to={authCollectionURL(collection.name)}>{collection.name}</Link></td>
                     <td><span className="dot" data-tone={collection.registrationEnabled ? "success" : undefined}>{collection.registrationEnabled ? t("auth.on") : t("auth.off")}</span></td>
                     <td className="num">{collection.fields.filter((field) => !field.system).length}</td>
                     <td className="mono">{collection.recordId?.kind ?? "uuid"}</td>
@@ -73,7 +71,7 @@ export function AuthCollectionView({ name, tab }: { name: string; tab?: string }
   const t = useT();
   const query = useQuery(authCollectionsQuery);
   const collection = query.data?.find((candidate) => candidate.name === name);
-  if (tab && !tabs.includes(tab as Tab)) return <Navigate to={`${root}/${encodeURIComponent(name)}`} replace />;
+  if (tab !== undefined && !isAuthView(tab)) return <Navigate to={authCollectionURL(name)} replace />;
   if (query.isPending) return <PageSkeleton />;
   const crumb = <Link to={root}>{t("nav.authCollections")}</Link>;
   if (!collection) {
@@ -83,16 +81,15 @@ export function AuthCollectionView({ name, tab }: { name: string; tab?: string }
       </Page>
     );
   }
-  const base = `${root}/${encodeURIComponent(collection.name)}`;
-  const pageTabs = tabs.map((value) => ({ to: value === "policy" ? base : `${base}/${value}`, label: t(`auth.tab.${value}`), end: value === "policy" }));
+  const pageTabs = authCollectionTabs(t, collection.name);
   return (
     <Page title={collection.name} crumb={crumb} tabs={pageTabs}>
-      <TabBody key={collection.id} collection={collection} tab={(tab as Tab | undefined) ?? "policy"} />
+      <TabBody key={collection.id} collection={collection} tab={tab ?? "policy"} />
     </Page>
   );
 }
 
-function TabBody({ collection, tab }: { collection: AuthCollection; tab: Tab }) {
+function TabBody({ collection, tab }: { collection: AuthCollection; tab: AuthView }) {
   const administration = useQuery(administrationQuery(collection.id));
   const tokens = useQuery({ ...tokenPoliciesQuery(collection.id), enabled: tab === "tokens" });
   // Forms are keyed by the loaded data so a save or reload starts them from the stored state.

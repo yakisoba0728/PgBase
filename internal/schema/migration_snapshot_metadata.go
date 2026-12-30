@@ -2,10 +2,6 @@ package schema
 
 func migrationSnapshotPointer[T any](value T) *T { return &value }
 
-func migrationSnapshotIndex(index Index) IndexInput {
-	return indexInputFromCatalog(index)
-}
-
 // migrationSnapshotMatches treats metadata added after the original v1 shape
 // as inherited when it is absent from an older snapshot. Presence still makes
 // every value, including false and the empty compatibility name, significant.

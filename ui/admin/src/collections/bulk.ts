@@ -117,6 +117,17 @@ export interface DeleteOutcome {
   stopped: boolean;
 }
 
+/** A filtered retry must keep its filter. Never move uncertain or filtered
+ * failures into the ordinary id-only selection. Preserve selections made during the run. */
+export function selectionAfterDelete(previous: ReadonlySet<string>, ids: string[], filtered: boolean, outcome: DeleteOutcome) {
+  const next = new Set(previous);
+  if (filtered) ids.forEach((id) => next.delete(id));
+  else outcome.failed.forEach((id) => next.add(id));
+  outcome.deleted.forEach((id) => next.delete(id));
+  outcome.unconfirmed.forEach((id) => next.delete(id));
+  return next;
+}
+
 const singleChunk = 24;
 // Marks a single delete that was never sent because the run was stopped.
 const skipped = Symbol("skipped");

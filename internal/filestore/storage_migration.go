@@ -2,11 +2,11 @@ package filestore
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,7 +77,7 @@ func (s *ObjectMigrationService) Start(ctx context.Context, id uuid.UUID, destin
 		var existingHash []byte
 		existingErr := tx.QueryRow(ctx, `select request_hash,id,status,copied_objects,total_objects,failure,created_at,updated_at from pgbase_meta.file_storage_migrations where id=$1`, id).Scan(&existingHash, &result.ID, &result.Status, &result.CopiedObjects, &result.TotalObjects, &result.Failure, &result.CreatedAt, &result.UpdatedAt)
 		if existingErr == nil {
-			if !equalBytes(existingHash, requestHash[:]) {
+			if !hmac.Equal(existingHash, requestHash[:]) {
 				return ErrStorageConflict
 			}
 			return nil
@@ -457,13 +457,7 @@ func (s *ObjectMigrationService) copyOne(ctx context.Context, id uuid.UUID) (boo
 		return false, checkErr
 	}
 	if canceled {
-		if created {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			_ = destination.Delete(cleanup, key)
-		}
-		_, err = s.controller.pool.Exec(ctx, `update pgbase_meta.file_storage_migration_objects set status='failed',failure='migration canceled',claim_token=null,claim_expires_at=null,updated_at=CURRENT_TIMESTAMP where migration_id=$1 and object_key=$2 and claim_token=$3`, id, key, claim)
-		return true, err
+		return true, s.cancelCopiedObject(ctx, destination, id, key, claim, created)
 	}
 	_, err = s.controller.pool.Exec(ctx, `with changed as (update pgbase_meta.file_storage_migration_objects set status='verified',size_bytes=$3,sha256=$4,created_destination=created_destination or $6,failure='',claim_token=null,claim_expires_at=null,updated_at=CURRENT_TIMESTAMP where migration_id=$1 and object_key=$2 and status='copying' and claim_token=$5 and exists(select 1 from pgbase_meta.file_storage_migrations where id=$1 and not cancel_requested) returning 1) update pgbase_meta.file_storage_migrations set copied_objects=copied_objects+(select count(*) from changed),updated_at=CURRENT_TIMESTAMP where id=$1`, id, key, size, digest, claim, created)
 	if err != nil {
@@ -473,115 +467,20 @@ func (s *ObjectMigrationService) copyOne(ctx context.Context, id uuid.UUID) (boo
 	if err = s.controller.pool.QueryRow(ctx, `select status from pgbase_meta.file_storage_migration_objects where migration_id=$1 and object_key=$2`, id, key).Scan(&finalStatus); err != nil {
 		return false, err
 	}
-	if finalStatus != "verified" && created {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_ = destination.Delete(cleanup, key)
-	}
 	if finalStatus != "verified" {
-		_, err = s.controller.pool.Exec(ctx, `update pgbase_meta.file_storage_migration_objects set status='failed',failure='migration canceled',claim_token=null,claim_expires_at=null,updated_at=CURRENT_TIMESTAMP where migration_id=$1 and object_key=$2 and claim_token=$3`, id, key, claim)
-		if err != nil {
+		if err := s.cancelCopiedObject(ctx, destination, id, key, claim, created); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-func copyVerifiedWithIntent(ctx context.Context, source, destination ObjectStore, key, scratchDirectory string, beforeCreate func() error) (int64, []byte, bool, error) {
-	in, err := source.Open(ctx, key)
-	if err != nil {
-		return 0, nil, false, err
+func (s *ObjectMigrationService) cancelCopiedObject(ctx context.Context, destination ObjectStore, id uuid.UUID, key string, claim uuid.UUID, created bool) error {
+	if created {
+		discardMigrationCopy(ctx, destination, key)
 	}
-	defer func() { _ = in.Close() }()
-	tmp, err := os.CreateTemp(scratchDirectory, "pgbase-storage-migration-*")
-	if err != nil {
-		return 0, nil, false, fmt.Errorf("create storage migration scratch file: %w", err)
-	}
-	// Unlink on filesystems that allow it so an interrupted worker leaves nothing behind.
-	if name := tmp.Name(); os.Remove(name) != nil {
-		defer func() { _ = os.Remove(name) }()
-	}
-	defer func() { _ = tmp.Close() }()
-	hash := sha256.New()
-	size, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(&contextReader{ctx: ctx, reader: in}, maximumMigrationObjectBytes+1))
-	if err != nil {
-		return 0, nil, false, err
-	}
-	if size > maximumMigrationObjectBytes {
-		return 0, nil, false, ErrInvalid
-	}
-	digest := hash.Sum(nil)
-	existing, existingErr := destination.Open(ctx, key)
-	if existingErr == nil {
-		existingHash := sha256.New()
-		existingSize, readErr := io.Copy(existingHash, io.LimitReader(&contextReader{ctx: ctx, reader: existing}, maximumMigrationObjectBytes+1))
-		closeErr := existing.Close()
-		if readErr != nil {
-			return 0, nil, false, readErr
-		}
-		if closeErr != nil {
-			return 0, nil, false, closeErr
-		}
-		if existingSize == size && equalBytes(existingHash.Sum(nil), digest) {
-			return size, digest, false, nil
-		}
-		return 0, nil, false, ErrStorageConflict
-	}
-	if !errors.Is(existingErr, ErrNotFound) {
-		// Never write over an unknown destination state: the existence check
-		// is what protects a different object already stored at this key.
-		if s3AccessDenied(existingErr) {
-			return 0, nil, false, fmt.Errorf("%w: %v", ErrStorageMissingObjectDenied, existingErr)
-		}
-		return 0, nil, false, existingErr
-	}
-	if beforeCreate != nil {
-		if err := beforeCreate(); err != nil {
-			return 0, nil, false, err
-		}
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return 0, nil, false, err
-	}
-	err = destination.Put(ctx, key, tmp)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	out, err := destination.Open(ctx, key)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	verified := sha256.New()
-	verifiedSize, readErr := io.Copy(verified, io.LimitReader(&contextReader{ctx: ctx, reader: out}, maximumMigrationObjectBytes+1))
-	closeErr := out.Close()
-	if readErr != nil {
-		err = readErr
-	} else if closeErr != nil {
-		err = closeErr
-	}
-	if err != nil || verifiedSize != size || !equalBytes(digest, verified.Sum(nil)) {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_ = destination.Delete(cleanup, key)
-		if err == nil {
-			err = errors.New("copied object digest mismatch")
-		}
-		return 0, nil, false, err
-	}
-	return size, digest, true, nil
-}
-
-const maximumMigrationObjectBytes int64 = 8 << 30
-
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	var different byte
-	for i := range a {
-		different |= a[i] ^ b[i]
-	}
-	return different == 0
+	_, err := s.controller.pool.Exec(ctx, `update pgbase_meta.file_storage_migration_objects set status='failed',failure='migration canceled',claim_token=null,claim_expires_at=null,updated_at=CURRENT_TIMESTAMP where migration_id=$1 and object_key=$2 and claim_token=$3`, id, key, claim)
+	return err
 }
 
 func (s *ObjectMigrationService) activate(ctx context.Context, id uuid.UUID) (bool, error) {

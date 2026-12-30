@@ -5,8 +5,12 @@ import (
 	"unicode"
 )
 
+func validRateLabelLength(label string) bool {
+	return len(label) > 0 && len(label) <= 256
+}
+
 func validAPIRateLabel(label string) bool {
-	if len(label) == 0 || len(label) > 256 {
+	if !validRateLabelLength(label) {
 		return false
 	}
 	if !strings.HasPrefix(label, "/") {

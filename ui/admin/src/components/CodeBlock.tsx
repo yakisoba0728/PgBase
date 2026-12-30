@@ -9,17 +9,20 @@ interface CodeBlockProps {
   wrap?: boolean;
 }
 
-/** Read-only code or JSON in a bounded scroll area, with a copy button. */
+/** Stratum's code block with a named scroll region, PgBase clipboard feedback
+ * and a separate warning for each destructive statement in a schema plan. */
 export function CodeBlock({ text, label, wrap }: CodeBlockProps) {
   const parts = typeof text === "string" ? [{ text }] : text;
   return (
     <div className="code-block" data-wrap={wrap ? "" : undefined}>
-      <div className="code-block-body" tabIndex={0} role="region" aria-label={label}>
-        {parts.map((part, position) => (
-          <pre key={position} className="mono" data-danger={part.danger ? "" : undefined}>{part.text}</pre>
-        ))}
-      </div>
-      <CopyButton className="code-block-copy" value={() => parts.map((part) => part.text).join(typeof text === "string" ? "" : ";\n\n")} />
+      <pre className="code-block-pre" tabIndex={0} role="region" aria-label={label}>
+        <code>
+          {parts.map((part, position) => (
+            <span key={position} className="code-line" data-danger={part.danger ? "" : undefined}>{part.text}</span>
+          ))}
+        </code>
+      </pre>
+      <CopyButton size="xs" className="code-block-copy" value={() => typeof text === "string" ? text : text.map((part) => part.text).join(";\n\n")} />
     </div>
   );
 }

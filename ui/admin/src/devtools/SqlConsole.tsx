@@ -1,3 +1,4 @@
+import { Badge } from "@yakihyuk0728/stratum-ui";
 import { useState, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { keyLabel } from "../app/keys";
@@ -205,8 +206,8 @@ function Workbench({ settings, executions, more }: WorkbenchProps) {
                     }}
                   >
                     <span className="dt-history-meta">
-                      <span className="chip" data-tone={statusTone[execution.status]}>{t(`devtools.sql.status.${execution.status}`)}</span>
-                      {execution.mode === "write" && <span className="chip" data-tone="warning">{t("devtools.sql.mode.write")}</span>}
+                      <Badge tone={statusTone[execution.status]}>{t(`devtools.sql.status.${execution.status}`)}</Badge>
+                      {execution.mode === "write" && <Badge tone="warning">{t("devtools.sql.mode.write")}</Badge>}
                       <span className="mono dt-muted">{time(execution.createdAt)}</span>
                     </span>
                     <span className={text === undefined ? "dt-history-sql dt-muted" : "dt-history-sql mono"}>{text ?? t("devtools.sql.notStored")}</span>

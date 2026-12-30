@@ -119,18 +119,18 @@ func (e schemaEndpoints) operationHistory(w http.ResponseWriter, r *http.Request
 	}
 	values, err := neturl.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	if duplicateSingleton(values, "limit", "cursor") {
-		writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+		writeInvalidRequest(w, r)
 		return
 	}
 	limit := 0
 	if raw := values.Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 0 || parsed > maximumOperationHistoryLimit {
-			writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+			writeInvalidRequest(w, r)
 			return
 		}
 		limit = parsed

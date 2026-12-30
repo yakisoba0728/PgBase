@@ -114,16 +114,23 @@ type Cell struct {
 	Text string   `json:"text,omitempty"`
 }
 
-func (cell Cell) MarshalJSON() ([]byte, error) {
-	if cell.Kind == CellNull {
-		return json.Marshal(struct {
-			Kind CellKind `json:"kind"`
-		}{Kind: cell.Kind})
+// cellJSON omits text only for a null cell. A non-null empty string still
+// contributes its text key to the response and the result byte budget.
+type cellJSON struct {
+	Kind CellKind `json:"kind"`
+	Text *string  `json:"text,omitempty"`
+}
+
+func (cell *Cell) wireValue() cellJSON {
+	value := cellJSON{Kind: cell.Kind}
+	if cell.Kind != CellNull {
+		value.Text = &cell.Text
 	}
-	return json.Marshal(struct {
-		Kind CellKind `json:"kind"`
-		Text string   `json:"text"`
-	}{Kind: cell.Kind, Text: cell.Text})
+	return value
+}
+
+func (cell Cell) MarshalJSON() ([]byte, error) {
+	return json.Marshal(cell.wireValue())
 }
 
 type Column struct {
@@ -365,12 +372,18 @@ func writeDigestField(writer digestWriter, value []byte) {
 }
 
 func EncodeCells(cells []Cell) ([]byte, error) {
-	for index, cell := range cells {
-		if err := validateCell(cell); err != nil {
+	// Marshal the row in one pass without invoking MarshalJSON per cell.
+	var values []cellJSON
+	if cells != nil {
+		values = make([]cellJSON, len(cells))
+	}
+	for index := range cells {
+		if err := validateCell(cells[index]); err != nil {
 			return nil, fmt.Errorf("cell %d: %w", index, err)
 		}
+		values[index] = cells[index].wireValue()
 	}
-	return json.Marshal(cells)
+	return json.Marshal(values)
 }
 
 func validateCell(cell Cell) error {
@@ -414,6 +427,10 @@ func CloneExecution(execution Execution) Execution {
 	clone := execution
 	if execution.Result != nil {
 		result := *execution.Result
+		if result.Committed != nil {
+			committed := *result.Committed
+			result.Committed = &committed
+		}
 		result.Statements = make([]StatementResult, len(execution.Result.Statements))
 		for statementIndex, source := range execution.Result.Statements {
 			statement := source

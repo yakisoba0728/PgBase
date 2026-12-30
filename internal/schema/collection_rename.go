@@ -1,7 +1,6 @@
 package schema
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -31,14 +30,9 @@ func planViewRename(catalog Catalog, current Collection, input UpdateCollectionI
 func updateFieldsFromCatalog(catalog Catalog, current Collection) ([]FieldInput, error) {
 	fields := make([]FieldInput, 0, len(current.Fields))
 	for _, field := range current.Fields {
-		system := field.System
-		value := FieldInput{ID: &field.ID, Name: field.Name, Type: field.Type, Required: field.Required, Unique: field.Unique, Indexed: field.Indexed, Default: append(json.RawMessage(nil), field.Default...), Options: cloneFieldOptionsPointer(field.Options), Hidden: field.Hidden, Presentable: field.Presentable, Help: field.Help, System: &system}
-		if field.Relation != nil {
-			target, ok := collectionByID(catalog, field.Relation.TargetCollectionID)
-			if !ok {
-				return nil, ErrConflict
-			}
-			value.Relation = &RelationInput{TargetCollection: target.Name, Cardinality: field.Relation.Cardinality, MinSelect: intPointer(field.Relation.MinSelect), MaxSelect: intPointer(field.Relation.MaxSelect), OnDelete: field.Relation.OnDelete}
+		value, err := existingFieldInput(catalog, field)
+		if err != nil {
+			return nil, ErrConflict
 		}
 		fields = append(fields, value)
 	}

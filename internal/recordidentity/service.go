@@ -39,6 +39,8 @@ func New(randomSource io.Reader) *Service {
 	return &Service{random: randomSource}
 }
 
+const reserveBaseSQL = `insert into pgbase_meta.record_identities(collection_id,collection_kind,scope_id,internal_id,external_id) values($1,'base',$1,$2,$3) ON CONFLICT DO NOTHING`
+
 // Reserve binds a caller-provided external ID or generates one when omitted.
 // It must run in the same transaction as the record insert.
 func (s *Service) Reserve(ctx context.Context, db DB, collection schema.Collection, internal uuid.UUID, requested *string) (string, error) {
@@ -46,56 +48,78 @@ func (s *Service) Reserve(ctx context.Context, db DB, collection schema.Collecti
 		return "", ErrInvalid
 	}
 	if collection.RecordID.Kind != schema.RecordIDText {
-		if requested != nil && *requested != internal.String() {
-			return "", ErrInvalid
-		}
-		return internal.String(), nil
+		return requestedUUID(internal, requested)
 	}
-	if requested != nil {
-		if schema.ValidateRecordIDValue(collection.RecordID, *requested) != "" {
-			return "", ErrInvalid
-		}
-		if err := reserve(ctx, db, collection.ID, internal, *requested); err != nil {
-			return "", err
-		}
-		return *requested, nil
-	}
-	if collection.RecordID.AutogeneratePattern == "" {
-		return "", ErrInvalid
-	}
-	for attempt := 0; attempt < generatedAttempts; attempt++ {
-		candidate, err := fieldvalue.RandomStringByPattern(s.random, collection.RecordID.AutogeneratePattern)
-		if err != nil || schema.ValidateRecordIDValue(collection.RecordID, candidate) != "" {
-			return "", ErrInvalid
-		}
-		if err := reserve(ctx, db, collection.ID, internal, candidate); err == nil {
-			return candidate, nil
-		} else if !errors.Is(err, ErrConflict) {
-			return "", err
-		}
-	}
-	return "", ErrConflict
+	binding := reservation{statement: reserveBaseSQL, collectionID: collection.ID, internal: internal}
+	return s.reserveText(ctx, db, binding, collection.RecordID, requested)
 }
 
-func reserve(ctx context.Context, db DB, collectionID, internal uuid.UUID, external string) error {
-	tag, err := db.Exec(ctx, `insert into pgbase_meta.record_identities(collection_id,collection_kind,scope_id,internal_id,external_id) values($1,'base',$1,$2,$3) ON CONFLICT DO NOTHING`, collectionID, internal, external)
+func requestedUUID(internal uuid.UUID, requested *string) (string, error) {
+	public := internal.String()
+	if requested != nil && *requested != public {
+		return "", ErrInvalid
+	}
+	return public, nil
+}
+
+type reservation struct {
+	statement              string
+	collectionID, internal uuid.UUID
+}
+
+func (r reservation) insert(ctx context.Context, db DB, external string) error {
+	tag, err := db.Exec(ctx, r.statement, r.collectionID, r.internal, external)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrConflict
 	}
 	return err
 }
 
+// Both identity scopes validate exact text before insertion. Only generated
+// values can be retried after a collision.
+func (s *Service) reserveText(ctx context.Context, db DB, binding reservation, policy schema.RecordIDPolicy, requested *string) (string, error) {
+	store := func(value string) (string, error) {
+		if schema.ValidateRecordIDValue(policy, value) != "" {
+			return "", ErrInvalid
+		}
+		if err := binding.insert(ctx, db, value); err != nil {
+			return "", err
+		}
+		return value, nil
+	}
+	if requested != nil {
+		return store(*requested)
+	}
+	if policy.AutogeneratePattern == "" {
+		return "", ErrInvalid
+	}
+	for range generatedAttempts {
+		candidate, err := fieldvalue.RandomStringByPattern(s.random, policy.AutogeneratePattern)
+		if err != nil {
+			return "", ErrInvalid
+		}
+		if public, err := store(candidate); !errors.Is(err, ErrConflict) {
+			return public, err
+		}
+	}
+	return "", ErrConflict
+}
+
 func identityCollectionID(collection schema.Collection) uuid.UUID {
 	return collection.AccessCollectionID()
 }
 
+func parsePublicUUID(public string) (uuid.UUID, error) {
+	id, err := uuid.Parse(public)
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, ErrInvalid
+	}
+	return id, nil
+}
+
 func (s *Service) Resolve(ctx context.Context, db DB, collection schema.Collection, public string) (uuid.UUID, error) {
 	if collection.RecordID.Kind != schema.RecordIDText {
-		id, err := uuid.Parse(public)
-		if err != nil || id == uuid.Nil {
-			return uuid.Nil, ErrInvalid
-		}
-		return id, nil
+		return parsePublicUUID(public)
 	}
 	if schema.ValidateRecordIDValue(collection.RecordID, public) != "" {
 		return uuid.Nil, ErrInvalid
@@ -130,7 +154,7 @@ func (s *Service) LookupMany(ctx context.Context, db DB, collection schema.Colle
 	if collection.RecordID.Kind != schema.RecordIDText {
 		result := make([]uuid.UUID, len(public))
 		for i, value := range public {
-			id, err := s.Resolve(ctx, db, collection, value)
+			id, err := parsePublicUUID(value)
 			if err != nil {
 				return nil, err
 			}

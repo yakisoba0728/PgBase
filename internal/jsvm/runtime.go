@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja/parser"
 	"github.com/dop251/goja_nodejs/require"
 )
 
@@ -157,9 +156,9 @@ type Runtime struct {
 	root        context.Context
 	cancel      context.CancelFunc
 	mu          sync.Mutex
-	closed      bool
 	waiting     int
-	active      sync.WaitGroup
+	active      int
+	drained     chan struct{} // non-nil from Close, closed after all admitted hosts return
 	initializer func(*goja.Runtime) error
 	bodyLimits  sync.Map
 }
@@ -237,7 +236,7 @@ func (r *Runtime) Invoke(ctx context.Context, invocation Invocation) (output jso
 	defer func() {
 		// The runtime must stay active until the host releases its resources.
 		if admitted {
-			defer r.active.Done()
+			defer r.finishInvocation()
 			<-r.slots
 		}
 		if closer, ok := invocation.Host.(interface{ Close() error }); ok {
@@ -284,7 +283,7 @@ func (r *Runtime) Invoke(ctx context.Context, invocation Invocation) (output jso
 		cancel()
 	}()
 	state := &callState{ctx: callContext, host: invocation.Host, capabilities: capabilitySet(invocation.Capabilities), hostCalls: chain.hostCalls, limits: r.limits}
-	return r.invoke(callContext, invocation.Handler, invocation.Input, state, invocation.OnSkipSuccessActivityLog)
+	return r.invoke(state, invocation)
 }
 
 func (r *Runtime) Close(ctx context.Context) error {
@@ -295,21 +294,31 @@ func (r *Runtime) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	r.mu.Lock()
-	if !r.closed {
-		r.closed = true
+	if r.drained == nil {
+		r.drained = make(chan struct{})
 		r.cancel()
+		if r.active == 0 {
+			close(r.drained)
+		}
 	}
+	done := r.drained
 	r.mu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		r.active.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// A slot can be reused as soon as the VM stops, but shutdown must wait for
+// host cleanup too. All Close callers share this one completion signal.
+func (r *Runtime) finishInvocation() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.active--
+	if r.active == 0 && r.drained != nil {
+		close(r.drained)
 	}
 }
 
@@ -319,13 +328,13 @@ func (r *Runtime) acquire(ctx context.Context, admissionTimeout time.Duration) e
 	}
 	admissionTimeout = min(admissionTimeout, maximumAdmissionTimeout)
 	r.mu.Lock()
-	if r.closed {
+	if r.drained != nil {
 		r.mu.Unlock()
 		return &Error{Code: CodeRuntimeClosed}
 	}
 	select {
 	case r.slots <- struct{}{}:
-		r.active.Add(1)
+		r.active++
 		r.mu.Unlock()
 		return nil
 	default:
@@ -350,262 +359,47 @@ func (r *Runtime) acquire(ctx context.Context, admissionTimeout time.Duration) e
 	}
 	r.mu.Lock()
 	r.waiting--
-	if acquireErr == nil && r.closed {
+	if acquireErr == nil && r.drained != nil {
 		<-r.slots
 		acquireErr = &Error{Code: CodeRuntimeClosed}
 	}
 	if acquireErr == nil {
-		r.active.Add(1)
+		r.active++
 	}
 	r.mu.Unlock()
 	return acquireErr
 }
 
-// newVM applies the same bindings and limits during validation, bootstrap and execution.
-func (r *Runtime) newVM(state *callState) (*goja.Runtime, *require.RequireModule, error) {
-	return r.newVMForFormat(state, r.bundle.manifest.Format)
-}
-
-func (r *Runtime) newVMForFormat(state *callState, format string) (*goja.Runtime, *require.RequireModule, error) {
-	vm := goja.New()
-	if r.initializer != nil {
-		if err := r.initializer(vm); err != nil {
-			return nil, nil, fmt.Errorf("initialize JavaScript VM: %w", err)
-		}
-	}
-	vm.SetMaxCallStackSize(r.limits.MaximumCallStack)
-	vm.SetParserOptions(parser.WithDisableSourceMaps)
-	r.states.Store(vm, state)
-	requireModule := r.registry.Enable(vm)
-	switch format {
-	case ManifestFormat:
-	case LegacyManifestFormat:
-		if err := r.installPocketBaseGlobals(vm, state); err != nil {
-			r.states.Delete(vm)
-			return nil, nil, fmt.Errorf("initialize legacy JavaScript bindings: %w", err)
-		}
-	default:
-		r.states.Delete(vm)
-		return nil, nil, errors.New("unsupported JavaScript runtime format")
-	}
-	return vm, requireModule, nil
-}
-
-func (r *Runtime) invoke(ctx context.Context, ref HandlerRef, input json.RawMessage, state *callState, onSkipSuccessActivityLog func()) (json.RawMessage, error) {
-	moduleName, err := r.bundle.canonicalModule(ref.Module)
-	if err != nil {
-		return nil, &Error{Code: CodeExecutionFailed, cause: err}
-	}
-	vm, requireModule, err := r.newVM(state)
-	if err != nil {
-		return nil, &Error{Code: CodeExecutionFailed, cause: err}
-	}
-	defer r.states.Delete(vm)
-
-	finished := make(chan struct{})
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-ctx.Done():
-			vm.Interrupt(ctx.Err())
-		case <-finished:
-		}
-	}()
-	defer func() {
-		close(finished)
-		<-watcherDone
-	}()
-
-	var handler goja.Callable
-	var handlerValue goja.Value
-	var ok bool
-	if strings.HasPrefix(ref.Export, registeredExportPrefix) {
-		registered, replayErr := r.replayRegistrations(vm, requireModule)
-		if replayErr != nil {
-			return nil, classifyExecutionError(ctx, vm, state, replayErr, r.limits.MaximumJSONDepth)
-		}
-		handler, ok = registered.handlers[ref.Export]
-		handlerValue = registered.handlerValues[ref.Export]
-	} else {
-		exports, requireErr := requireModule.Require(virtualRoot + "/" + moduleName)
-		if requireErr != nil {
-			return nil, classifyExecutionError(ctx, vm, state, requireErr, r.limits.MaximumJSONDepth)
-		}
-		handlerValue = exports.ToObject(vm).Get(ref.Export)
-		handler, ok = goja.AssertFunction(handlerValue)
-	}
-	if !ok {
-		return nil, &Error{Code: CodeExecutionFailed, cause: fmt.Errorf("export %q is not a function", ref.Export)}
-	}
-	if preparer, ok := invocationHostPreparer(state.host); ok {
-		bodyLimit, err := javaScriptHandlerBodyLimit(vm, handlerValue)
-		if err != nil {
-			return nil, &Error{Code: CodeInvalidResult, cause: err}
-		}
-		key := ref.Module + "\x00" + ref.Export
-		if bodyLimit == 0 {
-			if cached, ok := r.bodyLimits.Load(key); ok {
-				bodyLimit = cached.(int64)
-			}
-		} else {
-			r.bodyLimits.Store(key, bodyLimit)
-		}
-		input, err = preparer.PrepareInput(ctx, input, bodyLimit)
-		if err != nil {
-			var tooLarge inputTooLarge
-			if errors.As(err, &tooLarge) && tooLarge.InputTooLarge() {
-				return nil, &Error{Code: CodeLimitExceeded, cause: err}
-			}
-			return nil, &Error{Code: CodeInvalidResult, cause: err}
-		}
-		if len(input) > r.limits.MaximumInputBytes {
-			return nil, &Error{Code: CodeLimitExceeded}
-		}
-	}
-	if onSkipSuccessActivityLog != nil && javaScriptHandlerSkipsSuccessActivityLog(vm, handlerValue) {
-		onSkipSuccessActivityLog()
-	}
-	inputValue, err := decodeValue(vm, input, r.limits.MaximumJSONDepth)
-	if err != nil {
-		return nil, &Error{Code: CodeInvalidResult, cause: err}
-	}
-	if object, ok := inputValue.(*goja.Object); ok && r.bundle.manifest.Format == LegacyManifestFormat {
-		state.requestHandle = vm.NewObject()
-		state.responseHandle = vm.NewObject()
-		if err := object.Set("request", state.requestHandle); err != nil {
-			return nil, &Error{Code: CodeInvalidResult, cause: err}
-		}
-		if err := object.Set("response", state.responseHandle); err != nil {
-			return nil, &Error{Code: CodeInvalidResult, cause: err}
-		}
-	}
-	result, err := handler(goja.Undefined(), inputValue)
-	if err != nil {
-		return nil, classifyExecutionError(ctx, vm, state, err, r.limits.MaximumJSONDepth)
-	}
-	var asynchronous bool
-	if exception := vm.Try(func() {
-		if object, ok := result.(*goja.Object); ok {
-			_, asynchronous = goja.AssertFunction(object.Get("then"))
-		}
-	}); exception != nil {
-		return nil, &Error{Code: CodeInvalidResult, cause: exception}
-	}
-	if asynchronous {
-		return nil, &Error{Code: CodeInvalidResult, cause: errors.New("Promise and thenable results are not supported")}
-	}
-	encoded, err := encodeValue(result, r.limits.MaximumJSONDepth)
-	if err != nil {
-		return nil, &Error{Code: CodeInvalidResult, cause: err}
-	}
-	if len(encoded) > r.limits.MaximumOutputBytes {
-		return nil, &Error{Code: CodeLimitExceeded}
-	}
-	return encoded, nil
-}
-
-func invocationHostPreparer(host Host) (InputPreparer, bool) {
-	preparer, ok := host.(InputPreparer)
-	return preparer, ok
-}
-
-func javaScriptHandlerBodyLimit(vm *goja.Runtime, handler goja.Value) (int64, error) {
-	if handler == nil || goja.IsUndefined(handler) || goja.IsNull(handler) {
-		return 0, nil
-	}
-	value := handler.ToObject(vm).Get("pgbaseBodyLimit")
-	if value == nil || goja.IsUndefined(value) || goja.IsNull(value) {
-		return 0, nil
-	}
-	limit := value.ToInteger()
-	if limit < 1 || limit > 1<<31-1 || value.ToFloat() != float64(limit) {
-		return 0, errors.New("invalid JavaScript body limit")
-	}
-	return limit, nil
-}
-
-func javaScriptHandlerSkipsSuccessActivityLog(vm *goja.Runtime, handler goja.Value) bool {
-	if handler == nil || goja.IsUndefined(handler) || goja.IsNull(handler) {
-		return false
-	}
-	value := handler.ToObject(vm).Get("pgbaseSkipSuccessActivityLog")
-	return value != nil && value.ToBoolean()
-}
-
 func (r *Runtime) validateHandlers(ctx context.Context) error {
-	manifest := r.bundle.Manifest()
-	refs := make([]HandlerRef, 0, len(manifest.Routes)+len(manifest.Jobs)+len(manifest.Hooks)*2+len(manifest.Migrations)*2)
-	for _, route := range manifest.Routes {
-		refs = append(refs, route.Handler)
-	}
-	for _, hook := range manifest.Hooks {
-		if hook.Before != nil {
-			refs = append(refs, *hook.Before)
-		}
-		if hook.After != nil {
-			refs = append(refs, *hook.After)
-		}
-	}
-	for _, job := range manifest.Jobs {
-		refs = append(refs, job.Handler)
-	}
-	for _, ref := range refs {
-		if err := r.validateHandler(ctx, ref, manifest.Format); err != nil {
+	for _, handler := range r.bundle.Manifest().handlers() {
+		if err := r.validateHandler(ctx, handler.ref, handler.format); err != nil {
 			return err
-		}
-	}
-	for _, migration := range manifest.Migrations {
-		format := migration.RuntimeFormat
-		if format == "" {
-			format = manifest.Format
-		}
-		if err := r.validateHandler(ctx, HandlerRef{Module: migration.Module, Export: migration.Up}, format); err != nil {
-			return err
-		}
-		if migration.Down != "" {
-			if err := r.validateHandler(ctx, HandlerRef{Module: migration.Module, Export: migration.Down}, format); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
 }
 
 func (r *Runtime) validateHandler(ctx context.Context, ref HandlerRef, format string) error {
-	state := &callState{ctx: ctx, capabilities: map[string]bool{}, hostCalls: &atomic.Int64{}, limits: r.limits}
-	vm, requireModule, err := r.newVMForFormat(state, format)
+	session, err := r.openValidationVM(ctx, format)
 	if err != nil {
 		return err
 	}
-	defer r.states.Delete(vm)
-	finished := make(chan struct{})
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-ctx.Done():
-			vm.Interrupt(ctx.Err())
-		case <-finished:
-		}
-	}()
-	defer func() { close(finished); <-watcherDone }()
+	defer session.close()
 	canonical, _ := r.bundle.canonicalModule(ref.Module)
+	handler, err := session.resolveHandler(canonical, ref.Export)
 	if strings.HasPrefix(ref.Export, registeredExportPrefix) {
-		registered, err := r.replayRegistrations(vm, requireModule)
 		if err != nil {
 			return fmt.Errorf("compile registered JavaScript handler %s: %w", ref.Export, err)
 		}
-		if registered.handlers[ref.Export] == nil {
+		if handler.call == nil {
 			return fmt.Errorf("registered JavaScript handler %s is missing", ref.Export)
 		}
 		return nil
 	}
-	exports, err := requireModule.Require(virtualRoot + "/" + canonical)
 	if err != nil {
 		return fmt.Errorf("compile JavaScript handler %s:%s: %w", ref.Module, ref.Export, err)
 	}
-	if _, ok := goja.AssertFunction(exports.ToObject(vm).Get(ref.Export)); !ok {
+	if handler.call == nil {
 		return fmt.Errorf("JavaScript handler %s:%s is not a function", ref.Module, ref.Export)
 	}
 	return nil
@@ -754,14 +548,6 @@ func capabilitySet(values []string) map[string]bool {
 		result[value] = true
 	}
 	return result
-}
-
-func classifyExecutionError(ctx context.Context, vm *goja.Runtime, state *callState, err error, maximumJSONDepth int) error {
-	var interrupted *goja.InterruptedError
-	if errors.As(err, &interrupted) || ctx.Err() != nil {
-		return invocationContextError(ctx)
-	}
-	return &Error{Code: CodeExecutionFailed, PublicError: publicAPIError(vm, state, err, maximumJSONDepth), cause: err}
 }
 
 func publicAPIError(vm *goja.Runtime, state *callState, err error, maximumJSONDepth int) (result *PublicAPIError) {

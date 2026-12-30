@@ -22,7 +22,7 @@ func TestCatalogDerivedIsPrivateToUncompiledCatalogs(t *testing.T) {
 	if derivedCatalog(catalog) == derivedCatalog(catalog) {
 		t.Fatal("an uncompiled catalog shared derived metadata across calls")
 	}
-	if found, ok := catalogCollectionByID(catalog, id); !ok || found.Name != "posts" {
+	if found, ok := catalog.CollectionByID(id); !ok || found.Name != "posts" {
 		t.Fatalf("lookup = %#v, %t", found, ok)
 	}
 	first, err := derivedCatalog(catalog).schemaDigest(catalog.Collections["posts"])
@@ -44,7 +44,7 @@ func TestCatalogDerivedIsPrivateToUncompiledCatalogs(t *testing.T) {
 		t.Fatal("digest of an edited caller-owned catalog was served from a stale cache")
 	}
 	delete(catalog.Collections, "posts")
-	if _, ok := catalogCollectionByID(catalog, id); ok {
+	if _, ok := catalog.CollectionByID(id); ok {
 		t.Fatal("lookup of an edited caller-owned catalog was served from a stale cache")
 	}
 }
@@ -75,9 +75,9 @@ func TestCatalogCollectionByIDMatchesUniqueNameKeyedScan(t *testing.T) {
 		{id: uuid.MustParse("77777777-7777-4777-8777-777777777774")},
 		{id: uuid.MustParse("77777777-7777-4777-8777-777777777775")},
 	} {
-		found, ok := catalogCollectionByID(catalog, test.id)
+		found, ok := catalog.CollectionByID(test.id)
 		if ok != test.ok || found.Name != test.name {
-			t.Fatalf("catalogCollectionByID(%s) = %q, %t; want %q, %t", test.id, found.Name, ok, test.name, test.ok)
+			t.Fatalf("CollectionByID(%s) = %q, %t; want %q, %t", test.id, found.Name, ok, test.name, test.ok)
 		}
 	}
 }

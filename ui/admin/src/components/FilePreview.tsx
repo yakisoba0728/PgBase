@@ -1,7 +1,7 @@
 import { RiCloseLine, RiDownload2Line, RiFileLine } from "@remixicon/react";
 import { useT } from "../i18n";
 import { IconButton } from "./Button";
-import { useModal } from "./Dialog";
+import { Modal } from "./Dialog";
 import { Skeleton } from "./Feedback";
 import { formatBytes } from "../app/format";
 
@@ -23,10 +23,9 @@ interface FilePreviewProps {
 /** A modal look at one file: images are shown, anything else gets its name, size and a download link. */
 export function FilePreview({ file, url, error, onClose }: FilePreviewProps) {
   const t = useT();
-  const modal = useModal(file !== null, onClose);
   const image = file?.contentType.startsWith("image/");
   return (
-    <dialog className="modal file-preview" aria-label={file?.name} {...modal}>
+    <Modal className="file-preview" open={file !== null} onClose={onClose} aria-label={file?.name}>
       {file && (
         <>
           <header className="modal-head file-preview-head">
@@ -59,6 +58,6 @@ export function FilePreview({ file, url, error, onClose }: FilePreviewProps) {
           </div>
         </>
       )}
-    </dialog>
+    </Modal>
   );
 }

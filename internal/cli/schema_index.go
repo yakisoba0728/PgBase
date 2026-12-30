@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -69,12 +68,11 @@ func runSchemaIndex(ctx context.Context, args []string, env environment, streams
 		return configurationError{err: errors.New("missing schema-index subcommand"), message: schemaIndexUsage}
 	}
 	subcommand, rest := args[0], args[1:]
-	flags := flag.NewFlagSet("schema-index", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("schema-index")
 	jsonOutput := flags.Bool("json", false, "")
 	var witnesses witnessList
 	flags.Var(&witnesses, "witness", "")
-	if err := flags.Parse(rest); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, rest) {
 		return configurationError{err: errors.New("invalid schema-index usage"), message: schemaIndexUsage}
 	}
 	switch subcommand {

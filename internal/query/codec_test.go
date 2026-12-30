@@ -621,3 +621,21 @@ func TestSemanticJSONNumbersCannotCollideWithUserStrings(t *testing.T) {
 		}
 	}
 }
+
+func TestUnsetMultiSelectIsSQLNull(t *testing.T) {
+	for _, mode := range []schema.ValidationMode{schema.ValidationModePostgres, schema.ValidationModePocketBase} {
+		field := schema.Field{Name: "tags", Type: schema.TypeJSONB, Options: schema.FieldOptions{AllowedValues: []string{"a", "b"}}}
+		got, err := decodeFieldValueMode(field, json.RawMessage("null"), mode)
+		if err != nil || got != nil {
+			t.Fatalf("%s: unset optional selection = %#v, %v", mode, got, err)
+		}
+		got, err = decodeFieldValueMode(field, json.RawMessage("[]"), mode)
+		if err != nil || !reflect.DeepEqual(got, json.RawMessage("[]")) {
+			t.Fatalf("%s: empty selection = %#v, %v", mode, got, err)
+		}
+		field.Required = true
+		if _, err := decodeFieldValueMode(field, json.RawMessage("null"), mode); err == nil {
+			t.Errorf("%s: required selection accepted null", mode)
+		}
+	}
+}

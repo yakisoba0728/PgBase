@@ -115,12 +115,7 @@ func generatedValidationCollection(collection schema.Collection, input map[strin
 }
 
 func generateTextValue(ctx context.Context, tx pgx.Tx, collection schema.Collection, field schema.Field, reader io.Reader) (string, error) {
-	options := fieldvalue.Options{
-		MinLength: field.Options.MinLength, MaxLength: field.Options.MaxLength,
-		Pattern: field.Options.Pattern, Format: field.Options.Format,
-		AllowedDomains: field.Options.AllowedDomains, DeniedDomains: field.Options.DeniedDomains,
-		AllowedValues: field.Options.AllowedValues,
-	}
+	options := field.Options.ValueOptions()
 	for range maximumAutogenerateAttempts {
 		candidate, err := fieldvalue.RandomStringByPattern(reader, field.Options.AutogeneratePattern)
 		if err != nil {

@@ -196,3 +196,46 @@ func TestApplyMigrationViewFieldsValidatesOverriddenMetadata(t *testing.T) {
 }
 
 func intPointerString(value string) *string { return &value }
+
+func TestCatalogExportSeparatesPortableMetadataFromMigrationIDs(t *testing.T) {
+	owner := Collection{ID: uuid.New(), Name: "authors", TableName: "physical_authors"}
+	posts := Collection{ID: uuid.New(), Name: "posts", TableName: "physical_posts", Fields: []Field{
+		{ID: uuid.New(), Name: "title", Type: TypeText, Help: "caption", Default: json.RawMessage(`"a"`), Options: FieldOptions{AllowedValues: []string{"a", "b"}}},
+		{ID: uuid.New(), Name: "author", Type: TypeRelation, Relation: &RelationSpec{
+			TargetCollectionID: owner.ID, Cardinality: RelationSingle, MaxSelect: 1, OnDelete: RelationRestrict,
+		}},
+	}}
+	catalog := Catalog{Collections: map[string]Collection{"posts": posts, "authors": owner}}
+	export := newCatalogExport(catalog)
+	if export.collections[0].Name != "authors" {
+		t.Fatal("non-deterministic catalog order")
+	}
+	document, err := export.documentCollection(posts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := migrationSnapshotCollection(posts, document)
+	if snapshot.System == nil || *snapshot.System || snapshot.CompatibilityName == nil || *snapshot.CompatibilityName != "" {
+		t.Fatal("snapshot omitted explicit default metadata")
+	}
+	for i, field := range document.Fields {
+		id := snapshot.Fields[i].ID
+		if field.ID != nil || id == nil || *id != posts.Fields[i].ID {
+			t.Fatalf("incorrect field identity in export or snapshot for %q", field.Name)
+		}
+	}
+	relation := document.Fields[1].Relation
+	if relation == nil || relation.TargetCollection != owner.Name || relation.MinSelect == nil || *relation.MinSelect != 0 || relation.MaxSelect == nil || *relation.MaxSelect != 1 {
+		t.Fatalf("incorrect relation projection: %+v", relation)
+	}
+	document.Fields[0].Options.AllowedValues[0] = "changed"
+	document.Fields[0].Default[1] = 'x'
+	*relation.MaxSelect = 9
+	if posts.Fields[0].Options.AllowedValues[0] != "a" || string(posts.Fields[0].Default) != `"a"` || posts.Fields[1].Relation.MaxSelect != 1 {
+		t.Fatal("export mutated catalog metadata")
+	}
+	delete(catalog.Collections, owner.Name)
+	if _, err := newCatalogExport(catalog).documentCollection(posts); !errors.Is(err, ErrCatalogInvalid) {
+		t.Fatalf("missing relation target = %v", err)
+	}
+}

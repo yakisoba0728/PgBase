@@ -1,6 +1,7 @@
 package query
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -121,5 +122,54 @@ func TestMatchLikeWildcardBacktracking(t *testing.T) {
 		if got := matchLike([]rune(test.value), []rune(test.pattern)); got != test.want {
 			t.Errorf("matchLike(%q, %q) = %v, want %v", test.value, test.pattern, got, test.want)
 		}
+	}
+}
+
+func TestScalarPredicateBindsSchemaAndKeepsDynamicOperands(t *testing.T) {
+	fields := map[string]ScalarKind{
+		"name": ScalarString, "pattern": ScalarString, "name:isset": ScalarBool,
+		"status:changed": ScalarBool, "records": ScalarNumber, "created": ScalarTime,
+	}
+	predicate, err := CompileScalarPredicate(
+		`name:isset = status:changed && name:lower ~ pattern:lower && records >= 1.5 && created >= '2026-01-01T01:00:00+01:00'`, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(fields)
+	row := map[string]ScalarValue{
+		"name": {String: "Alpha"}, "pattern": {String: "AL%"},
+		"name:isset": {Bool: true}, "status:changed": {Bool: true},
+		"records": {Number: 1.5}, "created": {Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	if !predicate.Evaluate(row) {
+		t.Fatal("compiled bindings changed with the input schema")
+	}
+	row["pattern"] = ScalarValue{String: "Beta"}
+	if predicate.Evaluate(row) {
+		t.Fatal("comparison retained a previous row's pattern")
+	}
+	row["pattern"] = ScalarValue{String: "PH"}
+	row["status:changed"] = ScalarValue{Bool: false}
+	if predicate.Evaluate(row) {
+		t.Fatal("predicate ignored a changed flag")
+	}
+	if (ScalarPredicate{}).Evaluate(row) {
+		t.Fatal("empty predicate matched a row")
+	}
+}
+
+func TestParseScalarSortUsesMetadataColumns(t *testing.T) {
+	fields := map[string]ScalarKind{"fieldCount": ScalarNumber, "tableName": ScalarString}
+	keys, err := ParseScalarSort("-fieldCount,+tableName", fields)
+	if err != nil || !slices.Equal(keys, []SortKey{{Field: "fieldCount", Desc: true}, {Field: "tableName"}}) {
+		t.Fatalf("keys=%v error=%v", keys, err)
+	}
+	for _, input := range []string{"fieldCount,-fieldCount", "fieldcount", "other", "tableName.id", "@rowid", "@random", "-+fieldCount", "tableName,"} {
+		if _, err := ParseScalarSort(input, fields); err == nil {
+			t.Errorf("accepted invalid sort %q", input)
+		}
+	}
+	if _, err := parseSort("fieldCount"); err == nil {
+		t.Error("record sort accepted a mixed case metadata column")
 	}
 }

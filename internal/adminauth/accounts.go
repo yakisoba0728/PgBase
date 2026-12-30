@@ -165,14 +165,25 @@ func (s *Service) RevokeAdministratorSessions(ctx context.Context, actor, target
 	})
 }
 
-func (s *Service) accountTransaction(ctx context.Context, actor uuid.UUID, verified string, apply func(pgx.Tx) error) error {
-	if err := s.ready(); err != nil {
-		return err
-	}
+const administratorLifecycleLock int64 = 0x7067626173650039
+
+// Hold the same transaction-level lock for account changes and issuance or
+// consumption of email credentials. It must precede every row lock so account
+// cleanup and credential redemption cannot acquire them in opposite orders.
+func (s *Service) withAdministratorLock(ctx context.Context, apply func(pgx.Tx) error) error {
 	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
 			return err
 		}
+		return apply(tx)
+	})
+}
+
+func (s *Service) accountTransaction(ctx context.Context, actor uuid.UUID, verified string, apply func(pgx.Tx) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	return s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		if err := activeAccountActor(ctx, tx, actor, verified); err != nil {
 			return err
 		}

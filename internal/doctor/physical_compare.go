@@ -4,13 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"github.com/zkrebbekx/pgparse"
 	"reflect"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/yakisoba0728/PgBase/internal/schema"
+	"github.com/zkrebbekx/pgparse"
 )
 
 // compactSQL folds the incidental differences between two renderings of the
@@ -172,7 +172,19 @@ func comparePhysicalSchema(
 	relations relationChecks,
 	report *Report,
 ) {
-	comparison := physicalComparison{
+	comparison := compareRequiredPhysicalSchema(manifest, snapshot, relations, report)
+	comparison.reportOrphans()
+}
+
+// Required objects are checked in the same order for doctor and the
+// pre-commit migration check. Only doctor reports unclaimed objects.
+func compareRequiredPhysicalSchema(
+	manifest schema.ExpectedPhysicalSchema,
+	snapshot physicalSnapshot,
+	relations relationChecks,
+	report *Report,
+) *physicalComparison {
+	comparison := &physicalComparison{
 		manifest: manifest,
 		snapshot: snapshot,
 		roles:    physicalRoles(relations),
@@ -187,7 +199,7 @@ func comparePhysicalSchema(
 	comparison.compareConstraints(required.Constraints)
 	comparison.compareTriggers(required.Triggers)
 	comparison.compareFunctions(required.Functions)
-	comparison.reportOrphans()
+	return comparison
 }
 
 func (c *physicalComparison) role(ref schema.PhysicalObjectRef, fallback physicalRole) physicalRole {
@@ -209,19 +221,27 @@ func (c *physicalComparison) compareNamespaces(required []string) {
 	}
 }
 
+// Tables, triggers and functions require an exact name. Even a definition
+// mismatch claims its reference so it cannot also appear as an orphan.
+func compareNamedObject[T any](c *physicalComparison, ref schema.PhysicalObjectRef, want T,
+	observed map[schema.PhysicalObjectRef]T, equal func(T, T) bool,
+) {
+	role := c.role(ref, collectionTableRole)
+	got, ok := observed[ref]
+	if !ok {
+		c.append(role.missing)
+		return
+	}
+	c.matched[ref] = struct{}{}
+	if !equal(want, got) {
+		c.append(role.mismatch)
+	}
+}
+
 func (c *physicalComparison) compareTables(required []schema.TableSpec) {
 	for _, want := range required {
 		ref := tableRef(want.Namespace, want.Name)
-		role := c.role(ref, collectionTableRole)
-		got, ok := c.snapshot.tables[ref]
-		if !ok {
-			c.append(role.missing)
-			continue
-		}
-		c.matched[ref] = struct{}{}
-		if got.Kind != want.Kind || got.Persistence != want.Persistence {
-			c.append(role.mismatch)
-		}
+		compareNamedObject(c, ref, want, c.snapshot.tables, tableSpecEqual)
 	}
 }
 
@@ -263,9 +283,10 @@ func (c *physicalComparison) compareIndexes(required []schema.IndexSpec) {
 			}
 			continue
 		}
-		if !c.matchIndexByAlternateName(want) && !(role.anyName && c.matchIndexByShape(want)) {
-			c.append(role.missing)
+		if c.matchIndexByAlternateName(want) || role.anyName && matchByShape(c, ref, want, c.snapshot.indexes, indexSpecEqual) {
+			continue
 		}
+		c.append(role.missing)
 	}
 }
 
@@ -282,15 +303,19 @@ func (c *physicalComparison) matchIndexByAlternateName(want schema.IndexSpec) bo
 	return false
 }
 
-func (c *physicalComparison) matchIndexByShape(want schema.IndexSpec) bool {
-	for ref, got := range c.snapshot.indexes {
-		if ref.Namespace != want.Namespace || ref.Table != want.Table {
+// A legacy name can satisfy at most one shape-based requirement, and
+// only on the same table. Callers decide which roles allow this fallback.
+func matchByShape[T any](c *physicalComparison, ref schema.PhysicalObjectRef, want T,
+	observed map[schema.PhysicalObjectRef]T, equal func(T, T) bool,
+) bool {
+	for candidate, got := range observed {
+		if candidate.Namespace != ref.Namespace || candidate.Table != ref.Table {
 			continue
 		}
-		if _, taken := c.matched[ref]; taken || !indexSpecEqual(want, got) {
+		if _, taken := c.matched[candidate]; taken || !equal(want, got) {
 			continue
 		}
-		c.matched[ref] = struct{}{}
+		c.matched[candidate] = struct{}{}
 		return true
 	}
 	return false
@@ -320,7 +345,7 @@ func (c *physicalComparison) compareConstraints(required []schema.ConstraintSpec
 			}
 			continue
 		}
-		if role.anyName && c.matchConstraintByShape(want) {
+		if role.anyName && matchByShape(c, ref, want, c.snapshot.constraints, constraintSpecEqual) {
 			continue
 		}
 		c.append(role.missing)
@@ -334,49 +359,17 @@ func defaultConstraintRole(want schema.ConstraintSpec) physicalRole {
 	return collectionTableRole
 }
 
-func (c *physicalComparison) matchConstraintByShape(want schema.ConstraintSpec) bool {
-	for observedRef, got := range c.snapshot.constraints {
-		if observedRef.Namespace != want.Namespace || observedRef.Table != want.Table {
-			continue
-		}
-		if _, taken := c.matched[observedRef]; taken || !constraintSpecEqual(want, got) {
-			continue
-		}
-		c.matched[observedRef] = struct{}{}
-		return true
-	}
-	return false
-}
-
 func (c *physicalComparison) compareTriggers(required []schema.TriggerSpec) {
 	for _, want := range required {
 		ref := triggerRef(want.Namespace, want.Table, want.Name)
-		role := c.role(ref, collectionTableRole)
-		got, ok := c.snapshot.triggers[ref]
-		if !ok {
-			c.append(role.missing)
-			continue
-		}
-		c.matched[ref] = struct{}{}
-		if !triggerSpecEqual(want, got) {
-			c.append(role.mismatch)
-		}
+		compareNamedObject(c, ref, want, c.snapshot.triggers, triggerSpecEqual)
 	}
 }
 
 func (c *physicalComparison) compareFunctions(required []schema.FunctionSpec) {
 	for _, want := range required {
 		ref := functionRef(want.Namespace, want.Name)
-		role := c.role(ref, collectionTableRole)
-		got, ok := c.snapshot.functions[ref]
-		if !ok {
-			c.append(role.missing)
-			continue
-		}
-		c.matched[ref] = struct{}{}
-		if functionDefinitionDigest(want) != functionDefinitionDigest(got) {
-			c.append(role.mismatch)
-		}
+		compareNamedObject(c, ref, want, c.snapshot.functions, functionSpecEqual)
 	}
 }
 
@@ -418,6 +411,14 @@ func (c *physicalComparison) reportOrphans() {
 }
 
 const relationNamespace = "pgbase_relation"
+
+func tableSpecEqual(want, got schema.TableSpec) bool {
+	return want.Kind == got.Kind && want.Persistence == got.Persistence
+}
+
+func functionSpecEqual(want, got schema.FunctionSpec) bool {
+	return functionDefinitionDigest(want) == functionDefinitionDigest(got)
+}
 
 func indexSpecEqual(want, got schema.IndexSpec) bool {
 	return want.Method == got.Method && slices.Equal(want.Keys, got.Keys) &&

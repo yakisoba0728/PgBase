@@ -101,20 +101,13 @@ func (s *Service) configureJob(ctx context.Context, id *uuid.UUID, schedule, tim
 	// the pending retry identity and its already-completed idempotent effects.
 	schedule, timezone = strings.TrimSpace(schedule), strings.TrimSpace(timezone)
 	const changed = `btrim(schedule,$7)<>$2 OR btrim(timezone,$7)<>$3`
-	result, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET schedule=$2,timezone=$3,enabled=$4,
+	return s.editOneJob(ctx, `UPDATE pgbase_meta.scheduled_jobs SET schedule=$2,timezone=$3,enabled=$4,
 	 lease_token=NULL,lease_until=NULL,fence_generation=fence_generation+1,
 	 attempts=CASE WHEN `+changed+` THEN 0 ELSE attempts END,
 	 last_scheduled_at=CASE WHEN `+changed+` THEN NULL ELSE last_scheduled_at END,
 	 last_error=CASE WHEN `+changed+` THEN NULL ELSE last_error END,
 	 next_run_at=CASE WHEN `+changed+` THEN COALESCE($5::timestamptz,statement_timestamp()) ELSE next_run_at END,updated_at=clock_timestamp()
 	 WHERE ($1::uuid IS NULL OR id=$1) AND name=ANY($6::text[]) AND (lease_until IS NULL OR lease_until<clock_timestamp())`, id, schedule, timezone, enabled, next, names, schedulePadding)
-	if err != nil {
-		return err
-	}
-	if result.RowsAffected() != 1 {
-		return ErrNotManageable
-	}
-	return nil
 }
 
 // Register installs a handler and creates its durable row when missing. A row
@@ -132,14 +125,10 @@ func (s *Service) Unregister(ctx context.Context, name string) error {
 	if name == ManagedBackupName {
 		return ErrNotManageable
 	}
-	result, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET enabled=false,
+	if err := s.editOneJob(ctx, `UPDATE pgbase_meta.scheduled_jobs SET enabled=false,
  lease_token=NULL,lease_until=NULL,fence_generation=fence_generation+1,updated_at=clock_timestamp()
- WHERE name=$1 AND (lease_until IS NULL OR lease_until<clock_timestamp())`, name)
-	if err != nil {
+ WHERE name=$1 AND (lease_until IS NULL OR lease_until<clock_timestamp())`, name); err != nil {
 		return err
-	}
-	if result.RowsAffected() != 1 {
-		return ErrNotManageable
 	}
 	s.registry.Unregister(name)
 	return nil
@@ -170,13 +159,19 @@ func (s *Service) ensureScheduledInTimezone(ctx context.Context, name, schedule,
 // RequestRun queues the normal worker; it never runs a handler on an HTTP
 // goroutine or steals a lease. Disabled and unregistered jobs stay disabled.
 func (s *Service) RequestRun(ctx context.Context, id uuid.UUID) error {
-	result, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.scheduled_jobs SET next_run_at=clock_timestamp(),
+	return s.editOneJob(ctx, `UPDATE pgbase_meta.scheduled_jobs SET next_run_at=clock_timestamp(),
  lease_token=NULL,lease_until=NULL,fence_generation=fence_generation+1,updated_at=clock_timestamp()
  WHERE id=$1 AND enabled AND name=ANY($2::text[]) AND (lease_until IS NULL OR lease_until<clock_timestamp())`, id, s.operatorJobNames())
+}
+
+// Operator writes have one outcome for a missing, leased or unregistered
+// job. A driver error must retain its original cause.
+func (s *Service) editOneJob(ctx context.Context, statement string, args ...any) error {
+	tag, err := s.pool.Exec(ctx, statement, args...)
 	if err != nil {
 		return err
 	}
-	if result.RowsAffected() != 1 {
+	if tag.RowsAffected() != 1 {
 		return ErrNotManageable
 	}
 	return nil

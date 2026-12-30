@@ -1,3 +1,4 @@
+import { collectionURL } from "../app/collectionRoutes";
 import { Skeleton } from "../components/Feedback";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
@@ -149,7 +150,7 @@ export function RelationPicker({ field, value, onChange, known = [], error, read
                 <li key={selected} className="relation-chip" title={selected}>
                   <span className={name === selected ? "mono" : undefined}>{name}</span>
                   {target && (
-                    <Link to={`/collections/${encodeURIComponent(target.name)}?record=${encodeURIComponent(selected)}`} target="_blank" rel="noopener" className="relation-chip-btn" aria-label={t("relation.open", { name })} title={t("relation.open", { name })}>
+                    <Link to={`${collectionURL(target.name)}?record=${encodeURIComponent(selected)}`} target="_blank" rel="noopener" className="relation-chip-btn" aria-label={t("relation.open", { name })} title={t("relation.open", { name })}>
                       <RiExternalLinkLine size={14} aria-hidden />
                     </Link>
                   )}

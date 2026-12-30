@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -57,6 +57,6 @@ it("shows upload progress and cancels the upload", async () => {
 
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(signal?.aborted).toBe(true);
-  await vi.waitFor(() => expect(screen.queryByRole("region", { name: "Uploading archive" })).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Uploading archive" })).toBeNull());
   cleanup(); client.clear();
 });

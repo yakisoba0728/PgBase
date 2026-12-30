@@ -3,11 +3,12 @@ package query
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/responseprojection"
 	"github.com/yakisoba0728/PgBase/internal/schema"
-	"strings"
-	"sync"
 )
 
 // PocketBasePage is the exact list envelope exposed by the explicit
@@ -41,18 +42,8 @@ func (s *Service) ListPocketBasePinned(ctx context.Context, tx pgx.Tx, catalog s
 }
 
 func (s *Service) listPocketBase(ctx context.Context, request PocketBaseListRequest, readCatalog catalogReader) (page PocketBasePage, err error) {
-	if err := s.ready(); err != nil {
-		return page, err
-	}
-	if !request.Principal.Valid() {
-		return page, validation("principal", "invalid")
-	}
-	filterNode, err := parseFilterRequest(request.Filter)
-	if err != nil {
-		return page, err
-	}
-	filterNode = usePercentWildcards(filterNode)
-	sortKeys, err := parseSort(request.Sort)
+	request.ListRequest.PocketBaseCompatibility = true
+	filterNode, sortKeys, err := s.parseListRequest(request.ListRequest)
 	if err != nil {
 		return page, err
 	}
@@ -64,7 +55,6 @@ func (s *Service) listPocketBase(ctx context.Context, request PocketBaseListRequ
 	request.ListRequest.Offset = (request.Page - 1) * request.PerPage
 	request.ListRequest.offsetPage = true
 	request.ListRequest.Cursor = ""
-	request.ListRequest.PocketBaseCompatibility = true
 	page = PocketBasePage{Page: request.Page, PerPage: request.PerPage, TotalItems: -1, TotalPages: -1, Items: []map[string]any{}}
 	err = readCatalog(ctx, func(tx pgx.Tx, catalog schema.Catalog, collection schema.Collection) error {
 		// Read first so a page that proves its own total skips the count; both

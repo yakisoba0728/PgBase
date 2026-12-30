@@ -3,7 +3,6 @@ package migrate
 import (
 	"bytes"
 	"fmt"
-	"slices"
 
 	"github.com/yakisoba0728/PgBase/internal/releasephase"
 	"github.com/yakisoba0728/PgBase/migrations/system"
@@ -51,46 +50,55 @@ func (i *HistoryIssue) Error() string {
 }
 
 type historyInspection struct {
-	state   HistoryState
-	latest  int64
-	issue   *HistoryIssue
-	applied map[int64][]byte
-	err     error
+	state HistoryState
+	issue *HistoryIssue
+	err   error
+}
+
+// Status reports a ledger defect as a dirty state. A writer must reject it.
+func (h historyInspection) cleanError() error {
+	if h.err != nil {
+		return h.err
+	}
+	if h.issue != nil {
+		return h.issue
+	}
+	return nil
 }
 
 func inspectHistory(migrations []system.Migration, applied map[int64][]byte) historyInspection {
-	inspection := historyInspection{applied: applied}
 	if err := validateMigrationManifest(migrations); err != nil {
-		inspection.err = err
-		return inspection
+		return historyInspection{err: err}
 	}
-	known := make(map[int64]system.Migration, len(migrations))
-	for _, migration := range migrations {
-		known[migration.Version] = migration
-		if migration.Version > inspection.latest {
-			inspection.latest = migration.Version
-		}
-	}
-
-	appliedVersions := make([]int64, 0, len(applied))
+	var state HistoryState
 	for version := range applied {
-		appliedVersions = append(appliedVersions, version)
-		if version > inspection.state.Version {
-			inspection.state.Version = version
-		}
+		state.Version = max(state.Version, version)
 	}
-	slices.Sort(appliedVersions)
-	if checksum := applied[inspection.state.Version]; len(checksum) == len(inspection.state.Checksum) {
-		copy(inspection.state.Checksum[:], checksum)
+	if checksum := applied[state.Version]; len(checksum) == len(state.Checksum) {
+		copy(state.Checksum[:], checksum)
 	}
-	for _, version := range appliedVersions {
-		if _, ok := known[version]; !ok {
-			inspection.issue = &HistoryIssue{Kind: HistoryIssueUnknownVersion, Version: version}
-			inspection.state.Dirty = true
-			return inspection
-		}
-	}
+	issue := prefixIssue(migrations, applied)
+	state.Dirty = issue != nil
+	return historyInspection{state: state, issue: issue}
+}
 
+// First report the smallest unknown version, regardless of database row
+// order. Then check gaps and checksums in manifest order. A clean history
+// therefore has exactly len(applied) entries at the start of the manifest.
+func prefixIssue(migrations []system.Migration, applied map[int64][]byte) *HistoryIssue {
+	known := make(map[int64]struct{}, len(migrations))
+	for _, migration := range migrations {
+		known[migration.Version] = struct{}{}
+	}
+	var unknown *HistoryIssue
+	for version := range applied {
+		if _, ok := known[version]; !ok && (unknown == nil || version < unknown.Version) {
+			unknown = &HistoryIssue{Kind: HistoryIssueUnknownVersion, Version: version}
+		}
+	}
+	if unknown != nil {
+		return unknown
+	}
 	var firstMissing int64
 	for _, migration := range migrations {
 		checksum, ok := applied[migration.Version]
@@ -101,25 +109,17 @@ func inspectHistory(migrations []system.Migration, applied map[int64][]byte) his
 			continue
 		}
 		if firstMissing != 0 {
-			inspection.issue = &HistoryIssue{
-				Kind:           HistoryIssueGap,
-				Version:        firstMissing,
-				appliedVersion: migration.Version,
+			return &HistoryIssue{
+				Kind: HistoryIssueGap, Version: firstMissing, appliedVersion: migration.Version,
 			}
-			inspection.state.Dirty = true
-			return inspection
 		}
 		if !bytes.Equal(checksum, migration.SHA256[:]) {
-			inspection.issue = &HistoryIssue{
-				Kind:          HistoryIssueChecksumMismatch,
-				Version:       migration.Version,
-				migrationName: migration.Name,
+			return &HistoryIssue{
+				Kind: HistoryIssueChecksumMismatch, Version: migration.Version, migrationName: migration.Name,
 			}
-			inspection.state.Dirty = true
-			return inspection
 		}
 	}
-	return inspection
+	return nil
 }
 
 func validateMigrationManifest(migrations []system.Migration) error {

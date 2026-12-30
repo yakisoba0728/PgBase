@@ -181,6 +181,8 @@ const profile = await client.realm("members").profile<AuthRealms["members"]["pro
 
 `records(name)` infers the record type for each name in the map. `create` takes the generated create input plus the `field+`, `+field` and `field-` modifiers. `update` and `updateWithETag` accept a subset of those writable fields and the current ETag. Pass the record ID as the first argument and omit it from the patch. For example, a required relation can be `null` in a response when its target is hidden. A patch can omit that relation or supply an ID, but cannot set it to `null`. Views map to `create: never`, which rules out both creates and updates.
 
+With `fields`, the record methods infer the requested keys from a comma-separated string literal. For example, `await posts.get(id, { fields: "id,title" })` returns `Pick<PostsRecord, "id" | "title">`. Omitting `fields` keeps the full record type. A dynamic string or an unrecognized projection returns `Partial<PostsRecord>`. The client methods `iterate`, `batch` and `batchRequests` also use partial records when a projection is supplied.
+
 File fields are omitted from generated record types. For a multipart batch, `batchMultipart<PostsRecord>` accepts a file reference such as `body: { cover: { $file: "part1" } }` with a matching entry in the files map.
 
 Names outside the map and clients constructed without the type parameter default to `RecordData`. You can also supply a record type explicitly with `records<T>(name)`. Regenerate the file whenever the schema changes, for example in CI from an exported document with `--schema pgbase-schema.json`. The server's wire types are documented in `docs/schema-import-export.md`. Administrator tools can download the same file with `adminClient.schemaTypes("ts")`.

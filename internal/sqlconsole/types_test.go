@@ -2,6 +2,7 @@ package sqlconsole
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -125,18 +126,40 @@ func TestCellJSONKeepsNullAndExactValuesDistinct(t *testing.T) {
 	}
 }
 
-func TestCloneExecutionOwnsEveryNestedResultSlice(t *testing.T) {
+func TestEncodeCellsMatchesResponseJSON(t *testing.T) {
+	for _, cells := range [][]Cell{
+		nil, {},
+		{{Kind: CellNull}, {Kind: CellString}, {Kind: CellBytes}},
+		{{Kind: CellString, Text: "<html>&한글\n\u2028"}, {Kind: CellJSON, Text: `{"x":"&"}`}},
+	} {
+		got, err := EncodeCells(cells)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(cells)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("encoded row = %s, response = %s, error = %v", got, want, err)
+		}
+	}
+}
+
+func TestCloneExecutionOwnsNestedResults(t *testing.T) {
 	t.Parallel()
 
-	source := Execution{Result: &Result{Statements: []StatementResult{{
+	committed := true
+	source := Execution{Result: &Result{Committed: &committed, Statements: []StatementResult{{
 		Columns: []Column{{Name: "amount", TypeOID: 1700, TypeName: "numeric"}},
 		Rows:    [][]Cell{{{Kind: CellDecimal, Text: "9007199254740993.125"}}},
 	}}}}
 	clone := CloneExecution(source)
+	*clone.Result.Committed = false
 	clone.Result.Statements[0].Columns[0].Name = "changed"
 	clone.Result.Statements[0].Rows[0][0].Text = "0"
 	clone.Result.Statements[0].Rows[0] = append(clone.Result.Statements[0].Rows[0], Cell{Kind: CellNull})
 
+	if !*source.Result.Committed {
+		t.Fatal("clone shares the source commit outcome")
+	}
 	if got := source.Result.Statements[0].Columns[0].Name; got != "amount" {
 		t.Fatalf("source column = %q", got)
 	}

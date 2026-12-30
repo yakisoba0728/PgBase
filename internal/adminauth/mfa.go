@@ -20,8 +20,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const administratorLifecycleLock int64 = 0x7067626173650039
-
 // UpsertAdministrator creates an administrator when its email is absent.
 // An existing active or inactive record keeps its ID, is activated, receives
 // the new password, and has every session invalidated.
@@ -40,10 +38,7 @@ func (s *Service) UpsertAdministrator(ctx context.Context, email, password strin
 	now := s.clock.Now().UTC()
 	var administrator Administrator
 	created := false
-	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", administratorLifecycleLock); err != nil {
-			return err
-		}
+	err = s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		store := NewStore(tx)
 		existing, _, lookup := store.AdministratorByEmailAnyForUpdate(ctx, normalized)
 		if lookup == nil {
@@ -72,10 +67,7 @@ func (s *Service) DeleteAdministrator(ctx context.Context, email string) error {
 	if err != nil {
 		return err
 	}
-	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", administratorLifecycleLock); err != nil {
-			return err
-		}
+	return s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		store := NewStore(tx)
 		count, err := store.ActiveAdministratorCount(ctx)
 		if err != nil {

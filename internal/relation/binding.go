@@ -2,7 +2,6 @@ package relation
 
 import (
 	"regexp"
-	"sort"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -22,12 +21,17 @@ type fieldBinding struct {
 	storageSQL string
 }
 
+// hydrationFields is the catalog-ordered subset of multi-relation fields.
+// Its indexes are also the field indexes emitted by both hydration queries.
+type hydrationFields []*fieldBinding
+
 // Bindings is an immutable, validated view of one source collection's
 // relation fields. Its zero value is invalid.
 type Bindings struct {
 	source       collectionBinding
 	sourceFields []schema.Field
 	fields       []fieldBinding
+	multiple     hydrationFields
 	fieldsByName map[string]int
 	collections  map[uuid.UUID]collectionBinding
 }
@@ -67,15 +71,6 @@ func Bind(catalog schema.Catalog, source schema.Collection) (*Bindings, error) {
 		fieldsByName: make(map[string]int),
 		collections:  collections,
 	}
-	for index, field := range canonical.Fields {
-		bound.sourceFields[index] = cloneField(field)
-	}
-	sort.Slice(bound.sourceFields, func(left, right int) bool {
-		if bound.sourceFields[left].Ordinal != bound.sourceFields[right].Ordinal {
-			return bound.sourceFields[left].Ordinal < bound.sourceFields[right].Ordinal
-		}
-		return bound.sourceFields[left].Name < bound.sourceFields[right].Name
-	})
 	seenFieldIDs := make(map[uuid.UUID]struct{}, len(canonical.Fields))
 	seenFieldNames := make(map[string]struct{}, len(canonical.Fields))
 	seenColumnNames := make(map[string]struct{}, len(canonical.Fields))
@@ -97,6 +92,10 @@ func Bind(catalog schema.Catalog, source schema.Collection) (*Bindings, error) {
 		seenColumnNames[field.ColumnName] = struct{}{}
 		seenFieldIDs[field.ID] = struct{}{}
 		seenFieldNames[field.Name] = struct{}{}
+
+		// The ordinal check above guarantees catalog order for both the base
+		// projection and every subset appended below.
+		bound.sourceFields[ordinal] = cloneField(field)
 
 		if field.Type != schema.TypeRelation {
 			if field.Relation != nil {
@@ -135,32 +134,49 @@ func Bind(catalog schema.Catalog, source schema.Collection) (*Bindings, error) {
 			storageSQL = pgx.Identifier{"pgbase_relation", spec.Storage.Name}.Sanitize()
 		}
 		bound.fields = append(bound.fields, fieldBinding{
-			field: cloneField(field), spec: spec, storageSQL: storageSQL,
+			field: bound.sourceFields[ordinal], spec: spec, storageSQL: storageSQL,
 		})
 	}
 
-	sort.Slice(bound.fields, func(i, j int) bool {
-		if bound.fields[i].field.Ordinal != bound.fields[j].field.Ordinal {
-			return bound.fields[i].field.Ordinal < bound.fields[j].field.Ordinal
-		}
-		return bound.fields[i].field.Name < bound.fields[j].field.Name
-	})
+	// Take pointers only once the backing array is complete.
 	for index := range bound.fields {
-		bound.fieldsByName[bound.fields[index].field.Name] = index
+		field := &bound.fields[index]
+		bound.fieldsByName[field.field.Name] = index
+		if field.spec.Cardinality == schema.RelationMultiple {
+			bound.multiple = append(bound.multiple, field)
+		}
 	}
 	return bound, nil
 }
 
 func (b *Bindings) HasMultiple() bool {
-	if b == nil {
-		return false
+	return b != nil && len(b.multiple) > 0
+}
+
+func (b *Bindings) selectedMultiFields(names []string) (hydrationFields, error) {
+	if b == nil || b.fieldsByName == nil || len(names) > len(b.multiple) {
+		return nil, ErrInvalidBinding
 	}
-	for _, field := range b.fields {
-		if field.spec.Cardinality == schema.RelationMultiple {
-			return true
+	if len(names) == 0 {
+		return nil, nil
+	}
+	selected := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if _, duplicate := selected[name]; duplicate {
+			return nil, ErrInvalidBinding
+		}
+		selected[name] = struct{}{}
+	}
+	fields := make(hydrationFields, 0, len(selected))
+	for _, field := range b.multiple {
+		if _, ok := selected[field.field.Name]; ok {
+			fields = append(fields, field)
 		}
 	}
-	return false
+	if len(fields) != len(names) {
+		return nil, ErrInvalidBinding
+	}
+	return fields, nil
 }
 
 func sameCollectionIdentity(left, right schema.Collection) bool {

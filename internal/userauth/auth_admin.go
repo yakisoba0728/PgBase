@@ -162,7 +162,7 @@ func (s *Service) GetAuthAdministration(ctx context.Context, collectionID uuid.U
 		return AuthAdministration{}, ErrValidation
 	}
 	out := AuthAdministration{Providers: []OAuthProviderConfig{}, Templates: []MailTemplate{}}
-	if err := s.pool.QueryRow(ctx, `select password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts,`+policyETag+` from pgbase_meta.auth_collection_policies p where auth_collection_id=$1`, collectionID).Scan(&out.Policy.PasswordEnabled, &out.Policy.MinimumPasswordBytes, &out.Policy.MaximumPasswordBytes, &out.Policy.PasswordPattern, &out.Policy.IdentityFields, &out.Policy.MFAEnabled, &out.Policy.MFADurationSeconds, &out.Policy.MFARule, &out.Policy.OTPEnabled, &out.Policy.OTPDurationSeconds, &out.Policy.OTPMaxAttempts, &out.Policy.ETag); errors.Is(err, pgx.ErrNoRows) {
+	if err := scanAuthPolicy(s.pool.QueryRow(ctx, authPolicyWithETagQuery, collectionID), &out.Policy, &out.Policy.ETag); errors.Is(err, pgx.ErrNoRows) {
 		return out, ErrNotFound
 	} else if err != nil {
 		return out, err
@@ -247,7 +247,7 @@ func (s *Service) SetAuthPolicy(ctx context.Context, collectionID uuid.UUID, pol
 	}
 	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var previous AuthPolicy
-		if err := tx.QueryRow(ctx, `select password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts,`+policyETag+` from pgbase_meta.auth_collection_policies p where auth_collection_id=$1 for update`, collectionID).Scan(&previous.PasswordEnabled, &previous.MinimumPasswordBytes, &previous.MaximumPasswordBytes, &previous.PasswordPattern, &previous.IdentityFields, &previous.MFAEnabled, &previous.MFADurationSeconds, &previous.MFARule, &previous.OTPEnabled, &previous.OTPDurationSeconds, &previous.OTPMaxAttempts, &previous.ETag); errors.Is(err, pgx.ErrNoRows) {
+		if err := scanAuthPolicy(tx.QueryRow(ctx, authPolicyWithETagQuery+` for update`, collectionID), &previous, &previous.ETag); errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		} else if err != nil {
 			return err
@@ -589,11 +589,7 @@ func (s *Service) AdminRequestPasswordReset(ctx context.Context, id uuid.UUID) e
 	}
 	return s.sendAction(ctx, u.ID, u.Email, "Reset your password", "reset", raw)
 }
-func (s *Service) authPolicy(ctx context.Context, collectionID uuid.UUID) (AuthPolicy, error) {
-	var p AuthPolicy
-	err := s.pool.QueryRow(ctx, `select password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts from pgbase_meta.auth_collection_policies where auth_collection_id=$1`, collectionID).Scan(&p.PasswordEnabled, &p.MinimumPasswordBytes, &p.MaximumPasswordBytes, &p.PasswordPattern, &p.IdentityFields, &p.MFAEnabled, &p.MFADurationSeconds, &p.MFARule, &p.OTPEnabled, &p.OTPDurationSeconds, &p.OTPMaxAttempts)
-	return p, err
-}
+
 func (s *Service) smtpSender(ctx context.Context, collectionID uuid.UUID) (sender mailer.Sender, resultErr error) {
 	defer func() {
 		if resultErr == nil && sender != nil && s.decorateMailer != nil {

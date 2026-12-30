@@ -30,7 +30,9 @@ const test = base.extend<{ cleanConsole: void }, { authenticatedStorageState: st
     });
     try {
       await signIn(page, email, password);
-      await expect(page.getByRole("button", { name: "Account" })).toContainText(email);
+      const account = page.getByRole("button", { name: "Account" });
+      await expect(account).toContainText(email);
+      await expect(account).toHaveAccessibleName(`Account ${email}`);
       await page.context().storageState({ path: statePath });
     } finally {
       await page.close();
@@ -155,6 +157,20 @@ test.describe.serial("collection workflow", () => {
       await page.getByRole("status", { name: "Notifications" }).getByRole("button", { name: "Dismiss" }).click();
     }
     await expect(page.getByText("3 records")).toBeVisible();
+
+    // A CSS grid applied to the table separates the header and body sizing.
+    const table = page.getByRole("table", { name: products });
+    await expect(table).toHaveCSS("display", "table");
+    await expect.poll(() => table.evaluate((element: HTMLTableElement) => {
+      const headers = element.tHead?.rows[0]?.cells;
+      const row = Array.from(element.tBodies[0].rows).find((item) => !item.hasAttribute("aria-hidden"));
+      if (!headers || headers.length !== row?.cells.length) return false;
+      return Array.from(headers).every((header, index) => {
+        const top = header.getBoundingClientRect();
+        const cell = row.cells[index].getBoundingClientRect();
+        return Math.abs(top.left - cell.left) < 1 && Math.abs(top.width - cell.width) < 1;
+      });
+    })).toBe(true);
 
     await detail.getByRole("textbox", { name: /^title/ }).fill("Gamma edited");
     await detail.getByRole("button", { name: "Save", exact: true }).click();
@@ -546,7 +562,9 @@ test("the command palette jumps to a screen", async ({ page }) => {
 
 test("every navigation entry opens its screen", async ({ page }) => {
   await page.goto("/admin/settings");
-  const nav = page.getByRole("complementary", { name: "Main" });
+  const nav = page.getByRole("navigation", { name: "Main" });
+  // A direct visit loads the shell asynchronously. evaluateAll takes a snapshot immediately.
+  await expect(nav.getByRole("link", { name: "Settings", exact: true })).toHaveAttribute("aria-current", "page");
   // Collection links are covered above and grow with every rerun, so the tour takes the fixed screens.
   const links = (await nav.getByRole("navigation").getByRole("link").evaluateAll((anchors) =>
     anchors.map((anchor) => [anchor.textContent?.trim() ?? "", anchor.getAttribute("href") ?? ""])))
@@ -565,13 +583,69 @@ test("mobile drawer moves, contains and restores keyboard focus", async ({ page 
   await page.goto("/admin/settings");
   const trigger = page.getByRole("button", { name: "Open navigation" });
   await trigger.click();
-  await expect(page.locator("main.main")).toHaveAttribute("inert", "");
+  await expect(page.locator("main")).toHaveAttribute("inert", "");
   await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".nav")))).toBe(true);
   await page.keyboard.press("Shift+Tab");
   await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".nav")))).toBe(true);
   await page.keyboard.press("Tab");
   await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".nav")))).toBe(true);
   await page.keyboard.press("Escape");
-  await expect(page.locator("main.main")).not.toHaveAttribute("inert", "");
+  await expect(page.locator("main")).not.toHaveAttribute("inert", "");
   await expect(trigger).toBeFocused();
+});
+
+test("the navigation rail persists and collection filtering keeps text and command shortcuts", async ({ page }) => {
+  await page.goto("/admin/settings");
+  const nav = page.getByRole("navigation", { name: "Main" });
+  const command = nav.getByRole("button", { name: /Command palette/ });
+  await expect(command).toHaveAccessibleName(/Command palette\s*(⌘K|Ctrl\+K)/);
+  await expect(command).toHaveAttribute("aria-keyshortcuts", "Control+k Meta+k");
+  const filter = nav.getByRole("searchbox", { name: "Filter collections" });
+  await filter.fill("posts");
+  for (const key of ["Home", "End", "ArrowUp", "ArrowDown"]) {
+    await filter.press(key);
+    await expect(filter).toBeFocused();
+  }
+  await filter.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog").getByRole("combobox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(filter).toBeFocused();
+  await nav.getByRole("button", { name: "Collapse navigation" }).click();
+  await expect(filter).toHaveCount(0);
+  await page.reload();
+  const expand = nav.getByRole("button", { name: "Expand navigation" });
+  await expect(expand).toBeVisible();
+  await expect(command).toHaveAccessibleName("Command palette");
+  await expect(nav.getByRole("link", { name: "Settings", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(filter).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await expand.click();
+  await expect(filter).toBeVisible();
+});
+
+test("narrow screens keep schema actions visible and read-only panels keyboard accessible", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 736 });
+  await page.goto("/admin/new-collection/auth");
+  const discard = page.getByRole("button", { name: "Discard", exact: true });
+  const review = page.getByRole("button", { name: "Review changes", exact: true });
+  await expect(discard).toBeInViewport({ ratio: 1 });
+  await expect(review).toBeInViewport({ ratio: 1 });
+  await expect.poll(async () => (await discard.boundingBox())?.y === (await review.boundingBox())?.y).toBe(true);
+
+  await page.goto("/admin/schema-transfer");
+  const document = page.getByRole("region", { name: "Schema document" });
+  for (const name of ["TypeScript types", "Dart types", "Copy", "Download"]) {
+    await expect(document.getByRole("button", { name, exact: true })).toBeInViewport({ ratio: 1 });
+  }
+
+  for (const [route, name] of [["realtime", "Realtime"], ["settings/status", "Status"]]) {
+    await page.goto(`/admin/${route}`);
+    const panel = page.getByRole("region", { name, exact: true });
+    await expect(panel).toHaveAttribute("tabindex", "0");
+    await panel.press("PageDown");
+    await expect.poll(() => panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  }
 });

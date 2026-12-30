@@ -17,21 +17,7 @@ func ValidateRequiredPhysicalSchema(ctx context.Context, db database.DBTX, manif
 		return err
 	}
 	report := Report{Findings: []Finding{}}
-	comparison := physicalComparison{
-		manifest: manifest,
-		snapshot: snapshot,
-		roles:    physicalRoles(nil),
-		report:   &report,
-		matched:  make(map[schema.PhysicalObjectRef]struct{}),
-	}
-	required := manifest.Required()
-	comparison.compareNamespaces(required.Namespaces)
-	comparison.compareTables(required.Tables)
-	comparison.compareColumns(required.Columns)
-	comparison.compareIndexes(required.Indexes)
-	comparison.compareConstraints(required.Constraints)
-	comparison.compareTriggers(required.Triggers)
-	comparison.compareFunctions(required.Functions)
+	compareRequiredPhysicalSchema(manifest, snapshot, nil, &report)
 	if len(report.Findings) != 0 {
 		return fmt.Errorf("managed physical schema is inconsistent: %s", report.Findings[0].Code)
 	}

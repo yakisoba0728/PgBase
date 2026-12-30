@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/observability"
 )
 
@@ -30,77 +29,26 @@ func (r *Runner) UpThrough(ctx context.Context, target int64) (receipt UpThrough
 	started := time.Now()
 	defer r.finishOperation(ctx, observability.OperationMigrationUp, started, &err)
 	receipt.Target = target
-	if r == nil || r.pool == nil {
-		return receipt, fmt.Errorf("migration pool is nil")
+	if err := r.validate(); err != nil {
+		return receipt, err
 	}
-	manifest := inspectHistory(r.migrations, nil)
-	if manifest.err != nil {
-		return receipt, manifest.err
-	}
-	if len(r.migrations) == 0 || manifest.latest != target {
+	if len(r.migrations) == 0 || r.migrations[len(r.migrations)-1].Version != target {
 		return receipt, fmt.Errorf("system migration target %d is not the latest embedded version", target)
 	}
 	targetMigration := r.migrations[len(r.migrations)-1]
-	previousVersion := int64(0)
+	exact := exactTarget{receipt: &receipt}
 	if len(r.migrations) > 1 {
-		previousVersion = r.migrations[len(r.migrations)-2].Version
+		exact.previousVersion = r.migrations[len(r.migrations)-2].Version
 	}
 	applied, _, err := readAppliedIfPresent(ctx, r.pool)
 	if err != nil {
 		return receipt, err
 	}
-	preflight := inspectHistory(r.migrations, applied)
-	if preflight.err != nil {
-		return receipt, preflight.err
-	}
-	receipt.Before = preflight.state
-	if err := exactTargetPrecondition(preflight, target, previousVersion); err != nil {
+	if err := exact.check(inspectHistory(r.migrations, applied)); err != nil {
 		return receipt, err
 	}
-
-	appliedTarget := false
-	var executionMS int64
-	err = r.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if err := lockMigrationTransaction(ctx, tx); err != nil {
-			return err
-		}
-		applied, present, err := readAppliedIfPresent(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !present {
-			if _, err := tx.Exec(ctx, bootstrapSQL); err != nil {
-				return fmt.Errorf("bootstrap system migration history: %w", err)
-			}
-			applied, err = readApplied(ctx, tx)
-			if err != nil {
-				return err
-			}
-		}
-		inspection := inspectHistory(r.migrations, applied)
-		receipt.Before = inspection.state
-		if inspection.err != nil {
-			return inspection.err
-		}
-		if err := exactTargetPrecondition(inspection, target, previousVersion); err != nil {
-			return err
-		}
-		if inspection.state.Version == target {
-			return nil
-		}
-
-		executionMS, err = applyMigration(ctx, tx, targetMigration)
-		if err != nil {
-			return err
-		}
-		appliedTarget = true
-		return nil
-	})
-	if err != nil {
+	if err := r.applyPending(ctx, &exact); err != nil {
 		return receipt, err
-	}
-	if appliedTarget {
-		r.logger.Info("applied system migration", "version", targetMigration.Version, "name", targetMigration.Name, "execution_ms", executionMS)
 	}
 
 	applied, present, err := readAppliedIfPresent(ctx, r.pool)
@@ -121,11 +69,8 @@ func verifyExactTargetReadback(inspection historyInspection, present bool, targe
 	if !present {
 		return fmt.Errorf("verify system migration target %d: committed history table is missing", target)
 	}
-	if inspection.err != nil {
-		return fmt.Errorf("verify system migration target %d: %w", target, inspection.err)
-	}
-	if inspection.issue != nil {
-		return fmt.Errorf("verify system migration target %d: %w", target, inspection.issue)
+	if err := inspection.cleanError(); err != nil {
+		return fmt.Errorf("verify system migration target %d: %w", target, err)
 	}
 	if inspection.state.Version != target || inspection.state.Checksum != want {
 		return fmt.Errorf("verify system migration target %d: committed history does not match target", target)
@@ -133,9 +78,21 @@ func verifyExactTargetReadback(inspection historyInspection, present bool, targe
 	return nil
 }
 
+type exactTarget struct {
+	receipt         *UpThroughReceipt
+	previousVersion int64
+}
+
+// Check both the preflight snapshot and the authoritative locked snapshot.
+// A concurrent updater may have reached the target between the two reads.
+func (target exactTarget) check(inspection historyInspection) error {
+	target.receipt.Before = inspection.state
+	return exactTargetPrecondition(inspection, target.receipt.Target, target.previousVersion)
+}
+
 func exactTargetPrecondition(inspection historyInspection, target, previousVersion int64) error {
-	if inspection.issue != nil {
-		return inspection.issue
+	if err := inspection.cleanError(); err != nil {
+		return err
 	}
 	if inspection.state.Version != target && inspection.state.Version != previousVersion {
 		return fmt.Errorf("system migration target %d requires current version %d or %d, got %d", target, target, previousVersion, inspection.state.Version)

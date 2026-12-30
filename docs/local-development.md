@@ -19,9 +19,16 @@ The inbox shows the latest 100 messages. The browser calls `GET /messages?view=t
 
 Do not run two copies on the same ports. If a port is already occupied, stop the previous local process before restarting. The generated environment is a Bash source file and should only contain locally trusted settings. The `.local/` directory is ignored by Git.
 
-To change the admin UI, use `npm ci`, `npm run dev` in `ui/admin`; run `npm run build` to refresh the embedded production assets before rebuilding PgBase. The SDK and browser example are under `sdk/typescript` and `examples`. The CORS origin of the local example is `http://127.0.0.1:5173`.
+The [administrator UI](../ui/admin/BUILDING.md) uses the pinned Stratum React package. In `ui/admin`, run `npm ci --ignore-scripts` and `npm run dev`. Run `npm run build` to refresh the embedded production assets before rebuilding PgBase. The SDK and browser example are under `sdk/typescript` and `examples`. The CORS origin of the local example is `http://127.0.0.1:5173`.
 
 This setup has no public domain, TLS termination, cloud deployment, real OAuth client credentials, or production email delivery. Use locally configured mock providers to develop OAuth flows. Jobs and Go mutation hooks are configured through the embedding API; see [local jobs](local-jobs.md).
+
+## Working on the code
+
+- [Application startup](../pgbase/app_construct.go) connects services to the HTTP router. Register each worker and resource with the owning application during construction. [Shutdown](../pgbase/app.go) drains HTTP requests, workers and queued mail before closing the database. The [managed host](../pgbase/managed.go) owns the backup manager across restore switches.
+- [Record writes](../internal/recordops/write.go) prepare IDs and writer leases before transaction retries. Use the transaction’s pinned [schema catalog](../internal/schema/catalog.go) for related collections. Treat its maps and slices as read-only. Use `schema.CloneCollection` for an editable copy.
+- For UI changes, start with the [Stratum adapters and build instructions](../ui/admin/BUILDING.md). The administrator UI and TypeScript SDK both ship checked-in `dist/` output. Rebuild the affected package with `npm run build` before testing consumers.
+- The [browser example](../examples/user-notes/server.js) serves an explicit list of SDK modules. When adding a runtime import, update the list and run `npm --prefix examples/user-notes test` against the rebuilt SDK.
 
 ## Running the unit tests
 
@@ -29,4 +36,12 @@ Run `scripts/test-go-unit.sh -count=1` from the repository root in Bash. The rel
 
 On Windows, use a Git checkout, Git for Windows and a native `jq.exe`. Run the script in Git Bash or use `go test -count=1 ./...` in PowerShell. The script also checks that every skipped test is expected on the current platform. Two file symlink tests require permission to create symbolic links. The directory junction tests run without that privilege.
 
-Use Node 24 for the administrator UI. In `ui/admin`, run `npm ci --ignore-scripts`, `npm run typecheck`, `npm test` and `npm run build`. The build refreshes the files embedded in the Go binary.
+Use Node 24 for the administrator UI. In `ui/admin`, run `npm ci --ignore-scripts`, `npm run typecheck`, `npm test` and `npm run build`. For the SDKs, use `npm ci` and `npm test` in `sdk/typescript`, then `dart pub get`, `dart analyze` and `dart test` in `sdk/dart`.
+
+To reduce CPU contention during local checks, run each suite separately. These Bash examples limit parallel work for just the command being run.
+
+```sh
+GOMAXPROCS=1 GOFLAGS=-p=1 scripts/test-go-unit.sh -count=1 -parallel=1
+npm --prefix ui/admin test -- --maxWorkers=1
+(cd sdk/dart && dart test --concurrency=1)
+```

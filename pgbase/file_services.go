@@ -3,12 +3,12 @@ package pgbase
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/accessrule"
 	"github.com/yakisoba0728/PgBase/internal/api"
-	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/filestore"
 	"github.com/yakisoba0728/PgBase/internal/identity"
 	"github.com/yakisoba0728/PgBase/internal/query"
@@ -24,23 +24,17 @@ func (v requiredFileValidator) ValidateRecords(ctx context.Context, tx pgx.Tx, r
 	if err != nil {
 		return err
 	}
-	checked := map[string]bool{}
-	required := map[uuid.UUID]bool{}
-	for _, collection := range catalog.Collections {
-		for _, field := range collection.Fields {
-			if field.Type == schema.TypeFile && field.Required {
-				required[collection.ID] = true
-				break
-			}
-		}
-	}
+	type recordKey struct{ collection, record uuid.UUID }
+	checked := make(map[recordKey]bool)
+	// Only inspect collections touched by this batch, once per collection.
+	required := make(map[uuid.UUID]bool)
 	for index, result := range results {
 		if result.Record == nil || index >= len(request.Operations) {
 			continue
 		}
 		operation := request.Operations[index]
-		collectionName := recordOperationCollection(operation)
-		if collectionName == "" {
+		collectionName := operation.CollectionName()
+		if operation.Delete != nil || collectionName == "" {
 			continue
 		}
 		collection, ok := catalog.Collections[collectionName]
@@ -49,10 +43,15 @@ func (v requiredFileValidator) ValidateRecords(ctx context.Context, tx pgx.Tx, r
 		if !ok || !idOK || parseErr != nil {
 			return schema.ErrConflict
 		}
+		if _, seen := required[collection.ID]; !seen {
+			required[collection.ID] = slices.ContainsFunc(collection.Fields, func(field schema.Field) bool {
+				return field.Type == schema.TypeFile && field.Required
+			})
+		}
 		if !required[collection.ID] {
 			continue
 		}
-		key := collection.ID.String() + "/" + recordID.String()
+		key := recordKey{collection.ID, recordID}
 		if checked[key] {
 			continue
 		}
@@ -73,129 +72,143 @@ func (v requiredFileValidator) ValidateRecords(ctx context.Context, tx pgx.Tx, r
 	return nil
 }
 
-func recordOperationCollection(operation recordops.BatchOperation) string {
-	switch {
-	case operation.Create != nil:
-		return operation.Create.Collection
-	case operation.Update != nil:
-		return operation.Update.Collection
-	case operation.Upsert != nil:
-		return operation.Upsert.Collection
-	default:
-		return ""
+func (app *App) configureFiles(ctx context.Context, dependencies *api.Dependencies, schemas *schema.Service) (*filestore.Service, filestore.ObjectStore, error) {
+	options := app.options
+	files := options.Files
+	if files.Driver == "" {
+		return nil, nil, nil
 	}
-}
-
-func withFileServices(ctx context.Context, dependencies api.Dependencies, pool *database.Pool, options Options, schemas *schema.Service) (api.Dependencies, *filestore.Service, filestore.ObjectStore, error) {
-	if options.Files.Driver == "" {
-		return dependencies, nil, nil, nil
-	}
-	objects, err := filestore.NewStorageController(ctx, pool, options.TokenSecret, filestore.StorageConfig{Driver: options.Files.Driver, LocalDirectory: options.Files.LocalDirectory, Bucket: options.Files.S3Bucket, Region: options.Files.S3Region, Endpoint: options.Files.S3Endpoint, AccessKey: options.Files.S3AccessKey, SecretKey: options.Files.S3SecretKey, UsePathStyle: options.Files.S3UsePathStyle, AllowInsecureLoopback: options.Files.S3AllowInsecureLoopback})
+	objects, err := filestore.NewStorageController(ctx, app.pool, options.TokenSecret, filestore.StorageConfig{
+		Driver: files.Driver, LocalDirectory: files.LocalDirectory,
+		Bucket: files.S3Bucket, Region: files.S3Region, Endpoint: files.S3Endpoint,
+		AccessKey: files.S3AccessKey, SecretKey: files.S3SecretKey, UsePathStyle: files.S3UsePathStyle,
+		AllowInsecureLoopback: files.S3AllowInsecureLoopback,
+	})
 	if err != nil {
-		return api.Dependencies{}, nil, nil, err
+		return nil, nil, err
 	}
-	objects.SetRecorder(optionalRecorder(dependencies.Metrics))
+	objects.SetRecorder(app.recorder)
 	dependencies.StorageAdministration = objects
 	if options.Hooks != nil {
 		dependencies.StorageAdministration = hookedStorageAdministration{service: objects, registry: options.Hooks}
 	}
-	dependencies.StorageMigrations = filestore.NewObjectMigrationService(objects, options.Files.MigrationScratchDirectory)
-	authorize := func(ctx context.Context, tx pgx.Tx, principal identity.Subject, collectionID, recordID uuid.UUID, field string, operation filestore.Operation) error {
-		catalog, err := schemas.EnsureCurrent(ctx, tx)
-		if err != nil {
-			return err
+	migrations := filestore.NewObjectMigrationService(objects, files.MigrationScratchDirectory)
+	dependencies.StorageMigrations = migrations
+	catalog := fileCatalog{schemas: schemas, allowedTypes: files.AllowedTypes}
+	service, err := filestore.NewService(app.pool, objects, catalog.authorize, filestore.Options{
+		MaximumBytes:       files.MaximumBytes,
+		MaximumImagePixels: files.MaximumImagePixels,
+		ThumbnailDimension: files.ThumbnailDimension,
+		AllowedTypes:       files.AllowedTypes,
+		TokenSecret:        options.TokenSecret,
+		TokenTTL:           files.DownloadTokenTTL,
+		Policy:             catalog.policy,
+		MetadataCatalog:    catalog.collection,
+		Hooks:              options.Hooks,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure file service: %w", err)
+	}
+	dependencies.Files = service
+	app.fileWorker = service
+	app.storageMigrationWorker = migrations
+	return service, objects, nil
+}
+
+// File access, policy and metadata must all use the transaction's pinned schema.
+type fileCatalog struct {
+	schemas      *schema.Service
+	allowedTypes []string
+}
+
+func (f fileCatalog) collection(ctx context.Context, tx pgx.Tx, id uuid.UUID) (schema.Collection, error) {
+	catalog, err := f.schemas.EnsureCurrent(ctx, tx)
+	if err != nil {
+		return schema.Collection{}, err
+	}
+	collection, ok := catalog.CollectionByID(id)
+	if !ok {
+		return schema.Collection{}, filestore.ErrNotFound
+	}
+	return collection, nil
+}
+
+func (f fileCatalog) policy(ctx context.Context, tx pgx.Tx, id uuid.UUID, name string) (filestore.FieldPolicy, error) {
+	collection, err := f.collection(ctx, tx, id)
+	if err != nil {
+		return filestore.FieldPolicy{}, err
+	}
+	for _, field := range collection.Fields {
+		if field.Name == name && field.Type == schema.TypeFile {
+			return f.fieldPolicy(field), nil
 		}
-		var collection schema.Collection
-		for _, candidate := range catalog.Collections {
-			if candidate.ID == collectionID {
-				collection = candidate
-				break
-			}
-		}
-		if collection.ID == uuid.Nil {
-			return filestore.ErrNotFound
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(
+	}
+	return filestore.FieldPolicy{}, filestore.ErrNotFound
+}
+
+func (f fileCatalog) fieldPolicy(field schema.Field) filestore.FieldPolicy {
+	options := field.Options
+	protected := options.Protected == nil || *options.Protected
+	allowed := options.MimeTypes
+	if len(allowed) == 0 {
+		allowed = f.allowedTypes
+	}
+	policy := filestore.FieldPolicy{
+		MaximumBytes: 5 << 20, MaximumCount: 1,
+		MimeTypes: slices.Clone(allowed), Thumbs: slices.Clone(options.Thumbs),
+		Required: field.Required, Hidden: field.Hidden, Protected: &protected,
+	}
+	if options.MaxFileSize != nil {
+		policy.MaximumBytes = *options.MaxFileSize
+	}
+	if options.MaxSelect != nil {
+		policy.MaximumCount = *options.MaxSelect
+	}
+	return policy
+}
+
+func (f fileCatalog) authorize(ctx context.Context, tx pgx.Tx, principal identity.Subject, collectionID, recordID uuid.UUID, field string, operation filestore.Operation) error {
+	catalog, err := f.schemas.EnsureCurrent(ctx, tx)
+	if err != nil {
+		return err
+	}
+	collection, ok := catalog.CollectionByID(collectionID)
+	if !ok {
+		return filestore.ErrNotFound
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
 			SELECT 1 FROM pgbase_meta.collections c
 			JOIN pgbase_meta.fields f ON f.collection_id=c.id
 			JOIN pgbase_meta.record_revisions r ON r.collection_id=c.id
 			WHERE c.id=$1 AND r.record_id=$2 AND f.name=$3 AND f.field_type='file')`, collectionID, recordID, field).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return filestore.ErrNotFound
-		}
-		if principal.Kind == identity.Administrator {
-			return nil
-		}
-		if principal.Kind != identity.User {
-			return filestore.ErrDenied
-		}
-		if err := recordaccess.AuthorizeUser(ctx, tx, collectionID, principal.ID); err != nil {
-			if err == recordaccess.ErrDenied || err == recordaccess.ErrUnsupported {
-				return filestore.ErrDenied
-			}
-			return err
-		}
-		action := "view"
-		if operation == filestore.OperationWrite {
-			action = "update"
-		}
-		allowed, err := recordaccess.AllowsRecordInCatalog(ctx, tx, catalog, collection, principal, action, recordID, false, accessrule.RequestContextFromContext(ctx))
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			return filestore.ErrNotFound
-		}
+		return err
+	}
+	if !exists {
+		return filestore.ErrNotFound
+	}
+	if principal.Kind == identity.Administrator {
 		return nil
 	}
-	policy := func(ctx context.Context, tx pgx.Tx, collectionID uuid.UUID, fieldName string) (filestore.FieldPolicy, error) {
-		catalog, err := schemas.EnsureCurrent(ctx, tx)
-		if err != nil {
-			return filestore.FieldPolicy{}, err
-		}
-		for _, collection := range catalog.Collections {
-			if collection.ID != collectionID {
-				continue
-			}
-			for _, field := range collection.Fields {
-				if field.Name != fieldName || field.Type != schema.TypeFile {
-					continue
-				}
-				protected := field.Options.Protected == nil || *field.Options.Protected
-				result := filestore.FieldPolicy{MaximumBytes: 5 << 20, MaximumCount: 1, MimeTypes: append([]string(nil), options.Files.AllowedTypes...), Thumbs: append([]string(nil), field.Options.Thumbs...), Required: field.Required, Hidden: field.Hidden, Protected: &protected}
-				if field.Options.MaxFileSize != nil {
-					result.MaximumBytes = *field.Options.MaxFileSize
-				}
-				if field.Options.MaxSelect != nil {
-					result.MaximumCount = *field.Options.MaxSelect
-				}
-				if len(field.Options.MimeTypes) != 0 {
-					result.MimeTypes = append([]string(nil), field.Options.MimeTypes...)
-				}
-				return result, nil
-			}
-		}
-		return filestore.FieldPolicy{}, filestore.ErrNotFound
+	if principal.Kind != identity.User {
+		return filestore.ErrDenied
 	}
-	metadataCatalog := func(ctx context.Context, tx pgx.Tx, id uuid.UUID) (schema.Collection, error) {
-		catalog, err := schemas.EnsureCurrent(ctx, tx)
-		if err != nil {
-			return schema.Collection{}, err
+	if err := recordaccess.AuthorizeUser(ctx, tx, collectionID, principal.ID); err != nil {
+		if err == recordaccess.ErrDenied || err == recordaccess.ErrUnsupported {
+			return filestore.ErrDenied
 		}
-		for _, collection := range catalog.Collections {
-			if collection.ID == id {
-				return collection, nil
-			}
-		}
-		return schema.Collection{}, filestore.ErrNotFound
+		return err
 	}
-	service, err := filestore.NewService(pool, objects, authorize, filestore.Options{MaximumBytes: options.Files.MaximumBytes, MaximumImagePixels: options.Files.MaximumImagePixels, ThumbnailDimension: options.Files.ThumbnailDimension, AllowedTypes: options.Files.AllowedTypes, TokenSecret: options.TokenSecret, TokenTTL: options.Files.DownloadTokenTTL, Policy: policy, MetadataCatalog: metadataCatalog, Hooks: options.Hooks})
+	action := "view"
+	if operation == filestore.OperationWrite {
+		action = "update"
+	}
+	allowed, err := recordaccess.AllowsRecordInCatalog(ctx, tx, catalog, collection, principal, action, recordID, false, accessrule.RequestContextFromContext(ctx))
 	if err != nil {
-		return api.Dependencies{}, nil, nil, fmt.Errorf("configure file service: %w", err)
+		return err
 	}
-	dependencies.Files = service
-	return dependencies, service, objects, nil
+	if !allowed {
+		return filestore.ErrNotFound
+	}
+	return nil
 }

@@ -1,18 +1,19 @@
 part of 'client.dart';
 
-final class AuthRealm {
-  const AuthRealm(this.client, this.name);
-  final PgBaseClient client;
-  final String name;
-  String get _path => '/api/v1/auth/${Uri.encodeComponent(name)}';
+/// Default and named realms share the same authentication protocol. The
+/// endpoint prefix varies, but session state always belongs to the client.
+mixin _AuthRequests {
+  PgBaseClient get _authClient;
+  String get _authPath;
+
   Future<UserSession> register(
     String email,
     String password, {
     String? fields,
     JsonObject? profile,
     CancellationToken? cancellation,
-  }) => client._authenticate(
-    '$_path/register',
+  }) => _authClient._authenticate(
+    '$_authPath/register',
     email,
     password,
     cancellation: cancellation,
@@ -24,8 +25,8 @@ final class AuthRealm {
     String password, {
     String? fields,
     CancellationToken? cancellation,
-  }) => client._authenticate(
-    '$_path/login',
+  }) => _authClient._authenticate(
+    '$_authPath/login',
     email,
     password,
     cancellation: cancellation,
@@ -33,62 +34,35 @@ final class AuthRealm {
     mfa: true,
   );
 
-  /// Returns the sign-in methods enabled for this auth collection.
-  Future<AuthMethods> methods({CancellationToken? cancellation}) async =>
-      _decodeAuthMethods(
-        await client.request(
-          'GET',
-          '$_path/methods',
-          cancellation: cancellation,
-        ),
-      );
-
-  /// Rotates the current bearer token after validating its replacement session.
-  Future<UserSession> refresh({
-    String? fields,
-    CancellationToken? cancellation,
-  }) async {
-    if (fields != null && fields.isNotEmpty)
-      throw const PgBaseProtocolError(
-        'unsupported_refresh_projection: refresh requires a complete session',
-      );
-    return client._refresh('$_path/refresh', cancellation);
-  }
-
   Future<UserSession> session({
     String? fields,
     CancellationToken? cancellation,
   }) async => _decodeSession(
-    await client.request(
+    await _authClient.request(
       'GET',
-      '$_path/session',
+      '$_authPath/session',
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
     ),
   );
   Future<void> logout({CancellationToken? cancellation}) =>
-      client._logout('$_path/logout', cancellation);
+      _authClient._logout('$_authPath/logout', cancellation);
 
   Future<void> requestPasswordReset(
     String email, {
     CancellationToken? cancellation,
-  }) async {
-    await client.request(
-      'POST',
-      '$_path/request-password-reset',
-      body: JsonObject({'email': JsonString(email)}),
-      cancellation: cancellation,
-    );
-  }
+  }) => _authClient._voidPost('$_authPath/request-password-reset', {
+    'email': JsonString(email),
+  }, cancellation);
 
   Future<JsonObject> requestOtp(
     String email, {
     String? fields,
     CancellationToken? cancellation,
   }) async {
-    final value = await client.request(
+    final value = await _authClient.request(
       'POST',
-      '$_path/otp/request',
+      '$_authPath/otp/request',
       body: JsonObject({'email': JsonString(email)}),
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
@@ -103,22 +77,23 @@ final class AuthRealm {
     String code, {
     String? fields,
     CancellationToken? cancellation,
-  }) => client._completeSession(
-    '$_path/otp/complete',
+  }) => _authClient._completeSession(
+    '$_authPath/otp/complete',
     {'otpId': JsonString(otpId), 'code': JsonString(code)},
     cancellation,
     mfa: true,
     fields: fields,
   );
 
+  /// [requireCodeVerifier] makes completion demand the returned `codeVerifier`.
   Future<JsonObject> oauthStart(
     String provider,
     String redirectUri, {
     bool requireCodeVerifier = false,
     CancellationToken? cancellation,
-  }) => client._objectRequest(
+  }) => _authClient._objectRequest(
     'POST',
-    '$_path/oauth/start',
+    '$_authPath/oauth/start',
     JsonObject({
       'provider': JsonString(provider),
       'redirectUri': JsonString(redirectUri),
@@ -127,6 +102,7 @@ final class AuthRealm {
     cancellation,
   );
 
+  /// Starts OAuth and lets the host open a browser popup, redirect, or deep link.
   Future<JsonObject> oauthStartAndOpen(
     String provider,
     String redirectUri,
@@ -143,6 +119,8 @@ final class AuthRealm {
     open,
   );
 
+  /// Runs OAuth start, launch, callback validation, and completion in one
+  /// cancellable operation. The adapter owns platform popup/deep-link I/O.
   Future<UserSession> oauthWithBrowser(
     String provider,
     String redirectUri,
@@ -160,7 +138,7 @@ final class AuthRealm {
     redirectUri,
     adapter,
     cancellation,
-    (state, code, codeVerifier) => client.oauthComplete(
+    (state, code, codeVerifier) => _authClient.oauthComplete(
       provider,
       state,
       code,
@@ -171,6 +149,7 @@ final class AuthRealm {
     ),
   );
 
+  /// Parses a browser redirect or mobile deep link then completes OAuth.
   Future<UserSession> oauthCompleteFromUri(
     String provider,
     Uri callback, {
@@ -178,14 +157,54 @@ final class AuthRealm {
     String? fields,
     JsonObject? profile,
     CancellationToken? cancellation,
-  }) => client.oauthCompleteFromUri(
-    provider,
-    callback,
-    codeVerifier: codeVerifier,
-    fields: fields,
-    profile: profile,
-    cancellation: cancellation,
-  );
+  }) {
+    final (:state, :code) = _callbackParameters(
+      callback,
+      missingMessage: 'The OAuth callback is missing state or code.',
+    );
+    return _authClient.oauthComplete(
+      provider,
+      state,
+      code,
+      codeVerifier: codeVerifier,
+      fields: fields,
+      profile: profile,
+      cancellation: cancellation,
+    );
+  }
+}
+
+final class AuthRealm with _AuthRequests {
+  const AuthRealm(this.client, this.name);
+  final PgBaseClient client;
+  final String name;
+
+  @override
+  PgBaseClient get _authClient => client;
+  @override
+  String get _authPath => '/api/v1/auth/${Uri.encodeComponent(name)}';
+
+  /// Returns the sign-in methods enabled for this auth collection.
+  Future<AuthMethods> methods({CancellationToken? cancellation}) async =>
+      _decodeAuthMethods(
+        await client.request(
+          'GET',
+          '$_authPath/methods',
+          cancellation: cancellation,
+        ),
+      );
+
+  /// Rotates the current bearer token after validating its replacement session.
+  Future<UserSession> refresh({
+    String? fields,
+    CancellationToken? cancellation,
+  }) async {
+    if (fields != null && fields.isNotEmpty)
+      throw const PgBaseProtocolError(
+        'unsupported_refresh_projection: refresh requires a complete session',
+      );
+    return client._refresh('$_authPath/refresh', cancellation);
+  }
 
   Future<JsonObject> profile({
     String? fields,
@@ -193,7 +212,7 @@ final class AuthRealm {
   }) async {
     final value = await client.request(
       'GET',
-      '$_path/profile',
+      '$_authPath/profile',
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
     );
@@ -207,19 +226,13 @@ final class AuthRealm {
   }) async {
     final response = await client.request(
       'PATCH',
-      '$_path/profile',
+      '$_authPath/profile',
       body: value,
       query: {if (fields != null) 'fields': fields},
       cancellation: cancellation,
     );
     return _profileAttributes(response);
   }
-}
-
-final class _RequestCancellation {
-  const _RequestCancellation(this.token, this.dispose);
-  final CancellationToken? token;
-  final void Function() dispose;
 }
 
 UserSession _decodeSession(JsonValue value) {
@@ -338,6 +351,25 @@ Future<JsonObject> _oauthStartAndOpen(
   return started;
 }
 
+({String state, String code}) _callbackParameters(
+  Uri callback, {
+  String? missingMessage,
+}) {
+  final error = callback.queryParameters['error'];
+  if (error != null) {
+    throw OAuthCallbackError(
+      error,
+      callback.queryParameters['error_description'],
+    );
+  }
+  final state = callback.queryParameters['state'];
+  final code = callback.queryParameters['code'];
+  if (state == null || state.isEmpty || code == null || code.isEmpty) {
+    throw OAuthCallbackError('invalid_callback', missingMessage);
+  }
+  return (state: state, code: code);
+}
+
 Future<UserSession> _oauthWithBrowser(
   Future<JsonObject> Function() start,
   String redirectUri,
@@ -364,18 +396,7 @@ Future<UserSession> _oauthWithBrowser(
         callback.authority != redirect.authority) {
       throw const OAuthCallbackError('invalid_callback_origin');
     }
-    final error = callback.queryParameters['error'];
-    if (error != null) {
-      throw OAuthCallbackError(
-        error,
-        callback.queryParameters['error_description'],
-      );
-    }
-    final state = callback.queryParameters['state'];
-    final code = callback.queryParameters['code'];
-    if (state == null || state.isEmpty || code == null || code.isEmpty) {
-      throw const OAuthCallbackError('invalid_callback');
-    }
+    final (:state, :code) = _callbackParameters(callback);
     if (state != expectedState) throw const OAuthCallbackError('invalid_state');
     // The verifier never leaves this call, so a leaked callback URL cannot complete the flow.
     final codeVerifier = started['codeVerifier'];
@@ -387,50 +408,6 @@ Future<UserSession> _oauthWithBrowser(
   } finally {
     adapter.close?.call();
   }
-}
-
-PgBaseError pgBaseError(PgBaseResponse response) {
-  try {
-    final body = decodeExactJson(response.bytes);
-    final envelope = body is JsonObject ? body['error'] : null;
-    if (envelope is JsonObject) {
-      final codeValue = envelope['code'];
-      final code = codeValue is JsonString ? codeValue.value : 'request_failed';
-      final requestIdValue = envelope['requestId'];
-      final requestId = requestIdValue is JsonString
-          ? requestIdValue.value
-          : null;
-      final detailsValue = envelope['details'];
-      final details = <String, List<String>>{};
-      if (detailsValue is JsonObject) {
-        for (final entry in detailsValue.values.entries) {
-          final list = entry.value;
-          if (list is JsonArray &&
-              list.values.every((item) => item is JsonString))
-            details[entry.key] = list.values
-                .cast<JsonString>()
-                .map((item) => item.value)
-                .toList(growable: false);
-        }
-      }
-      return PgBaseError(
-        response.status,
-        code,
-        details: details,
-        etag: response.etag,
-        requestId: requestId,
-        retryAfter: response.headers['retry-after'],
-      );
-    }
-  } on PgBaseProtocolError {
-    // Fall through to a stable transport error.
-  }
-  return PgBaseError(
-    response.status,
-    'request_failed',
-    etag: response.etag,
-    retryAfter: response.headers['retry-after'],
-  );
 }
 
 JsonObject _profileAttributes(JsonValue value) {

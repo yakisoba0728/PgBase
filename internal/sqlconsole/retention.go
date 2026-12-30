@@ -47,9 +47,7 @@ func (ledger *Ledger) retainedWrite(ctx context.Context, identity LedgerIdentity
 		committed := execution.Status == StatusSucceeded && !execution.DryRun
 		execution.Result.Committed = &committed
 	}
-	if failureCode != nil {
-		execution.Failure = &Failure{Code: *failureCode, Message: failureMessage(*failureCode)}
-	}
+	execution.Failure = storedFailure(failureCode, nil)
 	return execution, nil
 }
 

@@ -1,15 +1,24 @@
+import { setViewport } from "../test/viewport";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { Page } from "../components/Page";
 import { AppShell } from "./AppShell";
-import { setDrawer } from "./shell";
-vi.mock("./AppNav", () => ({ AppNav: () => <aside className="nav"><a href="/">Navigation link</a></aside> }));
+vi.mock("./AppNav", () => ({
+  AppNav: () => (
+    <nav aria-label="Main" className="nav-list">
+      <a href="/">First link</a>
+      <a href="/settings" aria-current="page">Navigation link</a>
+    </nav>
+  ),
+}));
 vi.mock("./shortcuts", () => ({ useShellShortcuts: () => {} }));
-afterEach(() => { cleanup(); setDrawer(false); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+
 it("moves keyboard focus into a mobile drawer and closes from outside it with Escape", async () => {
-  vi.stubGlobal("innerWidth", 600);
+  setViewport(600);
   const router = createMemoryRouter([{ element: <AppShell />, children: [{ path: "/", element: <Page title="Test">Content</Page> }] }]);
   render(<RouterProvider router={router} />);
   const trigger = screen.getByRole("button", { name: "Open navigation" });
@@ -22,30 +31,19 @@ it("moves keyboard focus into a mobile drawer and closes from outside it with Es
   expect(trigger).toHaveFocus();
 });
 
-it("retries focus after the drawer visibility transition and cancels work on close", () => {
-  vi.stubGlobal("innerWidth", 600);
-  let frame!: FrameRequestCallback;
-  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frame = callback; return 1; });
-  const cancel = vi.fn();
-  vi.stubGlobal("cancelAnimationFrame", cancel);
-  const router = createMemoryRouter([{ element: <AppShell />, children: [{ path: "/", element: <button onClick={(event) => { setDrawer(true, event.currentTarget); event.currentTarget.blur(); }}>Open navigation</button> }] }]);
+it("falls back to a visible link if the current entry cannot take focus", () => {
+  setViewport(600);
+  const router = createMemoryRouter([{ element: <AppShell />, children: [{ path: "/", element: <Page title="Test">Content</Page> }] }]);
   render(<RouterProvider router={router} />);
   const trigger = screen.getByRole("button", { name: "Open navigation" });
-  const link = screen.getByRole("link", { name: "Navigation link" });
-  const focus = link.focus.bind(link);
-  let visible = false;
-  vi.spyOn(link, "focus").mockImplementation(() => { if (visible) focus(); });
+  const first = screen.getByText("First link");
+  const current = screen.getByText("Navigation link");
+  vi.spyOn(first, "getClientRects").mockReturnValue([new DOMRect(0, 0, 80, 20)] as unknown as DOMRectList);
+  vi.spyOn(current, "focus").mockImplementation(() => {});
   trigger.focus();
   fireEvent.click(trigger);
-  act(() => frame(0));
-  expect(link).not.toHaveFocus();
-  visible = true;
-  fireEvent.transitionEnd(document.querySelector(".nav")!, { propertyName: "visibility" });
-  expect(link).toHaveFocus();
+  expect(first).toHaveFocus();
   fireEvent.keyDown(document, { key: "Escape" });
-  expect(cancel).toHaveBeenCalledWith(1);
-  expect(trigger).toHaveFocus();
-  fireEvent.transitionEnd(document.querySelector(".nav")!, { propertyName: "visibility" });
   expect(trigger).toHaveFocus();
 });
 
@@ -73,13 +71,13 @@ it("shows the destination skeleton during lazy navigation and removes it when re
 });
 
 it("closes the mobile drawer on any navigation, not only nav link clicks", async () => {
-  vi.stubGlobal("innerWidth", 600);
+  setViewport(600);
   const router = createMemoryRouter([{ element: <AppShell />, children: [
     { path: "/", element: <Page title="Home">Home</Page> },
     { path: "/profile", element: <Page title="Profile">Profile</Page> },
   ] }]);
   render(<RouterProvider router={router} />);
-  act(() => setDrawer(true));
+  fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
   expect(document.querySelector("main")).toHaveAttribute("inert");
   await act(async () => { await router.navigate("/profile"); });
   expect(document.querySelector("main")).not.toHaveAttribute("inert");

@@ -1,4 +1,5 @@
-import { useContext } from "react";
+import { authCollectionTabs, collectionTabs } from "../app/collectionRoutes";
+import { useContext, type ComponentProps } from "react";
 import { Link, useLocation, useMatch } from "react-router";
 import { QueryClientContext } from "@tanstack/react-query";
 import { collectionsQuery } from "../collections/queries";
@@ -30,18 +31,9 @@ export function PageSkeleton() {
   const found = collection && Object.values(catalog?.collections ?? {}).find((candidate) => candidate.name === name);
   const crumb = found ? t(`collections.type.${found.type ?? "base"}`) : authCollection && name ? <Link to="/auth/collections">{t("nav.authCollections")}</Link> : undefined;
   const tabGroup = pathname.startsWith("/settings") ? "settings" : pathname.startsWith("/storage") ? "storage" : pathname.startsWith("/schema-transfer") ? "schemaTransfer" : undefined;
-  let tabs = tabGroup ? pageTabs(t, screenTabs[tabGroup]) : undefined;
-  if (collection && name) {
-    const base = `/collections/${encodeURIComponent(name)}`;
-    tabs = (["records", "schema", "rules", "api"] as const).map((tab) => ({
-      to: tab === "records" ? base : `${base}/${tab}`, label: t(`tab.${tab}`), end: tab === "records",
-    }));
-  } else if (authCollection && name) {
-    const base = `/auth/collections/${encodeURIComponent(name)}`;
-    tabs = (["policy", "providers", "tokens", "mail"] as const).map((tab) => ({
-      to: tab === "policy" ? base : `${base}/${tab}`, label: t(`auth.tab.${tab}`), end: tab === "policy",
-    }));
-  }
+  let tabs: ComponentProps<typeof Page>["tabs"] = tabGroup ? pageTabs(t, screenTabs[tabGroup]) : undefined;
+  if (collection && name) tabs = collectionTabs(t, name);
+  if (authCollection && name) tabs = authCollectionTabs(t, name);
   return (
     <Page title={title} crumb={crumb} tabs={tabs}>
       <div className="page-skeleton">

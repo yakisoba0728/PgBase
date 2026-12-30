@@ -1,4 +1,4 @@
-import { responseJSON } from "./response.js";
+import { errorDetails, responseJSON } from "./response.js";
 export class AdminAPIError extends Error {
     status;
     code;
@@ -282,9 +282,8 @@ export class PgBaseAdminClient {
                 this.#csrf = "";
                 this.#generation++;
             }
-            const data = body;
-            const requestId = typeof data?.error?.requestId === "string" && data.error.requestId ? data.error.requestId : response.headers.get("X-Request-ID") ?? undefined;
-            throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined, requestId);
+            const { code, details, requestId, retryAfter } = errorDetails(response, body);
+            throw new AdminAPIError(response.status, code, details, retryAfter, requestId);
         }
         return body;
     }

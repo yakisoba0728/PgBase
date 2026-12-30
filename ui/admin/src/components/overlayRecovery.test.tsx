@@ -1,8 +1,10 @@
+import { setViewport } from "../test/viewport";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SplitView } from "./SplitView";
 import { TaskDialog } from "./Dialog";
 import { copyText } from "./CopyButton";
+
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it("keeps inside dialog padding open and dismisses only an outside click", () => {
   const close = vi.fn();
@@ -20,12 +22,12 @@ it("keeps inside dialog padding open and dismisses only an outside click", () =>
   expect(close).toHaveBeenCalledOnce();
 });
 it("makes the covered mobile list inert and restores focus when the pane closes", () => {
-  vi.stubGlobal("innerWidth", 600);
+  setViewport(600);
   const list = <button>Open row</button>;
   const { rerender } = render(<SplitView list={list} pane={null} paneLabel="Details" onClose={() => {}} />);
   screen.getByRole("button", { name: "Open row" }).focus();
   rerender(<SplitView list={list} pane={<button>Close details</button>} paneLabel="Details" onClose={() => {}} />);
-  expect(document.querySelector(".split-list")).toHaveAttribute("inert");
+  expect(document.querySelector(".splitview-list")).toHaveAttribute("inert");
   expect(screen.getByRole("button", { name: "Close details" })).toHaveFocus();
   rerender(<SplitView list={list} pane={null} paneLabel="Details" onClose={() => {}} />);
   expect(screen.getByRole("button", { name: "Open row" })).toHaveFocus();
@@ -45,7 +47,7 @@ it("reports clipboard unavailability asynchronously", async () => {
 });
 
 it("covers the mobile header and wraps tab navigation inside the pane", () => {
-  vi.stubGlobal("innerWidth", 390);
+  setViewport(390);
   vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({ length: 1 } as DOMRectList);
   const content = (open: boolean) => <>
     <header><button>New record</button></header>

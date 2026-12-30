@@ -1,66 +1,34 @@
-/* App shell: one navigation column (icon rail when collapsed, drawer under 900px) and the main area. */
-/* Flat regions: the navigation on the tinted canvas, the main area on the surface, one --line between them. */
-/* The shell fades in once (after sign-in or a reload); the column eases between full width and the rail. */
-.app {
-  display: grid;
-  grid-template-columns: var(--nav) minmax(0, 1fr);
-  height: 100dvh;
-  background: var(--bg);
-  animation: fade-in var(--dur-slow) var(--ease-out);
-  transition: grid-template-columns var(--dur-slow) var(--ease-emph);
-}
-
-@media (min-width: 900px) {
-  .app[data-rail] {
-    grid-template-columns: var(--rail) minmax(0, 1fr);
-  }
-}
-
-.nav {
+/* Stratum owns the drawer, rail, page header and tab strip. PgBase panes
+   scroll independently so the toolbar and navigation stay available. */
+.shell-main {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  border-right: 1px solid var(--line);
-  background: var(--bg);
+  overflow: hidden;
 }
+.shell-bar, .page-header { flex: none; }
+.page-actions { flex-wrap: wrap; align-items: center; max-width: 100%; }
+.crumb { font-size: var(--text-sm); color: var(--color-text-hint); }
 
-.nav-top {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  height: var(--header);
-  /* Lines the wordmark up with the nav links' icons (scroll inset + link inset). */
-  padding: 0 var(--sp-10) 0 calc(var(--sp-10) + var(--sp-12));
-  flex: none;
+.command-launch {
+  padding: 0 var(--sp-10) var(--sp-8);
 }
-
-.nav-top .wordmark {
-  border-radius: var(--radius-xs);
-  font-size: var(--font-size-title);
-  text-decoration: none;
+.command-launch .nav-item {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: var(--text-sm);
 }
-
-.nav-top .icon-btn:first-of-type {
-  margin-left: auto;
-}
-
-.nav-scroll {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--sp-4) var(--sp-10) var(--sp-12);
-}
-
-.nav-group + .nav-group {
-  margin-top: var(--sp-16);
-}
-
+.command-launch .nav-item:hover { background: var(--surface-1); }
+.command-launch .nav-badge { padding: 0; background: none; }
+.nav-group { margin-block-end: var(--sp-12); }
 .nav-group-title {
   display: flex;
   align-items: center;
   height: var(--control-xs);
-  padding: 0 var(--sp-2) 0 var(--sp-12);
+  padding: 0 var(--sp-2) 0 14px;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  font-weight: var(--weight-medium);
+  color: var(--text-hint);
 }
 
 .nav-group-title .icon-btn {
@@ -69,100 +37,6 @@
 
 .nav-filter {
   margin: var(--sp-2) 0 var(--sp-6);
-}
-
-.nav-link {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-12);
-  height: var(--nav-item);
-  padding: 0 var(--sp-12);
-  border-radius: var(--radius);
-  color: var(--text);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: background var(--dur), color var(--dur);
-}
-
-.nav-link + .nav-link {
-  margin-top: 1px;
-}
-
-.nav-link:hover {
-  background: var(--hover);
-}
-
-.nav-link:active {
-  background: color-mix(in srgb, var(--text), transparent 90%);
-  transition-duration: var(--dur-fast);
-}
-
-.nav-link:focus-visible {
-  outline-offset: -2px;
-}
-
-.nav-link.active {
-  background: color-mix(in srgb, var(--accent), var(--bg) 86%);
-  color: color-mix(in srgb, var(--accent), var(--text) 35%);
-  font-weight: var(--weight-bold);
-}
-
-/* The current item's accent edge grows in from its middle. */
-.nav-link::before {
-  content: "";
-  position: absolute;
-  inset: var(--sp-8) auto var(--sp-8) 0;
-  width: 2px;
-  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
-  background: var(--accent);
-  scale: 1 0;
-  transition: scale var(--dur-slow) var(--ease-out);
-}
-
-.nav-link.active::before {
-  scale: 1 1;
-}
-
-/* With the moving indicator (AppNav measures the current link into --tab-y/--tab-h), the current item's tint and
-   edge are one shape that glides between items, springing a little as it lands; the links keep only their text. */
-.nav-scroll[data-indicator]::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: var(--sp-10);
-  right: var(--sp-10);
-  height: var(--tab-h);
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--accent), var(--bg) 86%);
-  box-shadow: inset 2px 0 0 var(--accent);
-  translate: 0 var(--tab-y);
-  transition: translate var(--dur-slow) var(--ease-spring);
-  pointer-events: none;
-}
-
-.nav-scroll[data-indicator] .nav-link.active {
-  background: transparent;
-}
-
-.nav-scroll[data-indicator] .nav-link::before {
-  display: none;
-}
-
-.nav-link svg {
-  flex: none;
-  color: var(--text-hint);
-  transition: color var(--dur);
-}
-
-.nav-link.active svg {
-  color: var(--accent);
-}
-
-.nav-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .nav-empty {
@@ -200,7 +74,7 @@ a.nav-op:focus-visible {
   background: var(--hover);
 }
 
-.nav-op .loader {
+.nav-op .spinner {
   width: var(--sp-12);
   height: var(--sp-12);
 }
@@ -211,14 +85,12 @@ a.nav-op:focus-visible {
   font-family: var(--font-mono);
 }
 
-/* Anchored footer of the nav: a hairline above, no slack below the controls. */
+
 .nav-bottom {
   display: flex;
-  align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-8) var(--sp-10);
-  border-top: 1px solid var(--line);
-  flex: none;
+  align-items: center;
+  min-width: 0;
 }
 
 .dropdown-btn {
@@ -254,134 +126,14 @@ a.nav-op:focus-visible {
   white-space: nowrap;
 }
 
-.nav-link.nav-rail-only {
-  display: none;
-}
+.shell[data-rail] .nav-bottom { flex-direction: column; }
+.shell[data-rail] .dropdown-btn { flex: none; justify-content: center; width: var(--nav-item); padding: 0; }
+.shell[data-rail] .dropdown-btn-text, .shell[data-rail] .nav-op .nav-label,
+.shell[data-rail] .nav-op-progress { display: none; }
+.shell[data-rail] .nav-ops { justify-items: center; margin-inline: var(--sp-8); padding-inline: 0; }
 
-/* Rail: icons only, on wide screens (the drawer always shows labels). */
-@media (min-width: 900px) {
-  .app[data-rail] .nav-top {
-    justify-content: center;
-    padding: 0;
-  }
-
-  .app[data-rail] .nav-top .wordmark,
-  .app[data-rail] .nav-search,
-  .app[data-rail] .nav-label,
-  .app[data-rail] .nav-full-only,
-  .app[data-rail] .nav-group-title > *,
-  .app[data-rail] .dropdown-btn-text,
-  .app[data-rail] .nav-op span:not(.loader) {
-    display: none;
-  }
-
-  .app[data-rail] .nav-top .icon-btn {
-    margin: 0;
-  }
-
-  .app[data-rail] .nav-scroll {
-    padding: var(--sp-4) var(--sp-10) var(--sp-12);
-  }
-
-  .app[data-rail] .nav-group-title {
-    height: 8px;
-  }
-
-  .app[data-rail] .nav-link {
-    justify-content: center;
-    padding: 0;
-  }
-
-  .app[data-rail] .nav-bottom {
-    flex-direction: column;
-    height: auto;
-    padding: var(--sp-8);
-  }
-
-  .app[data-rail] .dropdown-btn {
-    flex: none;
-    justify-content: center;
-    width: var(--nav-item);
-    padding: 0;
-  }
-
-  .app[data-rail] .nav-ops {
-    justify-items: center;
-    margin: 0 var(--sp-8) var(--sp-8);
-    padding: var(--sp-6) 0;
-  }
-
-  .app[data-rail] .nav-link.nav-rail-only {
-    display: flex;
-  }
-}
-
-.nav-scrim,
-.nav-open {
-  display: none;
-}
-
-/* Main area. */
-.main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--surface);
-}
-
-.page-header {
-  display: flex;
-  align-items: center;
-  gap: var(--space-xs);
-  height: var(--header);
-  padding: 0 var(--space-sm) 0 var(--space);
-  flex: none;
-}
-
-.page-title {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-6);
-  min-width: 0;
-  font-size: var(--font-size-title);
-  font-weight: var(--weight-bold);
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
-.page-title > * {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.crumb {
-  color: var(--text-hint);
-  font-weight: var(--weight-regular);
-  letter-spacing: 0;
-}
-
-/* Underlined tab row, sized to its tabs; scrolls sideways when narrow. */
-.page-tabs {
-  flex: none;
-  padding: 0 var(--space);
-  overflow-x: auto;
-  scrollbar-width: none;
-  /* More tabs past the edge fade out in the end padding (only overflowing tabs reach it); the bottom 2px, the
-     underline and the current tab's indicator, are kept whole. */
-  mask: linear-gradient(#000 0 0) bottom / 100% 2px no-repeat, linear-gradient(to right, #000 calc(100% - var(--space)), transparent);
-}
-
-/* Entrance: once per screen, since the shell remounts a screen per route (tab changes and refetches keep it). */
-.page-tabs,
 .page-body {
   animation: enter var(--dur-slow) var(--ease-out);
-}
-
-/* The page replacing this screen's loading skeleton (same header and tabs) only fades its body in: the entrance played once. */
-.page-header[data-handoff] ~ .page-tabs {
-  animation: none;
 }
 
 .page-header[data-handoff] ~ .page-body:not([data-swap]) {
@@ -417,6 +169,11 @@ a.nav-op:focus-visible {
   padding: var(--space);
 }
 
+/* Keep the keyboard focus ring inside clipped, scrollable read-only panels. */
+.page-body [role="region"][tabindex="0"]:focus-visible {
+  outline-offset: -3px;
+}
+
 /* A whole-page form: the save toolbar on top, its content scrolling below. */
 .page-form {
   display: flex;
@@ -426,85 +183,7 @@ a.nav-op:focus-visible {
   min-height: 0;
 }
 
-/* Split view: list on the left, detail pane on the right. */
-.split {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-.split-list {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-/* The divider is the one --line between list and pane; its grab area reaches over the pane's edge,
-   and the line turns accent on hover. */
-.split-divider {
-  position: relative;
-  flex: none;
-  width: 5px;
-  margin-right: -4px;
-  z-index: var(--z-raised-over);
-  background: transparent;
-  cursor: col-resize;
-  touch-action: none;
-}
-
-.split-divider::after {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 1px;
-  background: var(--line);
-  transition: background var(--dur), width var(--dur);
-}
-
-.split-divider:hover::after,
-.split-divider:focus-visible::after,
-.split-divider[data-dragging]::after {
-  width: 2px;
-  background: var(--accent);
-}
-
-.split-divider:focus-visible {
-  outline: 0;
-}
-
-/* The detail pane: one level above the list (--shadow-1 falls on it past the divider's line), slides in from
-   the right when it opens; switching items keeps it in place. The live pane unmounts at once (that drives focus
-   return); an inert copy (.split-pane-leaving, SplitView.tsx) slides back out over the widened list. */
-.split-pane {
-  position: relative;
-  z-index: var(--z-raised);
-  box-shadow: var(--shadow-1);
-  animation: enter-side var(--dur-slow) var(--ease-emph);
-  display: flex;
-  flex-direction: column;
-  flex: none;
-  min-width: 0;
-  max-width: calc(100% - 320px);
-  min-height: 0;
-  overflow: hidden;
-  background: var(--surface);
-}
-
-.split-pane-leaving {
-  position: absolute;
-  inset: 0 0 0 auto;
-  pointer-events: none;
-  animation: leave-side var(--dur) var(--ease-in) forwards;
-}
-
-/* The pane's content follows its slide a beat later, so the surface arrives first and the content settles into it. */
-.split-pane:not(.split-pane-leaving) > * {
-  animation: fade-in var(--dur-slow) var(--ease-out) calc(var(--dur-fast) / 2) backwards;
-}
+.splitview { flex: 1; min-width: 0; }
 
 .pane-header {
   display: flex;
@@ -562,7 +241,7 @@ a.nav-op:focus-visible {
   gap: var(--sp-8);
 }
 
-.pane-footer .btn-sm:is(:has(> svg:first-child), :has(> .loader:first-child)) {
+.pane-footer .btn-sm:is(:has(> svg:first-child), :has(> .spinner:first-child)) {
   padding-left: var(--sp-16);
 }
 
@@ -579,77 +258,9 @@ a.nav-op:focus-visible {
   align-content: start;
 }
 
-@media (max-width: 899px) {
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .nav {
-    position: fixed;
-    inset: 0 auto 0 0;
-    z-index: var(--z-drawer);
-    width: min(var(--nav), 85vw);
-    translate: -100% 0;
-    visibility: hidden;
-    transition: translate var(--dur) var(--ease-in), visibility var(--dur);
-  }
-
-  .app[data-drawer] .nav {
-    translate: 0 0;
-    visibility: visible;
-    box-shadow: var(--shadow-2);
-    transition: translate var(--dur-slow) var(--ease-emph), visibility var(--dur-slow);
-  }
-
-  .app[data-drawer] .nav-scrim {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-drawer-scrim);
-    border: 0;
-    background: var(--backdrop);
-    animation: fade-in var(--dur-slow) var(--ease-out);
-  }
-
-  .nav-open {
-    display: inline-grid;
-    margin-left: -6px;
-  }
-
-  .nav-collapse {
-    display: none;
-  }
-
-  .split-divider {
-    display: none;
-  }
-
-  /* A transform on the page body would re-anchor the full-screen pane (position: fixed) while it runs. */
-  .page-body {
-    animation-name: fade-in;
-  }
-
-  .split-pane {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-pane);
-    width: 100% !important;
-    max-width: none;
-  }
-
-  .page-header {
-    flex-wrap: wrap;
-    height: auto;
-    min-height: var(--header);
-    padding-block: var(--sp-8);
-    padding-left: var(--sp-12);
-  }
-
-  /* The title keeps its room; actions wrap below it when they do not fit. */
-  .page-title {
-    flex: 1 1 auto;
-    min-width: 40%;
-  }
+@media (max-width: 900px) {
+  /* A transformed ancestor would re-anchor the fixed full-screen sheet. */
+  .page-body { animation-name: fade-in; }
 }
 
 /* Guest screens (setup, sign-in, reset): one raised card on the tinted canvas. The canvas is ruled like a table,
@@ -687,9 +298,7 @@ a.nav-op:focus-visible {
   gap: var(--space);
   width: min(100%, 440px);
   padding: var(--sp-24) var(--sp-40) var(--sp-32);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-2);
+  min-width: 0;
   animation: float-in calc(var(--dur-slow) * 1.5) var(--ease-spring);
 }
 
@@ -708,10 +317,7 @@ a.nav-op:focus-visible {
   margin-right: calc(-1 * var(--sp-8));
 }
 
-.guest-brand {
-  margin-right: auto;
-  font-size: var(--font-size-title);
-}
+.guest-brand { margin-inline-end: auto; }
 
 .guest-heading {
   display: grid;
@@ -762,63 +368,20 @@ a.nav-op:focus-visible {
   }
 }
 
-.loader {
-  display: inline-block;
-  width: var(--icon-sm);
-  height: var(--icon-sm);
-  border: 2px solid currentcolor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  opacity: 0.7;
-  animation: spin calc(var(--dur-slow) * 3) linear infinite;
-}
-
-@keyframes spin {
-  to {
-    rotate: 360deg;
-  }
-}
-
-/* The state family (EmptyState, ErrorState, Unavailable) shares one icon size, one hint colour and one measure.
-   Empty and error: centred in what they replace, a muted icon over one line and the screen's action. */
 /* The state family arrives softly; its icon pops in once, after the text, and then stays still. */
 .empty,
 .unavailable {
   animation: enter var(--dur-slow) var(--ease-emph) backwards;
 }
 
-:is(.empty-icon, .unavailable-icon) {
+:is(.empty-state-icon, .unavailable-icon) {
   animation: pop var(--dur-slow) var(--ease-spring) var(--dur-fast) backwards;
 }
 
-.empty {
-  display: grid;
-  flex: 1;
-  align-content: center;
-  justify-items: center;
-  gap: var(--sp-10);
-  padding: var(--sp-40) var(--sp-16);
-  color: var(--text-hint);
-  text-align: center;
-}
-
-.empty-icon {
-  color: var(--text-hint);
-  opacity: 0.8;
-}
-
-.empty[data-tone="danger"] .empty-icon {
+.empty { flex: 1; min-width: 0; }
+.empty[data-tone="danger"] .empty-state-icon {
+  background: var(--color-danger-soft);
   color: var(--danger);
-  opacity: 1;
-}
-
-.empty p {
-  max-width: 44ch;
-  text-wrap: balance;
-}
-
-.empty-action {
-  margin-top: var(--sp-4);
 }
 
 /* Unavailable: an opt-in feature this server runs without. A composed note set a little below the top of the
@@ -909,17 +472,14 @@ a.nav-op:focus-visible {
 
 /* Initial loads keep the destination's layout; action progress uses the button spinner. */
 .boot-skeleton { max-width: 800px; margin: var(--sp-40) auto; padding: var(--sp-24); }
-.skeleton { width: 100%; min-width: 0; }
+.pg-skeleton { width: 100%; min-width: 0; }
 /* Hidden for --reveal-delay, its space kept; --skeleton-since (Skeleton) is how long the skeleton it replaces has
    shown (negative), so a handoff continues that reveal and shimmer instead of blanking and restarting. */
 .skeleton-content { animation: fade-in var(--dur-slow) var(--ease-out) calc(var(--reveal-delay) + var(--skeleton-since, 0ms)) backwards; }
-.skeleton-content span {
-  display: block;
+.skeleton-content :where(.skeleton) {
   height: var(--sp-12);
-  border-radius: var(--radius-xs);
-  /* One sweep across the whole viewport (fixed attachment), so every bar shimmers in step. */
-  background: linear-gradient(90deg, var(--surface-2) 35%, var(--surface-1) 50%, var(--surface-2) 65%) 0 0 / 300vw 100% fixed;
-  animation: shimmer calc(var(--dur-slow) * 6) cubic-bezier(0.45, 0, 0.55, 1) var(--skeleton-since, 0ms) infinite;
+  margin-block: 0;
+  animation-delay: var(--skeleton-since, 0ms);
 }
 /* A list loading again keeps its rows (QueryView, useHeld): dimmed and inert under a thin line at the top, past the same delay. */
 .query-busy {
@@ -933,7 +493,7 @@ a.nav-op:focus-visible {
 }
 .query-busy ~ *, .ops-stats[aria-busy] { opacity: 0.55; pointer-events: none; transition: opacity var(--dur) var(--ease-out) var(--reveal-delay); }
 /* Each shape mirrors the content it stands for, so nothing moves when that arrives. A list: .toolbar's paddings and
-   small controls, then .grid's head, its 4px spacer and its rows. Only PageSkeleton draws the toolbar: once the
+   small controls, then .pg-table's head, its 4px spacer and its rows. Only PageSkeleton draws the toolbar: once the
    screen renders, the real one (if any) is already above the list. */
 .skeleton-toolbar { display: none; justify-content: space-between; gap: var(--space-xs); padding: var(--space-sm) var(--space) var(--space-xs); }
 .skeleton-toolbar span:first-child { width: 38%; max-width: 600px; height: var(--control-sm); }
@@ -971,11 +531,11 @@ a.nav-op:focus-visible {
 /* Straight in a page body (PageSkeleton's included) or a detail pane, a skeleton takes the padding of what it stands
    for: .page-content, .sys-scroll for sections, .toolbar and .grid-scroll for a list, .pane-body. */
 .page-skeleton { display: grid; align-content: start; flex: 1; min-width: 0; overflow: auto; }
-:is(.page-body, .page-skeleton) > .skeleton { padding: var(--space); }
+:is(.page-body, .page-skeleton) > .pg-skeleton { padding: var(--space); }
 :is(.page-body, .page-skeleton) > .skeleton-sections { padding: var(--sp-4) var(--space) var(--space); }
 :is(.page-body, .page-skeleton) > .skeleton-table { padding: 0; }
 :is(.page-body, .page-skeleton) > .skeleton-table .skeleton-row { margin-inline: calc(var(--space) - 8px); }
-.split-pane > .skeleton:not(.skeleton-pane) { padding: var(--sp-2) var(--space-sm) var(--space); }
+.split-pane > .pg-skeleton:not(.skeleton-pane) { padding: var(--sp-2) var(--space-sm) var(--space); }
 /* LogStats' strip keeps one row: three cards, as before. */
 .ops-stats .skeleton-cards .skeleton-content { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .ops-stats .skeleton-card { min-height: 64px; padding: var(--sp-12); background: none; }

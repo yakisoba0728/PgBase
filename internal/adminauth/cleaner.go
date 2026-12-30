@@ -95,10 +95,10 @@ func (c *Cleaner) cleanOnce(ctx context.Context) error {
 
 func (c *Cleaner) cleanDatabase(ctx context.Context) error {
 	cutoff := c.clock.Now().Add(-cleanerRetention)
-	if err := c.deleteRateLimits(ctx, cutoff); err != nil {
+	if err := c.deleteStale(ctx, cutoff, "rate limits", deleteStaleRateLimits); err != nil {
 		return err
 	}
-	if err := c.deleteSessions(ctx, cutoff); err != nil {
+	if err := c.deleteStale(ctx, cutoff, "sessions", deleteStaleSessions); err != nil {
 		return err
 	}
 	for _, table := range []string{"admin_email_otps", "admin_password_resets"} {
@@ -112,71 +112,51 @@ func (c *Cleaner) cleanDatabase(ctx context.Context) error {
 	return nil
 }
 
-func (c *Cleaner) deleteRateLimits(ctx context.Context, cutoff time.Time) error {
-	for {
-		var deleted int64
-		err := c.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", cleanerAdvisoryLockKey); err != nil {
-				return fmt.Errorf("lock administrator authentication cleaner: %w", err)
-			}
-			tag, err := tx.Exec(ctx, `
-				with stale as (
-					select ctid
-					from pgbase_meta.admin_rate_limits
-					where updated_at < $1
-					  and (blocked_until is null or blocked_until <= statement_timestamp())
-					order by updated_at, ctid
-					limit 1000
-					for update skip locked
-				)
-				delete from pgbase_meta.admin_rate_limits as limits
-				using stale
-				where limits.ctid = stale.ctid`, cutoff)
-			if err != nil {
-				return fmt.Errorf("delete stale administrator rate limits: %w", err)
-			}
-			deleted = tag.RowsAffected()
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if deleted < cleanerBatchSize {
-			return nil
-		}
-	}
-}
+const deleteStaleRateLimits = `
+	with stale as (
+		select ctid
+		from pgbase_meta.admin_rate_limits
+		where updated_at < $1
+		  and (blocked_until is null or blocked_until <= statement_timestamp())
+		order by updated_at, ctid
+		limit $2
+		for update skip locked
+	)
+	delete from pgbase_meta.admin_rate_limits as limits
+	using stale
+	where limits.ctid = stale.ctid`
 
-func (c *Cleaner) deleteSessions(ctx context.Context, cutoff time.Time) error {
+const deleteStaleSessions = `
+	with stale as (
+		select ctid
+		from pgbase_meta.admin_sessions
+		where expires_at < $1 or (revoked_at is not null and revoked_at < $1)
+		order by expires_at, ctid
+		limit $2
+		for update skip locked
+	)
+	delete from pgbase_meta.admin_sessions as sessions
+	using stale
+	where sessions.ctid = stale.ctid`
+
+// Release the transaction and the cleaner lock after every bounded batch.
+// Both the SQL limit and the decision to continue use the same batch size.
+func (c *Cleaner) deleteStale(ctx context.Context, cutoff time.Time, kind, statement string) error {
 	for {
 		var deleted int64
 		err := c.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", cleanerAdvisoryLockKey); err != nil {
 				return fmt.Errorf("lock administrator authentication cleaner: %w", err)
 			}
-			tag, err := tx.Exec(ctx, `
-				with stale as (
-					select ctid
-					from pgbase_meta.admin_sessions
-					where expires_at < $1 or (revoked_at is not null and revoked_at < $1)
-					order by expires_at, ctid
-					limit 1000
-					for update skip locked
-				)
-				delete from pgbase_meta.admin_sessions as sessions
-				using stale
-				where sessions.ctid = stale.ctid`, cutoff)
+			tag, err := tx.Exec(ctx, statement, cutoff, cleanerBatchSize)
 			if err != nil {
-				return fmt.Errorf("delete stale administrator sessions: %w", err)
+				return fmt.Errorf("delete stale administrator %s: %w", kind, err)
 			}
 			deleted = tag.RowsAffected()
 			return nil
 		})
-		if err != nil {
+		if err != nil || deleted < cleanerBatchSize {
 			return err
-		}
-		if deleted < cleanerBatchSize {
-			return nil
 		}
 	}
 }

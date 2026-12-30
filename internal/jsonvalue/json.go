@@ -6,10 +6,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -30,57 +30,52 @@ func ValidateUnicode(raw []byte) error {
 		return ErrInvalid
 	}
 	inString := false
-	for index := 0; index < len(raw); {
-		character := raw[index]
-		if !inString {
-			if character == '"' {
-				inString = true
-			}
-			index++
+	for index := 0; index < len(raw); index++ {
+		switch c := raw[index]; {
+		case c == 0:
+			return ErrInvalid
+		case c == '"':
+			inString = !inString
+		case !inString:
 			continue
-		}
-		switch character {
-		case '"':
-			inString = false
-			index++
-		case '\\':
-			if index+1 >= len(raw) {
+		case c < 0x20:
+			return ErrInvalid
+		case c == '\\':
+			width := escapeWidth(raw[index:])
+			if width == 0 {
 				return ErrInvalid
 			}
-			if raw[index+1] != 'u' {
-				index += 2
-				continue
-			}
-			value, ok := unicodeEscape(raw, index)
-			if !ok || value == 0 {
-				return ErrInvalid
-			}
-			if value >= 0xd800 && value <= 0xdbff {
-				if index+12 > len(raw) || raw[index+6] != '\\' || raw[index+7] != 'u' {
-					return ErrInvalid
-				}
-				low, ok := unicodeEscape(raw, index+6)
-				if !ok || low < 0xdc00 || low > 0xdfff {
-					return ErrInvalid
-				}
-				index += 12
-				continue
-			}
-			if value >= 0xdc00 && value <= 0xdfff {
-				return ErrInvalid
-			}
-			index += 6
-		default:
-			if character < 0x20 {
-				return ErrInvalid
-			}
-			index++
+			index += width - 1
 		}
 	}
 	if inString {
 		return ErrInvalid
 	}
 	return nil
+}
+
+// Consume an entire escape, including the second half of a surrogate pair.
+// A doubled backslash quotes itself, so its following text is never decoded
+// as another escape. Leave non-Unicode escape syntax to encoding/json.
+func escapeWidth(raw []byte) int {
+	if len(raw) < 2 || raw[1] == 0 {
+		return 0
+	}
+	if raw[1] != 'u' {
+		return 2
+	}
+	first, ok := unicodeEscape(raw)
+	if !ok || first == 0 {
+		return 0
+	}
+	if !utf16.IsSurrogate(first) {
+		return 6
+	}
+	second, ok := unicodeEscape(raw[6:])
+	if !ok || utf16.DecodeRune(first, second) == utf8.RuneError {
+		return 0
+	}
+	return 12
 }
 
 // Valid reports whether raw is one strict JSON value whose strings and
@@ -105,11 +100,11 @@ func Canonical(raw []byte) ([]byte, error) {
 }
 
 func String(raw []byte) (string, error) {
-	if err := ValidateUnicode(raw); err != nil || len(raw) < 2 || raw[0] != '"' {
+	if len(raw) < 2 || raw[0] != '"' || ValidateUnicode(raw) != nil {
 		return "", ErrInvalid
 	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err != nil || strings.IndexByte(value, 0) >= 0 {
+	if err := json.Unmarshal(raw, &value); err != nil {
 		return "", ErrInvalid
 	}
 	return value, nil
@@ -118,9 +113,13 @@ func String(raw []byte) (string, error) {
 // ValidPostgresNumber reports whether a JSON number lexeme is within
 // PostgreSQL numeric/jsonb's documented digit limits.
 func ValidPostgresNumber(raw string) bool {
-	if !jsonNumberLexeme.MatchString(raw) {
-		return false
-	}
+	return jsonNumberLexeme.MatchString(raw) && postgresNumberInRange(raw)
+}
+
+// The caller has already established the JSON number grammar. Inspect the
+// decimal point and exponent directly without converting to a floating point
+// value or concatenating the potentially very large digit strings.
+func postgresNumberInRange(raw string) bool {
 	unsigned := strings.TrimPrefix(raw, "-")
 	exponent := 0
 	if position := strings.IndexAny(unsigned, "eE"); position >= 0 {
@@ -131,30 +130,20 @@ func ValidPostgresNumber(raw string) bool {
 		exponent = parsed
 		unsigned = unsigned[:position]
 	}
-	parts := strings.SplitN(unsigned, ".", 2)
-	whole := parts[0]
-	fraction := ""
-	if len(parts) == 2 {
-		fraction = parts[1]
+	whole, fraction, _ := strings.Cut(unsigned, ".")
+	// PostgreSQL preserves lexical scale even for trailing zeros and an
+	// all-zero value. A negative exponent consumes that budget too.
+	if len(fraction) > postgresNumericMaxFractionDigits+exponent {
+		return false
 	}
-	digits := whole + fraction
-	first := strings.IndexAny(digits, "123456789")
-	decimalPosition := len(whole) + exponent
-	integerDigits := 0
-	if first >= 0 {
-		integerDigits = decimalPosition - first
-		if integerDigits < 0 {
-			integerDigits = 0
-		}
+	// JSON forbids leading zeros in a nonzero integer part.
+	if whole != "0" {
+		return len(whole) <= postgresNumericMaxIntegerDigits-exponent
 	}
-	// PostgreSQL preserves the lexical display scale when it parses numeric
-	// input. Trailing zeroes and even an all-zero value therefore still count
-	// toward the 16,383 fractional-digit limit.
-	fractionDigits := len(fraction) - exponent
-	if fractionDigits < 0 {
-		fractionDigits = 0
-	}
-	return integerDigits <= postgresNumericMaxIntegerDigits && fractionDigits <= postgresNumericMaxFractionDigits
+	// For 0.00... the leading fractional zeros do not become significant
+	// integer digits when a positive exponent moves the decimal point.
+	first := strings.IndexAny(fraction, "123456789")
+	return first < 0 || exponent-first <= postgresNumericMaxIntegerDigits
 }
 
 func decode(raw []byte) (any, error) {
@@ -167,34 +156,34 @@ func decode(raw []byte) (any, error) {
 	if err := decoder.Decode(&value); err != nil {
 		return nil, ErrInvalid
 	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
+	// Only the four JSON whitespace bytes may follow the first value.
+	// Avoid decoding an entire second document just to reject it.
+	if len(bytes.TrimLeft(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
 		return nil, ErrInvalid
 	}
-	if !postgresCompatible(value) {
+	if !validDecodedNumbers(value) {
 		return nil, ErrInvalid
 	}
 	return value, nil
 }
 
-func postgresCompatible(value any) bool {
+func validDecodedNumbers(value any) bool {
 	switch value := value.(type) {
-	case nil, bool:
+	case nil, bool, string:
+		// ValidateUnicode already checked every string and object key.
 		return true
-	case string:
-		return strings.IndexByte(value, 0) < 0
 	case json.Number:
-		return ValidPostgresNumber(value.String())
+		return postgresNumberInRange(value.String())
 	case []any:
 		for _, item := range value {
-			if !postgresCompatible(item) {
+			if !validDecodedNumbers(item) {
 				return false
 			}
 		}
 		return true
 	case map[string]any:
-		for key, item := range value {
-			if strings.IndexByte(key, 0) >= 0 || !postgresCompatible(item) {
+		for _, item := range value {
+			if !validDecodedNumbers(item) {
 				return false
 			}
 		}
@@ -204,20 +193,20 @@ func postgresCompatible(value any) bool {
 	}
 }
 
-func unicodeEscape(raw []byte, slash int) (uint16, bool) {
-	if slash+6 > len(raw) || raw[slash] != '\\' || raw[slash+1] != 'u' {
+func unicodeEscape(raw []byte) (rune, bool) {
+	if len(raw) < 6 || raw[0] != '\\' || raw[1] != 'u' {
 		return 0, false
 	}
-	var value uint16
-	for _, character := range raw[slash+2 : slash+6] {
+	var value rune
+	for _, character := range raw[2:6] {
 		value <<= 4
 		switch {
 		case character >= '0' && character <= '9':
-			value += uint16(character - '0')
+			value += rune(character - '0')
 		case character >= 'a' && character <= 'f':
-			value += uint16(character-'a') + 10
+			value += rune(character-'a') + 10
 		case character >= 'A' && character <= 'F':
-			value += uint16(character-'A') + 10
+			value += rune(character-'A') + 10
 		default:
 			return 0, false
 		}

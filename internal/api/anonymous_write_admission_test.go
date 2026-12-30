@@ -386,7 +386,8 @@ func TestAnonymousMultipartBatchStagesNothingBeforeAdmission(t *testing.T) {
 	body, contentType := multipartBatchBody(t, `{"operations":[{"operation":"create","collection":"open","input":{"title":"a"}}]}`, 0, 3)
 	request := admissionRequest(http.MethodPost, "/api/v1/public/collections/batch", "", "", anonymous, body)
 	request.Header.Set("Content-Type", contentType)
-	_, staged, err := recordEndpoints{files: files, access: access}.decodeBatch(request, anonymous)
+	staged := namedStagedFiles{}
+	_, err := recordEndpoints{files: files, access: access}.decodeBatch(request, anonymous, staged)
 	if err != nil || len(staged) != 3 || files.stages != 3 || access.lookups != 1 {
 		t.Fatalf("admitted anonymous batch err=%v staged=%d stages=%d lookups=%d", err, len(staged), files.stages, access.lookups)
 	}
@@ -398,7 +399,8 @@ func TestAnonymousMultipartBatchStagesNothingBeforeAdmission(t *testing.T) {
 		body, contentType = multipartBatchBody(t, `{"operations":[{"operation":"create","collection":"closed","input":{"title":"a"}}]}`, 2, 1)
 		request = admissionRequest(http.MethodPost, "/api/v1/user/collections/batch", "", "", principal, body)
 		request.Header.Set("Content-Type", contentType)
-		_, staged, err = recordEndpoints{files: files, access: access}.decodeBatch(request, principal)
+		staged = namedStagedFiles{}
+		_, err = recordEndpoints{files: files, access: access}.decodeBatch(request, principal, staged)
 		if err != nil || len(staged) != 3 || files.stages != 3 || access.lookups != 0 {
 			t.Fatalf("%s batch err=%v staged=%d stages=%d lookups=%d", principal.Kind, err, len(staged), files.stages, access.lookups)
 		}
@@ -430,7 +432,8 @@ func TestMultipartBatchKeepsOneTemporaryFileOpen(t *testing.T) {
 			request := admissionRequest(http.MethodPost, "/api/v1/public/collections/batch", "", "", test.principal, nil)
 			request.Header.Set("Content-Type", contentType)
 			request.Body = &probedBody{reader: body, probe: probe}
-			_, staged, err := recordEndpoints{files: probedFiles{files, probe}, access: access}.decodeBatch(request, test.principal)
+			staged := namedStagedFiles{}
+			_, err := recordEndpoints{files: probedFiles{files, probe}, access: access}.decodeBatch(request, test.principal, staged)
 			if (err != nil) != test.wantErr || len(staged) != test.wantStages || files.stages != test.wantStages {
 				t.Fatalf("err=%v staged=%d stages=%d", err, len(staged), files.stages)
 			}

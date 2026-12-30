@@ -107,15 +107,13 @@ func (r *revisionTrailingScanner) Scan(destinations ...any) error {
 	return r.row.Scan(append(destinations, &r.version, &r.validator)...)
 }
 
-func CompileUpdate(collection schema.Collection, id uuid.UUID, input map[string]json.RawMessage) (Statement, error) {
-	return compileUpdate(collection, id, input, false)
-}
-
+// CompileUpdateWithSidecar retains the existing entry point. Sidecars share
+// the same scalar statement, including the timestamp bump for empty patches.
 func CompileUpdateWithSidecar(collection schema.Collection, id uuid.UUID, input map[string]json.RawMessage) (Statement, error) {
-	return compileUpdate(collection, id, input, true)
+	return CompileUpdate(collection, id, input)
 }
 
-func compileUpdate(collection schema.Collection, id uuid.UUID, input map[string]json.RawMessage, _ bool) (Statement, error) {
+func CompileUpdate(collection schema.Collection, id uuid.UUID, input map[string]json.RawMessage) (Statement, error) {
 	decoded, err := decodeInput(collection, input)
 	if err != nil {
 		return Statement{}, err

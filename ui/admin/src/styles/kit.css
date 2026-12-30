@@ -1,30 +1,5 @@
 /* Shared form and detail building blocks (src/components): sections, key/value rows, notes, task dialogs. */
 
-/* Sections are separated by space and tone, not rules. */
-.form-section {
-  display: grid;
-  grid-template-columns: minmax(180px, 260px) minmax(0, 720px);
-  gap: var(--space-sm) var(--space);
-  padding: var(--space) 0;
-}
-
-.form-section + .form-section {
-  box-shadow: 0 -1px 0 var(--line);
-}
-
-.form-section > header h2 {
-  margin: 0 0 var(--sp-4);
-}
-
-.form-section > header p {
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-sm);
-}
-
-.form-section > :not(header) {
-  grid-column: 2;
-}
-
 .facts {
   display: grid;
   gap: var(--sp-2);
@@ -60,7 +35,7 @@
 }
 
 .task-dialog .form,
-.task-dialog .modal-body > p {
+.task-dialog .dialog-content > p {
   margin-bottom: var(--sp-4);
 }
 
@@ -75,14 +50,6 @@
 }
 
 @media (max-width: 899px) {
-  .form-section {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .form-section > :not(header) {
-    grid-column: 1;
-  }
-
   /* The label column gives way on a phone, so values keep the room to stay on one or two lines. */
   .facts > div {
     grid-template-columns: clamp(88px, 35%, 160px) minmax(0, 1fr);
@@ -106,47 +73,9 @@
 }
 
 
-/* The one inline message box (Notice): warning by default, danger, or neutral info (the accent). The tone shows
-   three ways at low volume: a faint wash, a hairline edge in the tone, and the tone's icon; the text stays --text.
-   It arrives with the shared entrance, so an error revealed under a form fades in rather than jumping. */
 .notice {
-  --tone: var(--warning);
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: var(--sp-10);
   margin-bottom: var(--space-sm);
-  padding: var(--sp-10) var(--sp-12);
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--tone), var(--surface) 92%);
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone), transparent 72%);
   animation: enter var(--dur) var(--ease-out);
-}
-
-.notice[data-tone="danger"] {
-  --tone: var(--danger);
-}
-
-.notice[data-tone="info"] {
-  --tone: var(--accent);
-  background: color-mix(in srgb, var(--tone), var(--surface) 95%);
-}
-
-.notice-icon {
-  margin-top: var(--sp-2);
-  color: var(--tone);
-}
-
-.notice-text {
-  display: grid;
-  justify-items: start;
-  gap: var(--sp-6);
-  min-width: 0;
-}
-
-.notice-text > strong {
-  font-weight: var(--weight-bold);
 }
 
 .notice:last-child {
@@ -164,19 +93,13 @@
   margin: var(--space) var(--space) 0;
 }
 
-.split-pane > .query-stale {
+.splitview-pane > .query-stale {
   flex: none;
   margin: var(--space-sm) var(--space-sm) 0;
 }
 
 .notice-body > * + * {
   margin-top: var(--sp-4);
-}
-
-.notice-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-6);
 }
 
 /* A titled block stacked over its content: a heading (and hint) above fields, rows or a table. FormSection is the
@@ -200,6 +123,8 @@
 /* Buttons at the end of a page header, toolbar or footer. */
 .actions {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-xs);

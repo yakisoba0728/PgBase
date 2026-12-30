@@ -1,3 +1,4 @@
+import { Badge } from "@yakihyuk0728/stratum-ui";
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useLeaveSession } from "../app/signout";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -87,7 +88,7 @@ export function AdministratorsView() {
                   <Row key={item.id} current={openId === item.id} onOpen={() => update({ admin: item.id })}>
                     <td>
                       {item.email}{" "}
-                      {item.id === selfId && <span className="chip">{t("system.admins.you")}</span>}
+                      {item.id === selfId && <Badge>{t("system.admins.you")}</Badge>}
                     </td>
                     <td><span className="dot" data-tone={item.active ? "success" : undefined}>{item.active ? t("system.admins.active") : t("system.admins.disabled")}</span></td>
                     <td className="mono">{time(item.createdAt)}</td>
@@ -205,7 +206,7 @@ function AdministratorPane({ admin, self, onClose }: { admin: Administrator; sel
         {active.isError && !activeCurrentError && <Notice tone="danger">{adminError(t, active.error, "disable", self)}</Notice>}
         <Facts
           items={[
-            { label: t("system.admins.status"), value: <><span className="dot" data-tone={admin.active ? "success" : undefined}>{admin.active ? t("system.admins.active") : t("system.admins.disabled")}</span>{" "}{self && <span className="chip">{t("system.admins.you")}</span>}</> },
+            { label: t("system.admins.status"), value: <><span className="dot" data-tone={admin.active ? "success" : undefined}>{admin.active ? t("system.admins.active") : t("system.admins.disabled")}</span>{" "}{self && <Badge>{t("system.admins.you")}</Badge>}</> },
             { label: t("system.admins.created"), value: time(admin.createdAt, true) },
             { label: t("system.admins.updated"), value: time(admin.updatedAt, true) },
             { label: "ID", value: admin.id, mono: true, copy: true },

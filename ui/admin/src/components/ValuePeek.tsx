@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useT } from "../i18n";
 import { CopyButton } from "./CopyButton";
-import { placeNear } from "./Popover";
+import { placeNear } from "./placeNear";
 import { tokenPx } from "./virtualRows";
 
 // A long value is shown in full up to this many characters; copying always takes all of it.
@@ -21,7 +21,7 @@ export function ValuePeek({ peek, onClose }: { peek: Peek | null; onClose: () =>
   useEffect(() => {
     const element = panel.current;
     if (!element || !peek) return;
-    placeNear(element, peek.anchor.getBoundingClientRect(), "start", tokenPx("--peek-w", 540));
+    placeNear(element, peek.anchor.getBoundingClientRect(), tokenPx("--peek-w", 540));
     if (!element.matches(":popover-open")) element.showPopover();
   }, [peek]);
   return (
@@ -30,7 +30,7 @@ export function ValuePeek({ peek, onClose }: { peek: Peek | null; onClose: () =>
       popover="auto"
       role="dialog"
       aria-label={peek?.label}
-      className="popover peek"
+      className="anchored-panel peek"
       onToggle={(event) => {
         if (event.newState === "closed") {
           peek?.anchor.focus();

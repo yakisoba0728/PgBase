@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/yakisoba0728/PgBase/internal/api"
@@ -23,6 +22,7 @@ import (
 )
 
 type App struct {
+	recorder               observability.Recorder
 	schemaCache            *schema.Cache
 	backupManager          *backup.Manager
 	requestLog             *observability.RequestLog
@@ -69,11 +69,12 @@ type App struct {
 	lifecycleClosing chan struct{}
 	startupDone      chan struct{}
 
-	closeMu          sync.Mutex
-	closeErr         error
-	backgroundCancel context.CancelFunc
-	backgroundDone   chan struct{}
-	backgroundErr    error
+	closeMu            sync.Mutex
+	closeErr           error
+	backgroundCancel   context.CancelFunc
+	backgroundStopping <-chan struct{}
+	backgroundDone     chan struct{}
+	backgroundErr      error
 }
 
 // queuedMail is a service that sends mail from a queue after the request that
@@ -81,47 +82,6 @@ type App struct {
 // pool closes.
 type queuedMail interface {
 	WaitForQueuedMail(context.Context) error
-}
-
-type backgroundRunner interface {
-	Run(context.Context) error
-}
-
-// sampleLoop samples immediately and then on the interval until the context is
-// cancelled, which is the app's shutdown signal. Both samplers run this shape.
-func sampleLoop(ctx context.Context, interval time.Duration, sample func(context.Context)) error {
-	sample(ctx)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			sample(ctx)
-		}
-	}
-}
-
-// closeGate closes a first-sample gate exactly once, from the one sampling
-// goroutine. Only tests wait on it; a request served earlier sees no sample.
-func closeGate(gate chan struct{}) {
-	select {
-	case <-gate:
-	default:
-		close(gate)
-	}
-}
-
-type namedBackgroundRunner struct {
-	name   string
-	runner backgroundRunner
-}
-
-type backgroundResult struct {
-	name            string
-	err             error
-	cancellationErr error
 }
 
 type appLifecycleState uint8
@@ -139,175 +99,6 @@ var (
 	errAppClosed         = errors.New("pgbase app is closing or closed")
 )
 
-const readinessProbeCacheTTL = 250 * time.Millisecond
-
-type readinessState struct {
-	accepting    atomic.Bool
-	dependencies []api.Readiness
-	recorder     observability.Recorder
-	probeMu      sync.Mutex
-	probeNow     func() time.Time
-	probeValid   bool
-	probeErr     error
-	probeExpires time.Time
-	probeRunning bool
-	probeWait    chan struct{}
-	probeVersion uint64
-}
-
-func (s *readinessState) Ready(ctx context.Context) error {
-	for {
-		if !s.accepting.Load() {
-			return readinessFailure{components: []string{"http"}}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		s.probeMu.Lock()
-		if s.probeValid && s.probeTime().Before(s.probeExpires) {
-			err := s.probeErr
-			s.probeMu.Unlock()
-			if !s.accepting.Load() {
-				return readinessFailure{components: []string{"http"}}
-			}
-			return err
-		}
-		if !s.probeRunning {
-			s.probeRunning = true
-			s.probeWait = make(chan struct{})
-			version := s.probeVersion
-			s.probeMu.Unlock()
-			s.runProbe(ctx, version)
-			continue
-		}
-		wait := s.probeWait
-		s.probeMu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-wait:
-		}
-	}
-}
-
-func (s *readinessState) runProbe(ctx context.Context, version uint64) {
-	probeContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			s.abortProbe()
-			panic(recovered)
-		}
-	}()
-	s.finishProbe(version, s.probeDependencies(probeContext))
-}
-
-func (s *readinessState) probeDependencies(ctx context.Context) error {
-	for _, dependency := range s.dependencies {
-		name := "dependency"
-		if named, ok := dependency.(interface{ Component() string }); ok {
-			name = named.Component()
-		}
-		err := dependency.Ready(ctx)
-		if component, ok := readinessTelemetryComponent(name); ok {
-			s.recordReadiness(ctx, component, err == nil)
-		}
-		if err != nil {
-			if name != "dependency" {
-				return readinessFailure{components: []string{name}}
-			}
-			return readinessFailure{components: []string{"dependency"}}
-		}
-	}
-	return nil
-}
-
-func (s *readinessState) finishProbe(version uint64, err error) {
-	s.probeMu.Lock()
-	defer s.probeMu.Unlock()
-	if version == s.probeVersion {
-		s.probeValid = true
-		s.probeErr = err
-		s.probeExpires = s.probeTime().Add(readinessProbeCacheTTL)
-	}
-	s.probeRunning = false
-	close(s.probeWait)
-	s.probeWait = nil
-}
-
-func (s *readinessState) abortProbe() {
-	s.probeMu.Lock()
-	defer s.probeMu.Unlock()
-	s.probeValid = false
-	s.probeRunning = false
-	close(s.probeWait)
-	s.probeWait = nil
-}
-
-func (s *readinessState) probeTime() time.Time {
-	if s.probeNow != nil {
-		return s.probeNow()
-	}
-	return time.Now()
-}
-
-func (s *readinessState) invalidateProbe() {
-	s.probeMu.Lock()
-	s.probeVersion++
-	s.probeValid = false
-	s.probeMu.Unlock()
-}
-
-func (s *readinessState) setAccepting(ctx context.Context, accepting bool) {
-	if s == nil {
-		return
-	}
-	if accepting {
-		s.invalidateProbe()
-		s.accepting.Store(true)
-	} else {
-		s.accepting.Store(false)
-		s.invalidateProbe()
-	}
-	s.recordReadiness(ctx, observability.ReadinessHTTP, accepting)
-}
-
-func (s *readinessState) recordReadiness(ctx context.Context, component observability.ReadinessComponent, ready bool) {
-	if s != nil && s.recorder != nil {
-		s.recorder.Record(ctx, observability.ReadinessEvent(component, ready))
-	}
-}
-
-func readinessTelemetryComponent(name string) (observability.ReadinessComponent, bool) {
-	switch name {
-	case "database":
-		return observability.ReadinessDatabase, true
-	case "migrations":
-		return observability.ReadinessMigrations, true
-	default:
-		return "", false
-	}
-}
-
-type readinessFunc func(context.Context) error
-
-func (f readinessFunc) Ready(ctx context.Context) error { return f(ctx) }
-
-type namedReadiness struct {
-	name  string
-	check api.Readiness
-}
-
-func (r namedReadiness) Component() string               { return r.name }
-func (r namedReadiness) Ready(ctx context.Context) error { return r.check.Ready(ctx) }
-
-type readinessFailure struct{ components []string }
-
-func (e readinessFailure) Error() string        { return "required component is not ready" }
-func (e readinessFailure) Components() []string { return append([]string(nil), e.components...) }
-
 // Handler returns the application's HTTP handler without starting a listener.
 // Call Start before serving it through a caller-owned HTTP server. Run starts
 // the same background lifecycle and uses pgBase's built-in server instead.
@@ -323,109 +114,87 @@ func (a *App) Handler() http.Handler { return a.handler }
 // still draining; Run escapes this only because it owns the server and drains
 // first. Pass a context that outlives the server and shut down through Close,
 // which drains before it cancels.
-func (a *App) Start(ctx context.Context) (err error) {
-	if a == nil || a.httpServer == nil {
-		return errors.New("pgbase app is not initialized")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	startupDone, err := a.beginStartup()
+func (a *App) Start(ctx context.Context) error {
+	stopping, err := a.start(ctx, nil)
 	if err != nil {
 		return err
 	}
-	finish, err := a.beginApplicationStart(ctx, false)
-	if err != nil {
-		finish(err)
-		a.abortStartup(startupDone)
-		return err
-	}
-	backgroundDone, activated := a.activate(ctx, nil, nil, startupDone)
-	if !activated {
-		finish(errAppClosed)
-		return errAppClosed
-	}
-	finish(nil)
 	go func() {
-		<-backgroundDone
+		<-stopping
 		a.readiness.setAccepting(context.Background(), false)
 	}()
 	return nil
 }
 
 // Run serves HTTP until the context is cancelled, the server is closed, or it
-// encounters an operational error.
-func (a *App) Run(ctx context.Context) (err error) {
+// encounters an operational error. If a startup hook rejects the attempt,
+// the caller may retry Run or must call Close to release the inactive app.
+func (a *App) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	serverDone := make(chan error, 1)
+	stopping, err := a.start(ctx, serverDone)
+	if err != nil {
+		return err
+	}
+	select {
+	case serverErr := <-serverDone:
+		return a.shutdown(serverErr, nil)
+	case <-stopping:
+	case <-ctx.Done():
+	}
+	// Close joins the background result after HTTP requests finish draining.
+	return a.shutdown(nil, serverDone)
+}
+
+// start owns one startup attempt. A caller-owned server passes no result
+// channel, so it runs the same hooks and workers without binding a listener.
+func (a *App) start(ctx context.Context, serverDone chan<- error) (stopping <-chan struct{}, err error) {
 	if a == nil || a.httpServer == nil {
-		return errors.New("pgbase app is not initialized")
+		return nil, errors.New("pgbase app is not initialized")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	startupDone, err := a.beginStartup()
+	startup, err := a.beginStartup()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	finish, err := a.beginApplicationStart(ctx, true)
+	serving := serverDone != nil
+	finish, err := a.beginApplicationStart(ctx, serving)
 	if err != nil {
 		finish(err)
-		a.abortStartup(startupDone)
-		return err
+		a.abortStartup(startup)
+		return nil, err
 	}
-	listen := a.listen
-	if listen == nil {
-		listen = net.Listen
-	}
-	address := a.options.HTTPAddress
-	if a.options.TLS != nil {
-		address = a.options.TLS.Address
-	}
-	listener, err := listen("tcp", address)
-	if err != nil {
-		a.finishStartup()
-		closeCtx, cancel := context.WithTimeout(context.Background(), a.options.ShutdownTimeout)
-		defer cancel()
-		err = errors.Join(fmt.Errorf("listen for HTTP: %w", err), a.Close(closeCtx))
-		finish(err)
-		return err
-	}
-	if a.startChallenge != nil {
-		if err := a.startChallenge(); err != nil {
-			_ = listener.Close()
-			a.finishStartup()
-			closeCtx, cancel := context.WithTimeout(context.Background(), a.options.ShutdownTimeout)
-			defer cancel()
-			err = errors.Join(fmt.Errorf("listen for ACME HTTP challenge: %w", err), a.Close(closeCtx))
-			finish(err)
-			return err
-		}
-	}
-	serverDone := make(chan error, 1)
-	// Background tasks are deliberately detached from Run's parent context. A
-	// SIGTERM cancels that parent, and cancellation reaches a direct child
-	// before Run's own select arm runs, so the listener, the membership
-	// heartbeat and the reconciler would stop under requests still in flight.
-	// The parent signal only starts shutdown here; shutdown cancels the tasks
-	// after the drain. Start keeps its caller-owned contract, where the
-	// caller's context does cancel background work directly.
-	backgroundDone, activated := a.activate(context.WithoutCancel(ctx), listener, serverDone, startupDone)
-	if !activated {
-		finish(errAppClosed)
-		return errAppClosed
-	}
-	finish(nil)
+	defer func() { finish(err) }()
 
-	select {
-	case serverErr := <-serverDone:
-		return a.shutdown(serverErr, nil)
-	case <-backgroundDone:
-		a.closeMu.Lock()
-		backgroundErr := a.backgroundErr
-		a.closeMu.Unlock()
-		return errors.Join(backgroundErr, a.shutdown(nil, serverDone))
-	case <-ctx.Done():
-		return a.shutdown(nil, serverDone)
+	var listener net.Listener
+	if serving {
+		listener, err = a.openListener()
+		if err != nil {
+			a.finishStartup()
+			closeCtx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
+			defer cancel()
+			return nil, errors.Join(err, a.Close(closeCtx))
+		}
+		// For a server we own, SIGTERM starts the drain. The workers and
+		// membership lease must outlive requests that are already running.
+		ctx = context.WithoutCancel(ctx)
 	}
+	stopping, activated := a.activate(ctx, listener, serverDone, startup)
+	if !activated {
+		return nil, errAppClosed
+	}
+	return stopping, nil
+}
+
+func (a *App) shutdownTimeout() time.Duration {
+	if a.options.ShutdownTimeout > 0 {
+		return a.options.ShutdownTimeout
+	}
+	return defaultShutdownTimeout
 }
 
 // shutdown is the one exit Run takes, whatever ended it: readiness goes false
@@ -433,9 +202,16 @@ func (a *App) Run(ctx context.Context) (err error) {
 // and only then is the HTTP server result collected.
 func (a *App) shutdown(serverErr error, awaitServer <-chan error) error {
 	a.readiness.setAccepting(context.Background(), false)
-	closeCtx, cancel := context.WithTimeout(context.Background(), a.options.ShutdownTimeout)
+	closeCtx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
 	defer cancel()
 	closeErr := a.Close(closeCtx)
+	// A caller timeout can win the race with the cleanup goroutine. In
+	// that case Close has not yet joined the worker failure that woke Run.
+	if closeErr != nil && closeErr == closeCtx.Err() {
+		a.closeMu.Lock()
+		closeErr = errors.Join(a.backgroundErr, closeErr)
+		a.closeMu.Unlock()
+	}
 	if awaitServer != nil {
 		serverErr = waitForServer(closeCtx, awaitServer)
 	}
@@ -476,7 +252,7 @@ func (a *App) activate(ctx context.Context, listener net.Listener, serverDone ch
 		a.completeStartupLocked(startupDone)
 		return nil, false
 	}
-	backgroundDone := a.startBackground(ctx)
+	stopping := a.startBackground(ctx)
 	if listener != nil {
 		serve := a.serve
 		if serve == nil {
@@ -487,7 +263,7 @@ func (a *App) activate(ctx context.Context, listener net.Listener, serverDone ch
 	a.readiness.setAccepting(ctx, true)
 	a.lifecycleState = appLifecycleRunning
 	a.completeStartupLocked(startupDone)
-	return backgroundDone, true
+	return stopping, true
 }
 
 func (a *App) finishStartup() {
@@ -554,14 +330,8 @@ func (a *App) Close(ctx context.Context) error {
 			a.cancelRealtime()
 		}
 		startupDone := a.beginClose()
-		if a.readiness != nil {
-			a.readiness.setAccepting(context.Background(), false)
-		}
-		shutdownTimeout := a.options.ShutdownTimeout
-		if shutdownTimeout <= 0 {
-			shutdownTimeout = 15 * time.Second
-		}
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		a.readiness.setAccepting(context.Background(), false)
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), a.shutdownTimeout())
 		go func() {
 			defer cancelCleanup()
 			a.closeResources(cleanupCtx, startupDone, a.shutdownDone)
@@ -603,24 +373,7 @@ func (a *App) closeResources(ctx context.Context, startupDone <-chan struct{}, d
 	// false, so no new request arrives, but the requests still in flight may
 	// depend on a cleaner, the schema listener or the membership writer lease.
 	// Cancelling those first would fail requests that were about to succeed.
-	if a.httpServer != nil {
-		shutdownErr := a.httpServer.Shutdown(ctx)
-		if errors.Is(shutdownErr, http.ErrServerClosed) {
-			shutdownErr = nil
-		}
-		if shutdownErr != nil {
-			closeErr = errors.Join(closeErr, shutdownErr)
-			if forceErr := forceCloseHTTP(ctx, a.httpServer); forceErr != nil && !errors.Is(forceErr, http.ErrServerClosed) {
-				closeErr = errors.Join(closeErr, forceErr)
-			}
-		}
-	}
-	if a.challengeServer != nil {
-		shutdownErr := a.challengeServer.Shutdown(ctx)
-		if !errors.Is(shutdownErr, http.ErrServerClosed) {
-			closeErr = errors.Join(closeErr, shutdownErr)
-		}
-	}
+	closeErr = errors.Join(closeErr, drainHTTP(ctx, a.httpServer), drainHTTP(ctx, a.challengeServer))
 	if backgroundCancel != nil {
 		backgroundCancel()
 	}
@@ -675,25 +428,6 @@ func (a *App) closeServices(ctx context.Context) error {
 		}
 	}
 	return closeErr
-}
-
-func forceCloseHTTP(ctx context.Context, server *http.Server) error {
-	result := make(chan error, 1)
-	go func() { result <- server.Close() }()
-	var err error
-	select {
-	case err = <-result:
-	default:
-		select {
-		case err = <-result:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("force close HTTP server: %w", err)
 }
 
 func waitForDone(ctx context.Context, done <-chan struct{}, component string) error {

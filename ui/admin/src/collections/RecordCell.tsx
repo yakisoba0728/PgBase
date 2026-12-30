@@ -1,3 +1,4 @@
+import { Badge } from "@yakihyuk0728/stratum-ui";
 import { memo, type MouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RiExpandDiagonal2Line } from "@remixicon/react";
@@ -91,7 +92,7 @@ export const RecordCell = memo(function RecordCell({ field, name, record, stored
       return (
         <td>
           {view.items.map((item, index) => (
-            <span key={index} className={view.mono ? "chip mono" : "chip"} title={item}>{item}</span>
+            <Badge key={index} className={view.mono ? "mono" : undefined} title={item}>{item}</Badge>
           ))}
           {view.more > 0 && <span className="na">+{view.more}</span>}
         </td>
@@ -105,7 +106,7 @@ export const RecordCell = memo(function RecordCell({ field, name, record, stored
         <td>
           {view.ids.slice(0, 3).map((id) => {
             const text = recordLabel(related.find((item) => item.id === id), label, id);
-            return <span key={id} className={text === id ? "chip mono" : "chip"} title={id}>{text}</span>;
+            return <Badge key={id} className={text === id ? "mono" : undefined} title={id}>{text}</Badge>;
           })}
           {view.ids.length > 3 && <span className="na">+{view.ids.length - 3}</span>}
         </td>

@@ -1,37 +1,52 @@
-/* light-dark() picks a side from color-scheme, so one block serves both themes:
-   no data-theme follows the OS, data-theme pins it. Identity is fixed: slate accent, Pretendard. */
+/* PgBase feature styles and extension screens use the original names.
+   The theme, control sizes, elevation and motion come from Stratum. */
 :root {
-  color-scheme: light dark;
+  --font: var(--font-sans);
+  --font-size: var(--text-base);
+  --line-height: var(--text-base--line-height);
+  --font-size-sm: var(--text-sm);
+  --line-height-sm: var(--text-sm--line-height);
+  --font-size-xs: var(--text-xs);
+  --font-size-title: var(--text-title);
+  --line-height-title: var(--text-title--line-height);
+  --font-size-display: var(--text-display);
+  --line-height-display: var(--text-display--line-height);
+  --radius: var(--radius-md);
+  --control: var(--control-md);
+  --accent: var(--color-accent);
+  --accent-text: var(--color-accent-text);
+  --accent-hover: var(--color-accent-hover);
+  --accent-active: var(--color-accent-active);
+  --accent-soft: var(--color-accent-soft);
+  --accent-faint: var(--color-accent-faint);
+  --hover: var(--color-hover);
+  --success: var(--color-success);
+  --warning: var(--color-warning);
+  --danger: var(--color-danger);
+  --danger-text: var(--color-danger-text);
+  --danger-hover: var(--color-danger-hover);
+  --danger-active: var(--color-danger-active);
+  --bg: var(--color-bg);
+  --surface: var(--color-surface);
+  --surface-raised: var(--color-surface-raised);
+  --surface-1: var(--color-surface-1);
+  --surface-2: var(--color-surface-2);
+  --surface-3: var(--color-surface-3);
+  --line: var(--color-line);
+  --text: var(--color-text);
+  --text-hint: var(--color-text-hint);
+  --text-disabled: var(--color-text-disabled);
+  --border-control: var(--color-border-control);
+  --backdrop: var(--color-backdrop);
+  --shadow-near: var(--color-shadow-near);
+  --shadow-far: var(--color-shadow-far);
 
-  --font-system: system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", Roboto, "Helvetica Neue", sans-serif;
-  --font: "Pretendard Variable", var(--font-system);
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "D2Coding", monospace;
-  /* Type scale, sized against PocketBase's admin (14/22 body, 13 small, 18 page title): 12 / 13 / 14 / 18 / 24.
-     --font-size-xs is for marks that are not read as text (uppercase group eyebrows, key caps, editor tool labels);
-     everything informative is --font-size-sm or larger. */
-  --font-size: 14px;
-  --line-height: 22px;
-  --font-size-sm: 13px;
-  --line-height-sm: 18px;
-  --font-size-xs: 12px;
-  --font-size-title: 18px;
-  --line-height-title: 26px;
-  --font-size-display: 24px;
-  --line-height-display: 32px;
-
-  /* Weights: body, labels, headings and emphasis. */
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-bold: 600;
-
-  /* Radius scale: checkboxes and code, menu rows and small controls, controls, overlays.
-     Pill only for status chips and dots, toggles and round avatars. */
-  --radius-xs: 3px;
-  --radius-sm: 4px;
-  --radius: 6px;
-  --radius-lg: 8px;
   --radius-pill: 999px;
-
+  --grid-check: 44px;
+  --dot-ring: 3px;
   /* Spacing on a 4px rhythm. */
   --space-xs: 10px;
   --space-sm: 14px;
@@ -50,120 +65,10 @@
   --sp-32: 32px;
   --sp-40: 40px;
 
-  /* Stacking, low to high: sticky cells, what sits over them, the mobile pane, drawer scrim, drawer, toasts. */
-  --z-raised: 1;
-  --z-raised-over: 2;
-  --z-pane: 20;
-  --z-drawer-scrim: 29;
-  --z-drawer: 30;
-  --z-toast: 100;
-
-  /* Sizes. Controls: default (forms, page actions), small (toolbars, dense rows), xs (icon buttons inside a
-     control, cell, list row or heading). --row is read by the virtualised grids (rowHeight in virtualRows.ts):
-     keep it a whole px value. */
-  --control: 40px;
-  --control-sm: 34px;
-  --control-xs: 28px;
-  --row: 48px;
-  --row-head: 40px;
-  --nav: 240px;
-  --nav-item: 38px;
-  --rail: 64px;
-  --header: 64px;
-  --pane-header: 56px;
-  --tab: 40px;
-  /* The records grid's selection column, which the sticky id column sits beside (RecordsTable.tsx reads it). */
-  --grid-check: 44px;
-  --chip: 26px;
-  --check: 18px;
-  /* Status dots (state, save state, schema state) and their soft ring. */
-  --dot: 8px;
-  --dot-ring: 3px;
-  /* Icons: --icon beside body text and in controls, --icon-sm beside small text, --icon-lg for the state family. */
-  --icon: 18px;
-  --icon-sm: 16px;
-  --icon-lg: 24px;
-  /* Overlay widths: confirm and task dialogs, value peek, toasts, menus. */
-  --modal-w: 480px;
-  --peek-w: 540px;
-  --toast-w: 600px;
-  --menu-w: 220px;
-  /* Motion. Three durations: --dur-fast for presses and exits, --dur for state changes (hover, colour, menus,
-     toasts, ticks), --dur-slow for surfaces (panes, dialogs, page and tab changes, drawer).
-     Curves: --ease-out for what appears or changes, --ease-in for what leaves (quicker), --ease-emph (an
-     emphasised decelerate, no overshoot) for edge-attached surfaces (pane, drawer, page), --ease-spring (a damped
-     spring, ~6% overshoot) only for free-floating things (dialog, toast, popover, tick, indicators).
-     Distances are tokens too, so reduced motion zeroes them in one place: --rise for small things, --slide for
-     panes and tab changes, --drop for dialogs and toasts. */
-  --dur-fast: 120ms;
-  --dur: 180ms;
-  --dur-slow: 320ms;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-in: cubic-bezier(0.5, 0, 0.75, 0);
-  --ease-emph: cubic-bezier(0.05, 0.7, 0.1, 1);
-  --ease-spring: cubic-bezier(0.34, 1.32, 0.64, 1);
-  --rise: 6px;
-  --drop: 12px;
-  --slide: 32px;
-  --scale-from: 0.96;
-  /* A pressed button or toggle gives a little; staggered groups start one step apart, capped at 8 steps. */
-  --press: 0.96;
-  --stagger: 32ms;
-  /* Loading indicators (skeletons, the busy line) wait this long: a faster answer never shows them, so nothing flickers. */
-  --reveal-delay: 150ms;
-  /* Every disabled control: buttons, icon buttons, row buttons, checkboxes, editor tools. */
-  --disabled-opacity: 0.45;
-
-  /* Accent: contrast checked against white text (light) and the dark surfaces (dark). */
-  --accent: light-dark(#336791, #8db4dc);
-  --accent-text: light-dark(#fff, #101214);
-  --accent-hover: color-mix(in srgb, var(--accent), light-dark(#000, #fff) 10%);
-  --accent-active: color-mix(in srgb, var(--accent), light-dark(#000, #fff) 20%);
-  --accent-soft: color-mix(in srgb, var(--accent), var(--surface) 88%);
-  --accent-faint: color-mix(in srgb, var(--accent), var(--surface) 95%);
-  /* The one hover fill for transparent controls and rows, on any surface (translucent; sticky cells layer it over --surface). */
-  --hover: color-mix(in srgb, var(--text), transparent 94%);
-
-  --success: light-dark(#1d7a4a, #5cc28b);
-  --warning: light-dark(#a35c00, #e3a548);
-  --danger: light-dark(#b42335, #f07c86);
-  --danger-text: light-dark(#fff, #101214);
-  --danger-hover: color-mix(in srgb, var(--danger), light-dark(#000, #fff) 10%);
-  --danger-active: color-mix(in srgb, var(--danger), light-dark(#000, #fff) 20%);
-
-  /* Neutrals, faintly tinted by the accent. Regions are flat and split by one --line border;
-     raised is for overlays (menus, dialogs, palette). */
-  --bg: color-mix(in oklab, var(--accent) 5%, light-dark(#edeff2, #0d0e10));
-  --surface: light-dark(#fff, #16171a);
-  --surface-raised: light-dark(#fff, #1d1f23);
-  --surface-1: color-mix(in oklab, var(--accent) 2%, light-dark(#f4f5f7, #202226));
-  --surface-2: color-mix(in oklab, var(--accent) 3%, light-dark(#ebedf0, #282a2f));
-  --surface-3: color-mix(in oklab, var(--accent) 3%, light-dark(#dfe2e6, #33363c));
-  --line: light-dark(rgb(16 24 40 / 9%), rgb(255 255 255 / 8.5%));
-  --text: light-dark(#1b1e23, #e8e9eb);
-  --text-hint: light-dark(#5d636b, #9da2aa);
-  /* Disabled controls only; informative muted text uses --text-hint. */
-  --text-disabled: light-dark(#949aa2, #686c73);
-  /* The edge of a control (inputs, checkboxes); --line is too faint for it. */
-  --border-control: color-mix(in srgb, var(--text-hint), var(--surface) 30%);
-  --backdrop: light-dark(rgb(16 22 32 / 22%), rgb(0 0 0 / 50%));
-  --shadow-near: light-dark(rgb(16 24 40 / 6%), rgb(0 0 0 / 35%));
-  --shadow-far: light-dark(rgb(16 24 40 / 10%), rgb(0 0 0 / 50%));
-  /* Two elevation levels. 1: what sits beside the page (detail pane, sticky header once scrolled, toasts);
-     2: what floats over it (menus, popovers, dialogs, palette, drawer). */
-  --shadow-1: 0 1px 2px var(--shadow-near), 0 4px 16px -8px var(--shadow-far);
-  --shadow-2: 0 0 0 1px var(--line), 0 2px 4px var(--shadow-near), 0 16px 40px -12px var(--shadow-far);
   /* The select chevron, stroked in --text-hint (SVG cannot read custom properties, so one per theme below). */
   --chevron: var(--chevron-light);
   --chevron-light: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%235d636b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --chevron-dark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239da2aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-}
-
-/* The spring as a sampled curve where linear() is supported (custom properties do not validate, hence @supports). */
-@supports (transition-timing-function: linear(0, 1)) {
-  :root {
-    --ease-spring: linear(0, 0.033, 0.115, 0.227, 0.353, 0.481, 0.602, 0.711, 0.805, 0.883, 0.945, 0.991, 1.024, 1.046, 1.058, 1.063, 1.063, 1.058, 1.052, 1.044, 1.036, 1.028, 1.021, 1.015, 1.009, 1.005, 1.002, 1);
-  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -174,27 +79,6 @@
 
 :root[data-theme="dark"] {
   --chevron: var(--chevron-dark);
-}
-
-/* Reduced motion: nothing travels or scales; the global rule in base.css makes durations instant. */
-@media (prefers-reduced-motion: reduce) {
-  :root {
-    --rise: 0px;
-    --drop: 0px;
-    --slide: 0px;
-    --scale-from: 1;
-    --press: 1;
-    /* The global rule zeroes delays too; the step goes as well, for anything computing with it. */
-    --stagger: 0ms;
-  }
-}
-
-:root[data-theme="light"] {
-  color-scheme: light;
-}
-
-:root[data-theme="dark"] {
-  color-scheme: dark;
 }
 
 @media (max-width: 899px) {

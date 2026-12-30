@@ -64,89 +64,38 @@ func (s *Service) ExportMigrationSnapshot(ctx context.Context) ([]byte, error) {
 
 func ExportMigrationSnapshot(ctx context.Context, tx pgx.Tx) ([]byte, error) {
 	store := NewStore(tx)
-	version, err := store.SchemaVersion(ctx)
-	if err != nil {
-		return nil, err
-	}
-	catalog, err := store.ReadCatalog(ctx, version)
+	export, err := store.loadCatalogExport(ctx)
 	if err != nil {
 		return nil, err
 	}
 	snapshot := MigrationSnapshot{Format: MigrationSnapshotFormat}
-	names := make([]string, 0, len(catalog.Collections))
-	for name := range catalog.Collections {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		collection, err := migrationSnapshotCollection(ctx, tx, catalog, catalog.Collections[name])
+	for _, collection := range export.collections {
+		item, err := export.documentCollection(collection)
 		if err != nil {
 			return nil, err
 		}
-		snapshot.Collections = append(snapshot.Collections, collection)
+		if err := store.readExportPolicy(ctx, collection.ID, &item); err != nil {
+			return nil, err
+		}
+		snapshot.Collections = append(snapshot.Collections, migrationSnapshotCollection(collection, item))
 	}
 	return MarshalMigrationSnapshot(snapshot)
 }
 
-func migrationSnapshotCollection(ctx context.Context, tx pgx.Tx, catalog Catalog, collection Collection) (MigrationSnapshotCollection, error) {
-	item := MigrationSnapshotCollection{
-		Name: collection.Name, CompatibilityName: migrationSnapshotPointer(collection.CompatibilityName), Type: migrationSnapshotPointer(collection.Type),
-		System: migrationSnapshotPointer(collection.System), ValidationMode: migrationSnapshotPointer(collection.ValidationMode),
-		Rules: json.RawMessage(`{"list":{"op":"owner"},"view":{"op":"owner"},"create":{"op":"owner"},"update":{"op":"owner"},"delete":{"op":"owner"}}`),
+// Migration snapshots retain stable field IDs for rename detection and mark
+// all metadata as explicitly present, including false and empty values.
+func migrationSnapshotCollection(collection Collection, item SchemaDocumentCollection) MigrationSnapshotCollection {
+	fields := append([]FieldInput(nil), item.Fields...)
+	for i := range fields {
+		fields[i].ID = migrationSnapshotPointer(collection.Fields[i].ID)
 	}
-	if collection.RecordID.Kind == RecordIDText {
-		policy := collection.RecordID
-		item.RecordID = &policy
+	return MigrationSnapshotCollection{
+		Name: item.Name, CompatibilityName: migrationSnapshotPointer(item.CompatibilityName),
+		Type: migrationSnapshotPointer(item.Type), System: migrationSnapshotPointer(item.System),
+		ValidationMode: migrationSnapshotPointer(item.ValidationMode), RecordID: item.RecordID,
+		Fields: fields, Indexes: item.Indexes, View: item.View, DependsOn: item.DependsOn,
+		UserAccess: item.UserAccess, Rules: item.Rules,
 	}
-	for _, field := range collection.Fields {
-		id := field.ID
-		input := FieldInput{
-			ID: &id, Name: field.Name, Type: field.Type, Required: field.Required,
-			Unique: field.Unique, Indexed: field.Indexed, Default: append(json.RawMessage(nil), field.Default...),
-			Options: cloneFieldOptionsPointer(field.Options), Hidden: field.Hidden,
-			Presentable: field.Presentable, Help: field.Help, System: migrationSnapshotPointer(field.System),
-		}
-		if field.Relation != nil {
-			target, ok := collectionByID(catalog, field.Relation.TargetCollectionID)
-			if !ok {
-				return item, ErrCatalogInvalid
-			}
-			input.Relation = &RelationInput{
-				TargetCollection: target.Name, Cardinality: field.Relation.Cardinality,
-				MinSelect: intPointer(field.Relation.MinSelect), MaxSelect: intPointer(field.Relation.MaxSelect),
-				OnDelete: field.Relation.OnDelete,
-			}
-		}
-		item.Fields = append(item.Fields, input)
-	}
-	for _, index := range collection.Indexes {
-		item.Indexes = append(item.Indexes, migrationSnapshotIndex(index))
-	}
-	if collection.View != nil {
-		item.View = &ViewInput{
-			Source: collection.View.Source, Projection: append([]string(nil), collection.View.Projection...),
-			Filter: cloneViewFilter(collection.View.Filter), SQL: collection.View.SQL,
-		}
-		for _, dependencyID := range collection.View.Dependencies {
-			if dependency, ok := collectionByID(catalog, dependencyID); ok {
-				item.DependsOn = append(item.DependsOn, dependency.Name)
-			}
-		}
-		if collection.View.SQL == "" && collection.View.Source != "" {
-			item.DependsOn = append(item.DependsOn, collection.View.Source)
-		}
-	}
-	if err := tx.QueryRow(ctx, `select coalesce((select enabled from pgbase_meta.collection_access where collection_id=$1),false)`, collection.ID).Scan(&item.UserAccess); err != nil {
-		return item, err
-	}
-	var rules []byte
-	err := tx.QueryRow(ctx, `select rules from pgbase_meta.collection_rules where collection_id=$1`, collection.ID).Scan(&rules)
-	if err == nil {
-		item.Rules = append(json.RawMessage(nil), rules...)
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return item, err
-	}
-	return item, nil
 }
 
 func MarshalMigrationSnapshot(snapshot MigrationSnapshot) ([]byte, error) {
@@ -558,8 +507,9 @@ func ApplyMigrationSnapshot(ctx context.Context, tx pgx.Tx, beforeRaw, afterRaw 
 			if field.Type == TypeRelation {
 				continue
 			}
-			id := field.ID
-			scalars = append(scalars, FieldInput{ID: &id, Name: field.Name, Type: field.Type, Required: field.Required, Unique: field.Unique, Indexed: field.Indexed, Default: append(json.RawMessage(nil), field.Default...), Options: cloneFieldOptionsPointer(field.Options), Hidden: field.Hidden, Presentable: field.Presentable, Help: field.Help, System: migrationSnapshotPointer(field.System)})
+			input := logicalField(field)
+			input.ID = migrationSnapshotPointer(field.ID)
+			scalars = append(scalars, input)
 		}
 		if len(scalars) != len(current.Fields) {
 			emptyIndexes := []IndexInput{}

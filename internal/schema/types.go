@@ -173,16 +173,22 @@ type Change struct {
 }
 
 func NewCreateChange(input CreateCollectionInput) Change {
+	input.RecordID = clonePointer(input.RecordID)
 	input.Fields = cloneFieldInputs(input.Fields)
 	input.Indexes = cloneIndexInputs(input.Indexes)
-	if input.View != nil {
-		view := *input.View
-		view.Projection = append([]string(nil), view.Projection...)
-		view.Filter = cloneViewFilter(view.Filter)
-		view.inspection = cloneSQLViewInspection(view.inspection)
-		input.View = &view
-	}
+	input.View = cloneViewInput(input.View)
 	return Change{kind: changeCreate, create: input}
+}
+
+func cloneViewInput(source *ViewInput) *ViewInput {
+	if source == nil {
+		return nil
+	}
+	view := *source
+	view.Projection = append([]string(nil), source.Projection...)
+	view.Filter = cloneViewFilter(source.Filter)
+	view.inspection = cloneSQLViewInspection(source.inspection)
+	return &view
 }
 
 func cloneViewFilter(filter *ViewFilter) *ViewFilter {
@@ -200,18 +206,18 @@ func cloneViewFilter(filter *ViewFilter) *ViewFilter {
 }
 
 func NewUpdateChange(input UpdateCollectionInput) Change {
+	input.CollectionID = clonePointer(input.CollectionID)
+	input.CompatibilityName = clonePointer(input.CompatibilityName)
+	input.Type = clonePointer(input.Type)
+	input.System = clonePointer(input.System)
+	input.ValidationMode = clonePointer(input.ValidationMode)
+	input.RecordID = clonePointer(input.RecordID)
 	input.Fields = cloneFieldInputs(input.Fields)
 	if input.Indexes != nil {
 		cloned := cloneIndexInputs(*input.Indexes)
 		input.Indexes = &cloned
 	}
-	if input.View != nil {
-		view := *input.View
-		view.Projection = append([]string(nil), view.Projection...)
-		view.Filter = cloneViewFilter(view.Filter)
-		view.inspection = cloneSQLViewInspection(view.inspection)
-		input.View = &view
-	}
+	input.View = cloneViewInput(input.View)
 	return Change{kind: changeUpdate, update: input}
 }
 

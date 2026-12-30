@@ -163,30 +163,14 @@ func (w Writer) scanCurrentWriterFence(
 	knownMigrations int,
 	additionalTargets ...any,
 ) (WriteFence, error) {
-	var capability, counters, ordinals, backfills, leases bool
-	var historyCount int64
-	var historyMatches, leaseCurrent bool
-	targets := append(additionalTargets,
-		&capability,
-		&counters,
-		&ordinals,
-		&backfills,
-		&leases,
-		&historyCount,
-		&historyMatches,
-		&leaseCurrent,
-	)
+	var evidence installationEvidence
+	var leaseCurrent bool
+	targets := append(evidence.scanTargets(additionalTargets), &leaseCurrent)
 	status, err := scanStatusWithTrailing(row, targets...)
 	if err != nil {
 		return WriteFence{}, currentWriterValidationError(err)
 	}
-	present := 0
-	for _, exists := range []bool{capability, counters, ordinals, backfills, leases} {
-		if exists {
-			present++
-		}
-	}
-	if present != 5 || !historyMatches || historyCount < 7 || historyCount > int64(knownMigrations) {
+	if !evidence.complete(knownMigrations) {
 		return WriteFence{}, ErrInvalidState
 	}
 	if w.version < status.MinimumWriterVersion {
@@ -211,7 +195,7 @@ func currentWriterMigrationHistory() ([]int64, []string, error) {
 
 func compileWriterMigrationHistory() ([]int64, []string, error) {
 	migrations := system.Migrations()
-	if len(migrations) < 7 || migrations[5].Version != 6 || migrations[6].Version != 7 {
+	if !containsMembershipMigration(migrations) {
 		return nil, nil, ErrInvalidState
 	}
 	versions := make([]int64, len(migrations))

@@ -102,10 +102,8 @@ func (r *Runtime) nativeTransaction(vm *goja.Runtime, state *callState, services
 }
 
 func synchronousTransactionResult(vm *goja.Runtime, value goja.Value) goja.Value {
-	if object, ok := value.(*goja.Object); ok {
-		if _, asynchronous := goja.AssertFunction(object.Get("then")); asynchronous {
-			panic(vm.NewTypeError("transaction callback must be synchronous"))
-		}
+	if isThenable(value) {
+		panic(vm.NewTypeError("transaction callback must be synchronous"))
 	}
 	return value
 }

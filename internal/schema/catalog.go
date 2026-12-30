@@ -18,18 +18,37 @@ type Catalog struct {
 	Version       int64                       `json:"version"`
 	Collections   map[string]Collection       `json:"collections"`
 	Incoming      map[uuid.UUID][]RelationRef `json:"-"`
+	namesByID     map[uuid.UUID]string
 	wire          []byte
 	deleteGraph   *catalogComputation
 	reverseExpand *catalogComputation
 }
 
-func collectionByID(catalog Catalog, id uuid.UUID) (Collection, bool) {
-	for _, collection := range catalog.Collections {
-		if collection.ID == id {
-			return collection, true
-		}
+// CollectionByID resolves only an unambiguous collection stored under its own
+// name. An immutable snapshot reuses its validated index. Copies can be edited
+// between calls, so they look at the current entries instead.
+func (catalog Catalog) CollectionByID(id uuid.UUID) (Collection, bool) {
+	if id == uuid.Nil {
+		return Collection{}, false
 	}
-	return Collection{}, false
+	if catalog.namesByID != nil {
+		name, ok := catalog.namesByID[id]
+		if !ok {
+			return Collection{}, false
+		}
+		return catalog.Collections[name], true
+	}
+	var match Collection
+	for name, collection := range catalog.Collections {
+		if collection.ID != id || name != collection.Name {
+			continue
+		}
+		if match.ID != uuid.Nil {
+			return Collection{}, false
+		}
+		match = collection
+	}
+	return match, match.ID != uuid.Nil
 }
 
 // A compiled catalog shares lazily built metadata with every request pinned
@@ -66,8 +85,8 @@ type compiledCatalog struct {
 
 func compileCatalogWithLimit(source Catalog, wireLimit int) (*compiledCatalog, error) {
 	immutable := cloneCatalog(source)
-	immutable.wire = nil
-	if err := validateCatalogIntegrity(immutable); err != nil {
+	namesByID, err := indexCatalog(immutable)
+	if err != nil {
 		return nil, err
 	}
 	for name, collection := range immutable.Collections {
@@ -85,6 +104,7 @@ func compileCatalogWithLimit(source Catalog, wireLimit int) (*compiledCatalog, e
 	if err != nil {
 		return nil, err
 	}
+	immutable.namesByID = namesByID
 	immutable.wire = wire
 	immutable.deleteGraph = &catalogComputation{}
 	immutable.reverseExpand = &catalogComputation{}
@@ -93,7 +113,6 @@ func compileCatalogWithLimit(source Catalog, wireLimit int) (*compiledCatalog, e
 
 func projectCatalog(catalog Catalog, change Change, plan Plan) (Catalog, error) {
 	next := cloneCatalog(catalog)
-	next.wire = nil
 	next.Version = catalog.Version + 1
 	switch change.kind {
 	case changeCreate:
@@ -223,36 +242,42 @@ func marshalCatalog(catalog Catalog) ([]byte, error) {
 	}{Version: catalog.Version, Collections: collections})
 }
 
+// Caller-owned copies must not reuse the serialized snapshot or its lookup indexes.
 func cloneCatalog(source Catalog) Catalog {
 	clone := Catalog{
 		Version:     source.Version,
 		Collections: make(map[string]Collection, len(source.Collections)),
 		Incoming:    make(map[uuid.UUID][]RelationRef, len(source.Incoming)),
-		wire:        source.wire,
 	}
 	for name, collection := range source.Collections {
-		collection.Fields = append([]Field(nil), collection.Fields...)
-		for index := range collection.Fields {
-			collection.Fields[index].Default = append([]byte(nil), collection.Fields[index].Default...)
-			collection.Fields[index].Relation = clonePointer(collection.Fields[index].Relation)
-			collection.Fields[index].Options = cloneFieldOptions(collection.Fields[index].Options)
-		}
-		collection.Indexes = append([]Index(nil), collection.Indexes...)
-		for index := range collection.Indexes {
-			collection.Indexes[index].Fields = append([]string(nil), collection.Indexes[index].Fields...)
-			collection.Indexes[index].Keys = append([]IndexKeyInput(nil), collection.Indexes[index].Keys...)
-		}
-		if collection.View != nil {
-			view := *collection.View
-			view.Projection = append([]string(nil), collection.View.Projection...)
-			view.Filter = cloneViewFilter(collection.View.Filter)
-			view.Dependencies = append([]uuid.UUID(nil), collection.View.Dependencies...)
-			collection.View = &view
-		}
-		clone.Collections[name] = collection
+		clone.Collections[name] = CloneCollection(collection)
 	}
 	for targetCollectionID, incoming := range source.Incoming {
 		clone.Incoming[targetCollectionID] = append([]RelationRef(nil), incoming...)
 	}
 	return clone
+}
+
+// CloneCollection detaches fields, indexes and view data from the shared catalog
+// before handing them to a planner or an application hook.
+func CloneCollection(collection Collection) Collection {
+	collection.Fields = append([]Field(nil), collection.Fields...)
+	for index := range collection.Fields {
+		collection.Fields[index].Default = append([]byte(nil), collection.Fields[index].Default...)
+		collection.Fields[index].Relation = clonePointer(collection.Fields[index].Relation)
+		collection.Fields[index].Options = cloneFieldOptions(collection.Fields[index].Options)
+	}
+	collection.Indexes = append([]Index(nil), collection.Indexes...)
+	for index := range collection.Indexes {
+		collection.Indexes[index].Fields = append([]string(nil), collection.Indexes[index].Fields...)
+		collection.Indexes[index].Keys = append([]IndexKeyInput(nil), collection.Indexes[index].Keys...)
+	}
+	if collection.View != nil {
+		view := *collection.View
+		view.Projection = append([]string(nil), collection.View.Projection...)
+		view.Filter = cloneViewFilter(collection.View.Filter)
+		view.Dependencies = append([]uuid.UUID(nil), collection.View.Dependencies...)
+		collection.View = &view
+	}
+	return collection
 }

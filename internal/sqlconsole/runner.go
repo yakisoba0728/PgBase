@@ -3,12 +3,10 @@ package sqlconsole
 import (
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -375,80 +373,20 @@ func sameColumnOIDs(left, right map[string]uint32) bool {
 }
 
 func executeStatement(ctx context.Context, tx pgx.Tx, statement Statement, kind StatementKind, total *Result) (StatementResult, error) {
-	parameters := make([]any, len(statement.Parameters))
-	for index, parameter := range statement.Parameters {
+	arguments := make([]any, 0, len(statement.Parameters)+2)
+	arguments = append(arguments, pgx.QueryExecModeDescribeExec, pgx.QueryResultFormats{pgx.TextFormatCode})
+	for _, parameter := range statement.Parameters {
 		value, err := parameterValue(parameter)
 		if err != nil {
 			return StatementResult{}, err
 		}
-		parameters[index] = value
+		arguments = append(arguments, value)
 	}
-	arguments := []any{pgx.QueryExecModeDescribeExec, pgx.QueryResultFormats{pgx.TextFormatCode}}
-	arguments = append(arguments, parameters...)
 	rows, err := tx.Query(ctx, statement.SQL, arguments...)
 	if err != nil {
 		return StatementResult{}, err
 	}
-	fields := rows.FieldDescriptions()
-	if len(fields) > MaximumResultColumns {
-		rows.Close()
-		return StatementResult{}, fmt.Errorf("%w: columns", ErrResultLimit)
-	}
-	result := StatementResult{Columns: make([]Column, len(fields))}
-	typeMap := tx.Conn().TypeMap()
-	for index, field := range fields {
-		typeValue, ok := typeMap.TypeForOID(field.DataTypeOID)
-		if !ok {
-			rows.Close()
-			return StatementResult{}, fmt.Errorf("unsupported PostgreSQL result type OID %d", field.DataTypeOID)
-		}
-		result.Columns[index] = Column{Name: field.Name, TypeOID: field.DataTypeOID, TypeName: typeValue.Name}
-	}
-	for rows.Next() {
-		if total.Rows >= MaximumResultRows {
-			rows.Close()
-			return StatementResult{}, fmt.Errorf("%w: rows", ErrResultLimit)
-		}
-		rawValues := rows.RawValues()
-		row := make([]Cell, len(rawValues))
-		for index, raw := range rawValues {
-			cell, err := resultCell(typeMap, fields[index].DataTypeOID, raw)
-			if err != nil {
-				rows.Close()
-				return StatementResult{}, err
-			}
-			row[index] = cell
-		}
-		encoded, err := EncodeCells(row)
-		if err != nil {
-			rows.Close()
-			return StatementResult{}, err
-		}
-		if total.Bytes+len(encoded) > MaximumResultBytes {
-			rows.Close()
-			return StatementResult{}, fmt.Errorf("%w: bytes", ErrResultLimit)
-		}
-		total.Bytes += len(encoded)
-		total.Rows++
-		result.Rows = append(result.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return StatementResult{}, err
-	}
-	tag := rows.CommandTag()
-	rows.Close()
-	result.Command = tag.String()
-	if kind == StatementInsert || kind == StatementUpdate || kind == StatementDelete {
-		result.AffectedRows = tag.RowsAffected()
-	}
-	if result.AffectedRows > 0 {
-		if total.AffectedRows > MaximumAffectedRows-result.AffectedRows {
-			return StatementResult{}, ErrAffectedLimit
-		}
-		total.AffectedRows += result.AffectedRows
-	}
-	return result, nil
+	return scanStatementRows(rows, tx.Conn().TypeMap(), kind, total)
 }
 
 func parameterValue(parameter Parameter) (any, error) {
@@ -475,48 +413,6 @@ func parameterValue(parameter Parameter) (any, error) {
 		return time.Parse(time.RFC3339Nano, parameter.Text)
 	default:
 		return nil, ErrInvalidRequest
-	}
-}
-
-func resultCell(typeMap *pgtype.Map, oid uint32, raw []byte) (Cell, error) {
-	if raw == nil {
-		return Cell{Kind: CellNull}, nil
-	}
-	text := string(raw)
-	switch oid {
-	case pgtype.BoolOID:
-		if text == "t" {
-			text = "true"
-		} else if text == "f" {
-			text = "false"
-		}
-		return Cell{Kind: CellBoolean, Text: text}, nil
-	case pgtype.Int2OID, pgtype.Int4OID, pgtype.Int8OID:
-		return Cell{Kind: CellInteger, Text: text}, nil
-	case pgtype.NumericOID, pgtype.Float4OID, pgtype.Float8OID:
-		return Cell{Kind: CellDecimal, Text: text}, nil
-	case pgtype.JSONOID, pgtype.JSONBOID:
-		canonical, err := CanonicalJSON(raw)
-		if err != nil {
-			return Cell{}, err
-		}
-		return Cell{Kind: CellJSON, Text: string(canonical)}, nil
-	case pgtype.ByteaOID:
-		if !strings.HasPrefix(text, `\x`) {
-			return Cell{}, errors.New("unexpected bytea text format")
-		}
-		decoded, err := hex.DecodeString(text[2:])
-		if err != nil {
-			return Cell{}, err
-		}
-		return Cell{Kind: CellBytes, Text: base64.StdEncoding.EncodeToString(decoded)}, nil
-	case pgtype.DateOID, pgtype.TimeOID, pgtype.TimetzOID, pgtype.TimestampOID, pgtype.TimestamptzOID, pgtype.IntervalOID:
-		return Cell{Kind: CellTemporal, Text: text}, nil
-	default:
-		if _, ok := typeMap.TypeForOID(oid); !ok {
-			return Cell{}, fmt.Errorf("unsupported PostgreSQL result type OID %d", oid)
-		}
-		return Cell{Kind: CellString, Text: text}, nil
 	}
 }
 

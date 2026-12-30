@@ -28,6 +28,16 @@ func cloneSQLViewInspection(source *SQLViewInspection) *SQLViewInspection {
 	}
 	cloned := *source
 	cloned.Fields = append([]PlannedField(nil), source.Fields...)
+	for i := range cloned.Fields {
+		field := &cloned.Fields[i]
+		field.Default = append([]byte(nil), field.Default...)
+		field.Options = cloneFieldOptions(field.Options)
+		if field.Relation != nil {
+			relation := *field.Relation
+			relation.TargetCollectionID = clonePointer(relation.TargetCollectionID)
+			field.Relation = &relation
+		}
+	}
 	cloned.Dependencies = append([]uuid.UUID(nil), source.Dependencies...)
 	return &cloned
 }

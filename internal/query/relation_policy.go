@@ -88,7 +88,7 @@ func sourcePolicyCollection(catalog schema.Catalog, collection schema.Collection
 	if !collection.IsView() || collection.IsSQLView() {
 		return policyCollection(collection), nil
 	}
-	source, ok := catalogCollectionByID(catalog, collection.AccessCollectionID())
+	source, ok := catalog.CollectionByID(collection.AccessCollectionID())
 	if !ok {
 		return schema.Collection{}, schema.ErrConflict
 	}
@@ -169,7 +169,7 @@ func bindRelationKeyVisibility(ctx context.Context, tx pgx.Tx, plan *relationLis
 		if !ok || field.Type != schema.TypeRelation || field.Relation == nil || field.Relation.Cardinality != schema.RelationSingle {
 			continue
 		}
-		target, ok := catalogCollectionByID(plan.catalog, field.Relation.TargetCollectionID)
+		target, ok := plan.catalog.CollectionByID(field.Relation.TargetCollectionID)
 		if !ok {
 			return schema.ErrConflict
 		}
@@ -253,7 +253,7 @@ func bindOutputRuleScope(ctx context.Context, tx pgx.Tx, catalog schema.Catalog,
 			if field.Type != schema.TypeRelation || field.Relation == nil {
 				continue
 			}
-			target, ok := catalogCollectionByID(catalog, field.Relation.TargetCollectionID)
+			target, ok := catalog.CollectionByID(field.Relation.TargetCollectionID)
 			if !ok {
 				return schema.ErrConflict
 			}

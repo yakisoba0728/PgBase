@@ -154,6 +154,12 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 				return nil, validation(field.Name, "required")
 			}
 			return nil, nil
+		case schema.TypeJSONB:
+			// Unset optional selections are SQL NULL on read. Preserve that
+			// state on import, distinct from [] and from plain JSONB null.
+			if len(field.Options.AllowedValues) > 0 && !field.Required {
+				return nil, nil
+			}
 		case schema.TypeRelation:
 			if field.Relation == nil || field.Relation.Cardinality != schema.RelationSingle {
 				return nil, validation(field.Name, "relation_invalid_value")
@@ -179,7 +185,7 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 		if err != nil {
 			return invalid()
 		}
-		if code := fieldvalue.ValidateNumeric(strconv.FormatInt(value, 10), codecOptions(field)); code != "" {
+		if code := fieldvalue.ValidateNumeric(strconv.FormatInt(value, 10), field.Options.ValueOptions()); code != "" {
 			return nil, validation(field.Name, code)
 		}
 		if mode == schema.ValidationModePocketBase && field.Required && value == 0 {
@@ -195,7 +201,7 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 		if err != nil {
 			return invalid()
 		}
-		if code := fieldvalue.ValidateNumeric(value, codecOptions(field)); code != "" {
+		if code := fieldvalue.ValidateNumeric(value, field.Options.ValueOptions()); code != "" {
 			return nil, validation(field.Name, code)
 		}
 		if mode == schema.ValidationModePocketBase && field.Required && parsed == 0 {
@@ -211,7 +217,7 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 		if err := numeric.Scan(value); err != nil || !numeric.Valid || numeric.NaN || numeric.InfinityModifier != pgtype.Finite {
 			return invalid()
 		}
-		if code := fieldvalue.ValidateNumeric(value, codecOptions(field)); code != "" {
+		if code := fieldvalue.ValidateNumeric(value, field.Options.ValueOptions()); code != "" {
 			return nil, validation(field.Name, code)
 		}
 		if mode == schema.ValidationModePocketBase && field.Required && numericInputIsZero(value) {
@@ -240,7 +246,7 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 			return nil, validation(field.Name, "required")
 		}
 		if field.Type != schema.TypeEditor {
-			if code := fieldvalue.ValidateText(value, codecOptions(field)); code != "" {
+			if code := fieldvalue.ValidateText(value, field.Options.ValueOptions()); code != "" {
 				return nil, validation(field.Name, code)
 			}
 		}
@@ -302,7 +308,7 @@ func decodeFieldValueMode(field schema.Field, raw json.RawMessage, mode schema.V
 			if json.Unmarshal(raw, &values) != nil || values == nil {
 				return nil, validation(field.Name, "select_invalid_value")
 			}
-			if code := fieldvalue.ValidateSelection(values, codecOptions(field)); code != "" {
+			if code := fieldvalue.ValidateSelection(values, field.Options.ValueOptions()); code != "" {
 				return nil, validation(field.Name, code)
 			}
 		}
@@ -321,11 +327,6 @@ func numericInputIsZero(value string) bool {
 func jsonBlank(raw []byte) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}"))
-}
-
-func codecOptions(field schema.Field) fieldvalue.Options {
-	o := field.Options
-	return fieldvalue.Options{MinLength: o.MinLength, MaxLength: o.MaxLength, MinSelect: o.MinSelect, MaxSelect: o.MaxSelect, Pattern: o.Pattern, Format: o.Format, AllowedDomains: o.AllowedDomains, DeniedDomains: o.DeniedDomains, AllowedValues: o.AllowedValues, Min: o.Min, Max: o.Max}
 }
 
 func decodeRelationFieldValue(field schema.Field, raw json.RawMessage) (any, error) {

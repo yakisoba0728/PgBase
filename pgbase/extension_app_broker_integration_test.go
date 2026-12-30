@@ -121,8 +121,25 @@ func TestJavaScriptApplicationBrokerDeliversThroughRealtimeHTTP(t *testing.T) {
 		}
 		if strings.TrimSpace(line) == "event: broker_notes" {
 			data, err := ownerConnection.reader.ReadString('\n')
-			if err != nil || !strings.Contains(data, `"ok":true`) {
+			if err != nil || !strings.HasPrefix(data, "data: ") {
 				t.Fatalf("data=%q err=%v", data, err)
+			}
+			var event struct {
+				Action string `json:"action"`
+				Record struct {
+					ID string `json:"id"`
+				} `json:"record"`
+				OK bool `json:"ok"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(data, "data: ")), &event); err != nil {
+				t.Fatal(err)
+			}
+			// The fixture's creation may reach this topic after subscription.
+			if event.Action == "create" && event.Record.ID == recordID {
+				continue
+			}
+			if !event.OK || event.Record.ID != recordID {
+				t.Fatalf("unexpected broker message: %s", data)
 			}
 			break
 		}
@@ -132,7 +149,11 @@ func TestJavaScriptApplicationBrokerDeliversThroughRealtimeHTTP(t *testing.T) {
 		result := make(chan string, 1)
 		go func() {
 			for {
-				line, _ := candidate.reader.ReadString('\n')
+				line, err := candidate.reader.ReadString('\n')
+				if err != nil {
+					result <- err.Error()
+					return
+				}
 				if strings.TrimSpace(line) != "" && strings.TrimSpace(line) != ": keepalive" {
 					result <- line
 					return

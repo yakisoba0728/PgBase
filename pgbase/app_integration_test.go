@@ -46,6 +46,42 @@ func TestNewIncludesEmbeddedAdminUI(t *testing.T) {
 	}
 }
 
+type checkedMailQueue struct {
+	queuedMail
+	pool   *database.Pool
+	waited bool
+}
+
+func (q *checkedMailQueue) WaitForQueuedMail(ctx context.Context) error {
+	q.waited = true
+	return errors.Join(q.queuedMail.WaitForQueuedMail(ctx), q.pool.Ping(ctx))
+}
+
+func TestNewKeepsBothAuthenticationQueuesUntilThePoolDrains(t *testing.T) {
+	app, err := New(t.Context(), Options{
+		DatabaseURL: testutil.NewDatabase(t),
+		TokenSecret: make([]byte, 32),
+		AutoMigrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close(context.Background()) })
+
+	var checks []*checkedMailQueue
+	for i, queue := range app.mailQueues {
+		check := &checkedMailQueue{queuedMail: queue, pool: app.pool}
+		checks = append(checks, check)
+		app.mailQueues[i] = check
+	}
+	if err := app.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 2 || !checks[0].waited || !checks[1].waited {
+		t.Fatal("Close must flush both administrator and user mail before closing PostgreSQL")
+	}
+}
+
 func TestRotateRuntimeSettingsEncryptionKeySurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	databaseURL := testutil.NewDatabase(t)

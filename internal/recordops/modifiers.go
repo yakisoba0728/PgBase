@@ -1,6 +1,7 @@
 package recordops
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"sort"
@@ -51,7 +52,7 @@ func resolveInputModifiers(collection schema.Collection, input map[string]json.R
 		return keys[i] < keys[j]
 	})
 	resolved := make(map[string]json.RawMessage, len(input))
-	current := cloneRecordValues(before)
+	current := cloneRecordData(before)
 	for _, key := range keys {
 		name, modifier := splitInputModifier(key)
 		field, ok := fields[name]
@@ -60,6 +61,22 @@ func resolveInputModifiers(collection schema.Collection, input map[string]json.R
 		}
 		if modifier == modifierNone {
 			resolved[name] = append(json.RawMessage(nil), input[key]...)
+			// A JSONB document may contain numbers outside float64's range.
+			// Only a selection modifier needs to decode it (see stringValues).
+			if field.Type == schema.TypeJSONB {
+				current[name] = resolved[name]
+				continue
+			}
+			// Check the integer wire type before arithmetic can hide a string
+			// or round a fraction. Field bounds apply to the final result.
+			if field.Type == schema.TypeInteger {
+				var value int32
+				if json.Unmarshal(input[key], &value) != nil {
+					return nil, modifierValidation(name, "type_mismatch")
+				}
+				current[name] = value
+				continue
+			}
 			var direct any
 			if err := json.Unmarshal(input[key], &direct); err != nil {
 				return nil, modifierValidation(name, "type_mismatch")
@@ -133,11 +150,11 @@ func modifyNumber(field schema.Field, current any, raw json.RawMessage, modifier
 	left := numericText(current)
 	right := ""
 	if field.Type == schema.TypeInteger {
-		var value int64
-		if json.Unmarshal(raw, &value) != nil || value < -2147483648 || value > 2147483647 {
+		var value int32
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
 			return nil, modifierValidation(field.Name, "type_mismatch")
 		}
-		right = strconv.FormatInt(value, 10)
+		right = strconv.FormatInt(int64(value), 10)
 	} else if json.Unmarshal(raw, &right) != nil {
 		return nil, modifierValidation(field.Name, "type_mismatch")
 	}
@@ -320,14 +337,6 @@ func uniqueStrings(values []string) []string {
 			seen[value] = true
 			result = append(result, value)
 		}
-	}
-	return result
-}
-
-func cloneRecordValues(record map[string]any) map[string]any {
-	result := make(map[string]any, len(record))
-	for key, value := range record {
-		result[key] = value
 	}
 	return result
 }

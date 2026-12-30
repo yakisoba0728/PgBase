@@ -1,3 +1,4 @@
+import { Button as StratumButton, IconButton as StratumIconButton } from "@yakihyuk0728/stratum-ui";
 import type { ButtonHTMLAttributes, ChangeEvent, ComponentProps, ReactNode } from "react";
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { RiRefreshLine, type RemixiconComponentType } from "@remixicon/react";
@@ -14,28 +15,20 @@ interface ButtonProps extends ComponentProps<"button"> {
 const buttonClass = ({ variant = "primary", size, block, className }: Pick<ButtonProps, "variant" | "size" | "block" | "className">) =>
   ["btn", variant !== "primary" && `btn-${variant}`, size && `btn-${size}`, block && "btn-block", className].filter(Boolean).join(" ");
 
-export function Button({ variant = "primary", size, block, loading, icon: Icon, className, children, disabled, type = "button", ...rest }: ButtonProps) {
-  return (
-    <button type={type} className={buttonClass({ variant, size, block, className })} disabled={disabled || loading} aria-busy={loading || undefined} {...rest}>
-      {loading ? <span className="loader" aria-hidden /> : Icon && <Icon size={16} aria-hidden />}
-      {children}
-    </button>
-  );
+// Keep native disabled while saving so implicit form submissions cannot double-submit.
+export function Button({ icon: Icon, disabled, loading, ...props }: ButtonProps) {
+  return <StratumButton {...props} disabled={disabled || loading} loading={loading} icon={Icon && <Icon size={16} aria-hidden />} />;
 }
 
 interface IconButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children"> {
   label: string;
   icon: RemixiconComponentType;
-  /** 30px by default (--control-sm); "xs" is 24px, for buttons inside a control, a cell, a list row or a heading. */
+  /** 34px by default (--control-sm); "xs" is 28px, for buttons inside a control, a cell, a list row or a heading. */
   size?: "xs";
 }
 
-export function IconButton({ label, icon: Icon, size, className, type = "button", ...rest }: IconButtonProps) {
-  return (
-    <button type={type} className={["icon-btn", size && `icon-btn-${size}`, className].filter(Boolean).join(" ")} aria-label={label} title={label} {...rest}>
-      <Icon size={16} aria-hidden />
-    </button>
-  );
+export function IconButton({ icon: Icon, ...props }: IconButtonProps) {
+  return <StratumIconButton {...props} icon={<Icon size={16} aria-hidden />} />;
 }
 
 /** The page-header refresh: refetches a screen's data; `reset` drops loaded pages first (long cursor lists). */

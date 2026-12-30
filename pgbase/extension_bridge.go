@@ -142,29 +142,6 @@ func (host *extensionHost) Call(ctx context.Context, method string, input json.R
 	if (method == "app-control.databaseTransaction" || method == "app-control.databaseExec") && host.bridge.database == nil {
 		return nil, extensionError("database_unavailable", errors.New("trusted database access is disabled"))
 	}
-	// An object reader is consumed by later host calls in the same JS
-	// invocation. Its context must therefore be the invocation context, not
-	// the short-lived operation context that is released after open returns.
-	if method == "files.open" {
-		operationContext, cleanup, err := host.operationContext(ctx)
-		if err != nil {
-			return nil, extensionError("extension_context_expired", err)
-		}
-		defer cleanup()
-		return host.callFiles(extensionStorageContext{Context: ctx, values: operationContext}, method, input)
-	}
-	if method == "objects.open" || method == "filesystem.open" {
-		operationContext, cleanup, err := host.operationContext(ctx)
-		if err != nil {
-			return nil, extensionError("extension_context_expired", err)
-		}
-		defer cleanup()
-		var request struct{ Key string }
-		if err := decodeExtensionInput(input, &request); err != nil {
-			return nil, err
-		}
-		return host.openObjectHandle(operationContext, ctx, request.Key)
-	}
 	// Transaction finalization waits for all transaction-bound operations.
 	// It must not register itself as one of those operations.
 	if method == "app-control.databaseCommit" || method == "app-control.databaseRollback" {
@@ -175,102 +152,124 @@ func (host *extensionHost) Call(ctx context.Context, method string, input json.R
 		return nil, extensionError("extension_context_expired", err)
 	}
 	defer cleanup()
-	if strings.HasPrefix(method, "log.") {
-		return host.callLog(operationContext, method, input)
+	// An object reader is consumed by later host calls in the same JS
+	// invocation. Its context must therefore be the invocation context, not
+	// the short-lived operation context that is released after open returns.
+	if method == "files.open" {
+		return host.callFiles(extensionStorageContext{Context: ctx, values: operationContext}, method, input)
 	}
-	if strings.HasPrefix(host.hookEvent, "record.") && (method == "records.create" || method == "records.update" || method == "records.delete" || method == "records.batch") ||
-		strings.HasPrefix(host.hookEvent, "mail.") && method == "mail.send" ||
-		strings.HasPrefix(host.hookEvent, "file.") && (method == "files.upload" || method == "files.delete") {
+	if method == "objects.open" || method == "filesystem.open" {
+		var request struct{ Key string }
+		if err := decodeExtensionInput(input, &request); err != nil {
+			return nil, err
+		}
+		return host.openObjectHandle(operationContext, ctx, request.Key)
+	}
+	return host.dispatch(operationContext, method, input)
+}
+
+func reentersHook(event, method string) bool {
+	switch method {
+	case "records.create", "records.update", "records.delete", "records.batch":
+		return strings.HasPrefix(event, "record.")
+	case "mail.send":
+		return strings.HasPrefix(event, "mail.")
+	case "files.upload", "files.delete":
+		return strings.HasPrefix(event, "file.")
+	default:
+		return false
+	}
+}
+
+// Only these local methods are exact aliases. Writes, ranged reads and
+// streaming readers have distinct contracts and keep their own handlers.
+var localMethodAliases = map[string]string{
+	"filesystem.localStat":      "os.stat",
+	"filesystem.localRead":      "os.readFile",
+	"filesystem.localReadDir":   "os.readDir",
+	"filesystem.localWalk":      "os.walk",
+	"filesystem.localRemove":    "os.remove",
+	"filesystem.localRemoveAll": "os.removeAll",
+}
+
+func (host *extensionHost) dispatch(ctx context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	if mapped, ok := localMethodAliases[method]; ok {
+		method = mapped
+	}
+	if strings.HasPrefix(method, "log.") {
+		return host.callLog(ctx, method, input)
+	}
+	if reentersHook(host.hookEvent, method) {
 		return nil, extensionError("js_reentrant_operation", errors.New("hook cannot reenter its mutating operation family"))
 	}
 	if strings.HasPrefix(method, "app-control.") {
-		return host.callAppControl(operationContext, method, input)
+		return host.callAppControl(ctx, method, input)
 	}
 	if method == "hooks-bypass.collectionSaveNoValidate" {
-		return host.callAppControl(operationContext, "app-control.collectionSaveNoValidate", input)
-	}
-	if strings.HasPrefix(method, "filesystem.local") && method != "filesystem.local" && method != "filesystem.localWrite" && method != "filesystem.localCopy" && method != "filesystem.localReadRange" {
-		mapped := map[string]string{"filesystem.localStat": "os.stat", "filesystem.localRead": "os.readFile", "filesystem.localReadDir": "os.readDir", "filesystem.localWalk": "os.walk", "filesystem.localRemove": "os.remove", "filesystem.localRemoveAll": "os.removeAll"}[method]
-		if mapped != "" {
-			return host.bridge.hostPolicy.call(operationContext, mapped, input)
-		}
+		return host.callAppControl(ctx, "app-control.collectionSaveNoValidate", input)
 	}
 	if method == "hooks-bypass.modelSaveNoValidate" {
 		if host.principal.Kind != identity.Administrator {
 			return nil, extensionError("hooks_bypass_denied", errors.New("record validation bypass requires administrator authority"))
 		}
-		return host.callAppRecords(operationContext, "app.model.save", input)
-	}
-	if method == "filesystem.localServe" {
-		var request struct{ Path, Name string }
-		if err := decodeExtensionInput(input, &request); err != nil {
-			return nil, err
-		}
-		if request.Name == "" || len(request.Name) > 255 || host.bridge.hostPolicy == nil {
-			return nil, extensionError("invalid_local_serve", errors.New("invalid local serve request"))
-		}
-		path, err := host.bridge.hostPolicy.safePath(request.Path, false)
-		if err != nil {
-			return nil, extensionError("invalid_local_serve", err)
-		}
-		host.objectMu.Lock()
-		defer host.objectMu.Unlock()
-		if host.servedObject != nil {
-			return nil, extensionError("invalid_local_serve", errors.New("response already selected"))
-		}
-		host.servedObject = &extensionServedObject{name: request.Name, path: path}
-		return json.RawMessage(`{"served":true}`), nil
-	}
-	if method == "filesystem.localCreateThumb" {
-		return host.callLocalCreateThumb(operationContext, input)
+		return host.callAppRecords(ctx, "app.model.save", input)
 	}
 	switch method {
+	case "filesystem.localServe":
+		return host.selectLocalFile(input)
+	case "filesystem.localCreateThumb":
+		return host.callLocalCreateThumb(ctx, input)
 	case "apis.recordAuthResponse", "apis.enrichRecord", "apis.enrichRecords":
-		return host.callAuthAPI(operationContext, method, input)
+		return host.callAuthAPI(ctx, method, input)
 	case "authMail.send":
-		return host.callAuthMail(operationContext, input)
-	case "app.record.query", "app.record.findByID", "app.record.findByFilter", "app.record.findFirstByFilter", "app.record.findByIds", "app.record.findAll", "app.record.findFirstByData", "app.record.count", "app.record.canAccess", "app.record.expand", "app.record.expandMany", "app.model.query", "app.model.save", "app.model.delete", "app.model.validate":
-		return host.callAppRecords(operationContext, method, input)
+		return host.callAuthMail(ctx, input)
+	case "app.record.query", "app.record.findByID", "app.record.findByFilter",
+		"app.record.findFirstByFilter", "app.record.findByIds", "app.record.findAll",
+		"app.record.findFirstByData", "app.record.count", "app.record.canAccess",
+		"app.record.expand", "app.record.expandMany", "app.model.query",
+		"app.model.save", "app.model.delete", "app.model.validate":
+		return host.callAppRecords(ctx, method, input)
 	case "app.log.query", "app.log.find", "app.log.stats", "app.log.deleteOld":
-		return host.callAppQueries(operationContext, method, input)
-	case "app.collection.get", "app.collection.cachedGet", "app.collection.list", "app.collection.nameUnique", "app.collection.references", "app.authAux.list", "app.authAux.delete", "app.authAux.query", "app.authAux.deleteScope", "app.authRecord.token", "app.authRecord.email":
-		return host.callAppCatalogAuthAux(operationContext, method, input)
+		return host.callAppQueries(ctx, method, input)
+	case "app.collection.get", "app.collection.cachedGet", "app.collection.list",
+		"app.collection.nameUnique", "app.collection.references", "app.authAux.list",
+		"app.authAux.delete", "app.authAux.query", "app.authAux.deleteScope",
+		"app.authRecord.token", "app.authRecord.email":
+		return host.callAppCatalogAuthAux(ctx, method, input)
 	case "records.list", "records.get", "records.create", "records.update", "records.delete", "records.batch":
-		return host.callRecords(operationContext, method, input)
+		return host.callRecords(ctx, method, input)
 	case "mail.send":
-		return host.callMail(operationContext, input)
-	case "files.list", "files.upload", "files.delete", "files.token", "files.read", "files.open", "files.readChunk", "files.close":
-		return host.callFiles(operationContext, method, input)
+		return host.callMail(ctx, input)
+	case "files.list", "files.upload", "files.delete", "files.token", "files.read", "files.readChunk", "files.close":
+		return host.callFiles(ctx, method, input)
 	case "template.render":
-		if host.bridge.templates == nil {
-			return nil, extensionError("template_unavailable", errors.New("template registry is unavailable"))
-		}
-		var request struct {
-			Name string          `json:"name"`
-			Data json.RawMessage `json:"data"`
-		}
-		if err := decodeExtensionInput(input, &request); err != nil {
-			return nil, err
-		}
-		output, err := host.bridge.templates.renderJSON(request.Name, request.Data)
-		if err != nil {
-			return nil, extensionError("template_render_failed", err)
-		}
-		return json.Marshal(map[string]string{"output": output})
+		return host.renderTemplate(input)
 	case "database.transaction":
-		return host.callDatabase(operationContext, input)
-	case "objects.read", "objects.write", "objects.delete", "objects.list", "objects.copy", "objects.open", "objects.readChunk", "objects.close", "objects.beginWrite", "objects.writeChunk", "objects.commit", "objects.abort", "objects.fileFromMultipart", "objects.commitMultipart":
-		return host.callObjects(operationContext, method, input)
-	case "host.filesystem.read", "host.filesystem.write", "host.os.stat", "host.os.readDir", "host.os.mkdir", "host.os.rename", "host.os.remove", "host.os.cmd",
-		"http.send", "os.rootPath", "filesystem.localPath", "os.args", "os.getenv", "os.exit", "os.tempDir", "os.stat", "os.readFile", "os.writeFile", "os.readDir", "os.glob", "os.walk", "os.walkDir", "os.truncate", "os.getwd", "os.mkdir", "os.mkdirAll", "os.rename", "os.remove", "os.removeAll", "os.cmd", "filesystem.local", "filesystem.localWrite", "filesystem.localCopy", "filesystem.localReadRange", "filesystem.fileFromPath", "filesystem.fileFromBytes", "filesystem.fileFromURL":
+		return host.callDatabase(ctx, input)
+	case "objects.read", "objects.write", "objects.delete",
+		"objects.list", "objects.copy", "objects.readChunk",
+		"objects.close", "objects.beginWrite", "objects.writeChunk",
+		"objects.commit", "objects.abort", "objects.fileFromMultipart",
+		"objects.commitMultipart":
+		return host.callObjects(ctx, method, input)
+	case "host.filesystem.read", "host.filesystem.write",
+		"host.os.stat", "host.os.readDir", "host.os.mkdir", "host.os.rename", "host.os.remove", "host.os.cmd",
+		"http.send", "os.rootPath", "filesystem.localPath", "os.args", "os.getenv", "os.exit", "os.tempDir",
+		"os.stat", "os.readFile", "os.writeFile", "os.readDir", "os.glob", "os.walk", "os.walkDir",
+		"os.truncate", "os.getwd", "os.mkdir", "os.mkdirAll", "os.rename", "os.remove", "os.removeAll", "os.cmd",
+		"filesystem.local", "filesystem.localWrite", "filesystem.localCopy", "filesystem.localReadRange",
+		"filesystem.fileFromPath", "filesystem.fileFromBytes", "filesystem.fileFromURL":
 		if host.bridge.hostPolicy == nil {
 			return nil, extensionError("compatibility_unavailable", errors.New("JavaScript host policy unavailable"))
 		}
-		return host.bridge.hostPolicy.call(operationContext, method, input)
-	case "filesystem.read", "filesystem.write", "filesystem.delete", "filesystem.list", "filesystem.copy", "filesystem.open", "filesystem.readChunk", "filesystem.close", "filesystem.beginWrite", "filesystem.writeChunk", "filesystem.commit", "filesystem.abort", "filesystem.fileFromMultipart", "filesystem.commitMultipart", "filesystem.attributes", "filesystem.exists", "filesystem.deletePrefix", "filesystem.serve", "filesystem.createThumb":
-		return host.callObjects(operationContext, "objects."+strings.TrimPrefix(method, "filesystem."), input)
-	case "app-control.bootstrap", "app-control.resetBootstrapState", "app-control.isBootstrapped", "app-control.dataDir", "app-control.encryptionEnv", "app-control.isDev", "app-control.settings", "app-control.storeGet", "app-control.storeSet", "app-control.storeDelete", "app-control.reloadSettings", "app-control.createBackup", "app-control.restoreBackup", "app-control.restart", "app-control.runSystemMigrations", "app-control.runAppMigrations", "app-control.runAllMigrations", "app-control.transactionInfo", "app-control.cronList", "app-control.cronConfigure", "app-control.cronRun", "app-control.backupList", "app-control.backupRead", "app-control.backupDelete", "app-control.brokerClients", "app-control.brokerPublish", "app-control.brokerPublishApplication", "app-control.schemaExport", "app-control.schemaPreview", "app-control.schemaApply", "app-control.collectionSave", "app-control.collectionValidate", "app-control.collectionDelete", "app-control.collectionSync", "app-control.collectionTruncate", "app-control.databaseTables", "app-control.databaseColumns", "app-control.databaseIndexes", "app-control.databaseTransaction":
-		return host.callAppControl(operationContext, method, input)
+		return host.bridge.hostPolicy.call(ctx, method, input)
+	case "filesystem.read", "filesystem.write", "filesystem.delete",
+		"filesystem.list", "filesystem.copy", "filesystem.readChunk",
+		"filesystem.close", "filesystem.beginWrite", "filesystem.writeChunk",
+		"filesystem.commit", "filesystem.abort", "filesystem.fileFromMultipart",
+		"filesystem.commitMultipart", "filesystem.attributes", "filesystem.exists",
+		"filesystem.deletePrefix", "filesystem.serve", "filesystem.createThumb":
+		return host.callObjects(ctx, "objects."+strings.TrimPrefix(method, "filesystem."), input)
 	case "hooks-bypass.begin":
 		if host.principal.Kind != identity.Administrator || host.bypassHooks {
 			return nil, extensionError("hooks_bypass_denied", errors.New("hook bypass requires administrator authority and a single active scope"))
@@ -283,11 +282,27 @@ func (host *extensionHost) Call(ctx context.Context, method string, input json.R
 		}
 		host.bypassHooks = false
 		return json.RawMessage(`{"active":false}`), nil
-	case "hooks-bypass.collectionSaveNoValidate":
-		return host.callAppControl(operationContext, method, input)
 	default:
 		return nil, extensionError("unsupported_operation", errors.New("unsupported extension operation"))
 	}
+}
+
+func (host *extensionHost) renderTemplate(input json.RawMessage) (json.RawMessage, error) {
+	if host.bridge.templates == nil {
+		return nil, extensionError("template_unavailable", errors.New("template registry is unavailable"))
+	}
+	var request struct {
+		Name string          `json:"name"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := decodeExtensionInput(input, &request); err != nil {
+		return nil, err
+	}
+	output, err := host.bridge.templates.renderJSON(request.Name, request.Data)
+	if err != nil {
+		return nil, extensionError("template_render_failed", err)
+	}
+	return json.Marshal(map[string]string{"output": output})
 }
 
 type authMailCollectionLookup interface {
@@ -506,235 +521,6 @@ func (host *extensionHost) operationContext(caller context.Context) (context.Con
 		}
 	}
 	return combined, cleanup, nil
-}
-
-type extensionRecordRequest struct {
-	Collection     string                     `json:"collection"`
-	ID             string                     `json:"id,omitempty"`
-	Cursor         string                     `json:"cursor,omitempty"`
-	Limit          int                        `json:"limit,omitempty"`
-	Filter         string                     `json:"filter,omitempty"`
-	Sort           string                     `json:"sort,omitempty"`
-	Expand         string                     `json:"expand,omitempty"`
-	Input          map[string]json.RawMessage `json:"input,omitempty"`
-	IdempotencyKey string                     `json:"idempotencyKey,omitempty"`
-	IfMatch        string                     `json:"ifMatch,omitempty"`
-	Operations     []extensionBatchOperation  `json:"operations,omitempty"`
-}
-
-type extensionBatchOperation struct {
-	Operation      string                     `json:"operation"`
-	Collection     string                     `json:"collection"`
-	ID             string                     `json:"id,omitempty"`
-	Input          map[string]json.RawMessage `json:"input,omitempty"`
-	IdempotencyKey string                     `json:"idempotencyKey,omitempty"`
-	IfMatch        string                     `json:"ifMatch,omitempty"`
-}
-
-type extensionRecordPage struct {
-	Items      []map[string]any `json:"items"`
-	NextCursor string           `json:"nextCursor,omitempty"`
-}
-
-type extensionRecordResult struct {
-	Data          map[string]any          `json:"data,omitempty"`
-	ETag          string                  `json:"etag,omitempty"`
-	Version       int64                   `json:"version,omitempty"`
-	EventID       string                  `json:"eventId,omitempty"`
-	Replayed      bool                    `json:"replayed,omitempty"`
-	Compatibility string                  `json:"compatibility,omitempty"`
-	Items         []map[string]any        `json:"items,omitempty"`
-	NextCursor    string                  `json:"nextCursor,omitempty"`
-	Results       []extensionRecordResult `json:"results,omitempty"`
-}
-
-func (host *extensionHost) callRecords(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
-	if host.bridge.records == nil {
-		return nil, extensionError("records_unavailable", errors.New("record operations are unavailable"))
-	}
-	var request extensionRecordRequest
-	if err := decodeExtensionInput(raw, &request); err != nil || request.Collection == "" && method != "records.batch" {
-		return nil, extensionError("invalid_record_request", err)
-	}
-	switch method {
-	case "records.list":
-		if request.Limit == 0 {
-			request.Limit = 50
-		}
-		event := &api.RecordRequestEvent{Actor: host.principal, RequestID: host.requestID, Collection: request.Collection,
-			Cursor: request.Cursor, Limit: request.Limit, Filter: request.Filter, Sort: request.Sort, Expand: request.Expand}
-		finish, err := host.beginRecordLifecycle(ctx, HookRecordListRequest, event)
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-		page, err := host.bridge.records.List(ctx, recordops.ListRequest{Principal: host.principal, RequestID: host.requestID,
-			Collection: request.Collection, Cursor: event.Cursor, Limit: event.Limit, Filter: event.Filter, Sort: event.Sort, Expand: event.Expand})
-		finish(err)
-		if page.Items == nil {
-			page.Items = []map[string]any{}
-		}
-		return marshalExtensionResult(extensionRecordPage{Items: page.Items, NextCursor: page.NextCursor}, err)
-	case "records.get":
-		if request.ID == "" {
-			return nil, extensionError("invalid_record_request", errors.New("record id is required"))
-		}
-		event := &api.RecordRequestEvent{Actor: host.principal, RequestID: host.requestID, Collection: request.Collection, RecordID: request.ID, Expand: request.Expand}
-		finish, err := host.beginRecordLifecycle(ctx, HookRecordViewRequest, event)
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-		record, err := host.bridge.records.Get(ctx, recordops.GetRequest{Principal: host.principal, RequestID: host.requestID, Collection: request.Collection, PublicID: event.RecordID, Expand: event.Expand})
-		finish(err)
-		return marshalExtensionResult(publicRecordResult(record, recordops.MutationResult{}), err)
-	case "records.create":
-		event := &api.RecordRequestEvent{Actor: host.principal, RequestID: host.requestID, Collection: request.Collection,
-			IdempotencyKey: request.IdempotencyKey, Input: cloneRawFields(request.Input)}
-		finish, err := host.beginRecordLifecycle(ctx, HookRecordCreateRequest, event)
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-		result, err := host.bridge.records.Create(ctx, recordops.CreateRequest{Principal: host.principal, RequestID: host.requestID,
-			Collection: request.Collection, Input: event.Input, IdempotencyKey: request.IdempotencyKey})
-		event.Result = cloneExtensionMutationResult(result)
-		finish(err)
-		return marshalExtensionResult(publicMutationResult(result), err)
-	case "records.update":
-		if request.ID == "" {
-			return nil, extensionError("invalid_record_request", errors.New("record id is required"))
-		}
-		event := &api.RecordRequestEvent{Actor: host.principal, RequestID: host.requestID, Collection: request.Collection,
-			RecordID: request.ID, Input: cloneRawFields(request.Input)}
-		finish, err := host.beginRecordLifecycle(ctx, HookRecordUpdateRequest, event)
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-		result, err := host.bridge.records.Update(ctx, recordops.UpdateRequest{Principal: host.principal, RequestID: host.requestID,
-			Collection: request.Collection, PublicID: event.RecordID, Input: event.Input, IfMatch: extensionIfMatch(request.IfMatch)})
-		event.Result = cloneExtensionMutationResult(result)
-		finish(err)
-		return marshalExtensionResult(publicMutationResult(result), err)
-	case "records.delete":
-		if request.ID == "" {
-			return nil, extensionError("invalid_record_request", errors.New("record id is required"))
-		}
-		event := &api.RecordRequestEvent{Actor: host.principal, RequestID: host.requestID, Collection: request.Collection, RecordID: request.ID}
-		finish, err := host.beginRecordLifecycle(ctx, HookRecordDeleteRequest, event)
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-		result, err := host.bridge.records.Delete(ctx, recordops.DeleteRequest{Principal: host.principal, RequestID: host.requestID,
-			Collection: request.Collection, PublicID: event.RecordID, IfMatch: extensionIfMatch(request.IfMatch)})
-		event.Result = cloneExtensionMutationResult(result)
-		finish(err)
-		return marshalExtensionResult(publicMutationResult(result), err)
-	case "records.batch":
-		return host.callRecordBatch(ctx, request.Operations)
-	}
-	return nil, extensionError("unsupported_operation", nil)
-}
-
-func (host *extensionHost) beginRecordLifecycle(ctx context.Context, kind string, event *api.RecordRequestEvent) (func(error), error) {
-	if host.bridge.hooks == nil {
-		return func(error) {}, nil
-	}
-	return host.bridge.hooks.Begin(ctx, &HookEvent{Kind: kind, Data: event})
-}
-
-func cloneExtensionMutationResult(result recordops.MutationResult) *recordops.MutationResult {
-	cloned := result
-	if result.Record != nil {
-		record := *result.Record
-		record.Data = make(map[string]any, len(result.Record.Data))
-		for name, value := range result.Record.Data {
-			record.Data[name] = value
-		}
-		cloned.Record = &record
-	}
-	return &cloned
-}
-
-func (host *extensionHost) callRecordBatch(ctx context.Context, operations []extensionBatchOperation) (json.RawMessage, error) {
-	if len(operations) == 0 || len(operations) > 50 {
-		return nil, extensionError("invalid_record_request", errors.New("batch operation count is invalid"))
-	}
-	converted := make([]recordops.BatchOperation, len(operations))
-	for index, operation := range operations {
-		switch operation.Operation {
-		case "create":
-			input := cloneRawFields(operation.Input)
-			if operation.ID != "" {
-				if input == nil {
-					input = make(map[string]json.RawMessage)
-				}
-				encoded, _ := json.Marshal(operation.ID)
-				input["id"] = encoded
-			}
-			converted[index].Create = &recordops.CreateRequest{Collection: operation.Collection, Input: input, IdempotencyKey: operation.IdempotencyKey}
-		case "update":
-			converted[index].Update = &recordops.UpdateRequest{Collection: operation.Collection, PublicID: operation.ID, Input: operation.Input, IfMatch: extensionIfMatch(operation.IfMatch)}
-		case "upsert":
-			converted[index].Upsert = &recordops.UpdateRequest{Collection: operation.Collection, PublicID: operation.ID, Input: operation.Input, IfMatch: extensionIfMatch(operation.IfMatch)}
-		case "delete":
-			converted[index].Delete = &recordops.DeleteRequest{Collection: operation.Collection, PublicID: operation.ID, IfMatch: extensionIfMatch(operation.IfMatch)}
-		default:
-			return nil, extensionError("invalid_record_request", errors.New("batch operation is invalid"))
-		}
-	}
-	event := &api.BatchRequestEvent{Actor: host.principal, RequestID: host.requestID, Operations: converted}
-	finish := func(error) {}
-	var err error
-	if host.bridge.hooks != nil {
-		finish, err = host.bridge.hooks.Begin(ctx, &HookEvent{Kind: HookRecordBatchRequest, Data: event})
-		if err != nil {
-			finish(err)
-			return nil, err
-		}
-	}
-	results, err := host.bridge.records.Batch(ctx, recordops.BatchRequest{Principal: host.principal, RequestID: host.requestID, Operations: event.Operations})
-	event.Results = append([]recordops.MutationResult(nil), results...)
-	finish(err)
-	if err != nil {
-		return nil, mapExtensionError(err)
-	}
-	public := make([]extensionRecordResult, len(results))
-	for index, result := range results {
-		public[index] = publicMutationResult(result)
-	}
-	return json.Marshal(extensionRecordResult{Results: public})
-}
-
-func publicRecordResult(record recordops.Record, mutation recordops.MutationResult) extensionRecordResult {
-	return extensionRecordResult{Data: record.Data, ETag: record.ETag, Version: record.Version,
-		EventID: emptyUUID(mutation.EventID), Replayed: mutation.Replayed, Compatibility: string(mutation.Compatibility)}
-}
-
-func publicMutationResult(result recordops.MutationResult) extensionRecordResult {
-	if result.Record == nil {
-		return extensionRecordResult{EventID: emptyUUID(result.EventID), Replayed: result.Replayed, Compatibility: string(result.Compatibility)}
-	}
-	return publicRecordResult(*result.Record, result)
-}
-
-func emptyUUID(id uuid.UUID) string {
-	if id == uuid.Nil {
-		return ""
-	}
-	return id.String()
-}
-
-func extensionIfMatch(value string) recordops.EntityTagSet {
-	if value == "" {
-		return recordops.EntityTagSet{}
-	}
-	if value == "*" {
-		return recordops.EntityTagSet{Present: true, Any: true}
-	}
-	return recordops.EntityTagSet{Present: true, Values: []string{value}}
 }
 
 func requiredUUID(value string) (uuid.UUID, error) {

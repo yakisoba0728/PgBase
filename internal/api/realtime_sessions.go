@@ -165,18 +165,14 @@ func optionalRealtimeAdmission(d Dependencies, next http.Handler) http.Handler {
 			anonymousSessionMiddleware(next).ServeHTTP(w, r)
 			return
 		}
-		if len(values) != 1 {
-			writeAPIError(w, r, APIError{Status: 401, Code: "authentication_required", Message: "Authentication failed"})
-			return
-		}
-		parts := strings.Fields(values[0])
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		token, ok := parseBearer(values)
+		if !ok {
 			writeAPIError(w, r, APIError{Status: 401, Code: "authentication_required", Message: "Authentication failed"})
 			return
 		}
 		if d.UserAuth != nil {
-			if p, err := d.UserAuth.Authenticate(r.Context(), parts[1]); err == nil && (identity.Subject{Kind: identity.User, ID: p.User.ID}).Valid() {
-				ctx := context.WithValue(r.Context(), userPrincipalKey{}, authenticatedUser{principal: p, token: parts[1]})
+			if p, err := d.UserAuth.Authenticate(r.Context(), token); err == nil && (identity.Subject{Kind: identity.User, ID: p.User.ID}).Valid() {
+				ctx := context.WithValue(r.Context(), userPrincipalKey{}, authenticatedUser{principal: p, token: token})
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}

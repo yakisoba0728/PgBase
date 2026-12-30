@@ -59,12 +59,9 @@ func (s *Service) IssueEmailOTP(ctx context.Context, email string) (EmailOTP, er
 	}
 	result := EmailOTP{ID: uuid.NewString(), Code: fmt.Sprintf("%06d", binary.BigEndian.Uint64(random[:])%1_000_000), ExpiresAt: now.Add(s.emailOTPTTL)}
 	id := uuid.MustParse(result.ID)
-	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	err = s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		// Active lookup and persistence share account management's lifecycle
 		// fence, so cleanup cannot be followed by a stale credential insert.
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
-			return err
-		}
 		store := NewStore(tx)
 		administratorID, err := store.AdministratorID(ctx, normalized)
 		if err != nil {
@@ -118,12 +115,9 @@ func (s *Service) CompleteEmailOTPWithTOTP(ctx context.Context, otpID, code, sub
 	}
 	var issued Session
 	var operationErr error
-	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+	err = s.withAdministratorLock(ctx, func(tx pgx.Tx) error {
 		// Serialize before taking OTP/admin row locks so account cleanup cannot
 		// wait on this credential while redemption waits on its administrator.
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, administratorLifecycleLock); err != nil {
-			return err
-		}
 		store := NewStore(tx)
 		administrator, stored, err := store.ConsumeEmailOTP(ctx, id, now)
 		if errors.Is(err, ErrInvalidCredentials) {
@@ -148,58 +142,26 @@ func (s *Service) CompleteEmailOTPWithTOTP(ctx context.Context, otpID, code, sub
 			}
 			return nil
 		}
-		// The second factor is checked exactly as in password login: missing is
-		// a step change (no failure recorded), wrong or replayed is a failure.
-		ciphertext, lastCounter, totpEnabled, err := store.TOTPForUpdate(ctx, administrator.ID)
+		// Use the same timestamp as the email-code lookup for this attempt.
+		refusal, err := s.admitLogin(ctx, store, administrator.ID, subject, totpCode, func() time.Time { return now })
 		if err != nil {
 			return err
 		}
-		var totpCounter int64
-		if totpEnabled {
-			if totpCode == "" {
-				operationErr = ErrOTPRequired
+		if refusal != nil {
+			operationErr = refusal
+			if refusal == ErrOTPRequired {
 				return nil
 			}
-			secret, decryptErr := s.decryptTOTP(ciphertext)
-			minimum := int64(-1)
-			if lastCounter != nil {
-				minimum = *lastCounter
-			}
-			var valid bool
-			totpCounter, valid = matchTOTP(secret, totpCode, now, minimum)
-			if decryptErr != nil || !valid {
-				operationErr = ErrInvalidCredentials
-				return recordRateLimitAttempt(ctx, store, []rateLimitBucket{account}, now)
-			}
-		}
-		if err := authorizeIP(ctx, store, administrator.ID, subject); err != nil {
-			if errors.Is(err, ErrIPRestricted) {
-				operationErr = ErrInvalidCredentials
-				return recordRateLimitAttempt(ctx, store, []rateLimitBucket{account}, now)
-			}
-			return err
-		}
-		if totpEnabled {
-			if err := store.ConsumeTOTP(ctx, administrator.ID, totpCounter); err != nil {
-				return err
-			}
+			return recordRateLimitAttempt(ctx, store, []rateLimitBucket{account}, now)
 		}
 		if err := store.MarkEmailOTPConsumed(ctx, id, now); err != nil {
 			return err
 		}
-		raw, err := GenerateToken()
+		issued, err = s.issueLoginSession(ctx, store, administrator, now)
 		if err != nil {
 			return err
 		}
-		expiresAt := now.Add(s.sessionTTL)
-		if err := store.CreateSession(ctx, uuid.New(), administrator.ID, HashSessionToken(s.tokenSecret, raw), expiresAt, now); err != nil {
-			return err
-		}
-		if err := clearSuccessfulRateLimits(ctx, store, []rateLimitBucket{account, network}); err != nil {
-			return err
-		}
-		issued = Session{Administrator: administrator, RawToken: raw, ExpiresAt: expiresAt, CSRFToken: DeriveCSRFToken(s.tokenSecret, raw)}
-		return nil
+		return clearSuccessfulRateLimits(ctx, store, []rateLimitBucket{account, network})
 	})
 	if err != nil {
 		return Session{}, err

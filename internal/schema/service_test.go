@@ -42,12 +42,30 @@ func TestCatalogSnapshotsCannotMutatePublishedCache(t *testing.T) {
 	}
 
 	first := cache.Load()
+	if _, ok := cache.find(catalog.Version).catalog.CollectionByID(posts.ID); !ok {
+		t.Fatal("compiled catalog lost its collection")
+	}
 	first.Collections["pages"] = Collection{Name: "pages"}
 	loadedPosts := first.Collections["posts"]
 	loadedPosts.Fields[0].Name = "changed"
 	loadedPosts.Fields[0].Default[1] = 'X'
 	first.Collections["posts"] = loadedPosts
 
+	wire, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip Catalog
+	if err := json.Unmarshal(wire, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := roundTrip.Collections["pages"]; !ok || roundTrip.Collections["posts"].Fields[0].Name != "changed" {
+		t.Fatal("encoding a caller-owned catalog reused the published snapshot")
+	}
+	delete(first.Collections, "posts")
+	if _, found := first.CollectionByID(posts.ID); found {
+		t.Fatal("ID lookup on an edited copy found the deleted collection")
+	}
 	second := cache.Load()
 	if len(second.Collections) != 1 || second.Collections["posts"].Fields[0].Name != "title" || string(second.Collections["posts"].Fields[0].Default) != `"safe"` {
 		t.Fatalf("published cache was mutated through Load: %+v", second)

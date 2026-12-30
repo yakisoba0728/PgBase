@@ -7,19 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/require"
 )
 
 const registeredExportPrefix = "$registered:"
 
 type registrationSet struct {
-	handlers         map[string]goja.Callable
-	handlerValues    map[string]goja.Value
+	handlers         map[string]scriptHandler
 	closed           bool
 	ordinal          int
 	globalMiddleware []goja.Value
@@ -36,38 +33,22 @@ func (r *Runtime) collectBootstrap() error {
 	}
 	ctx, cancel := context.WithTimeout(r.root, 2*time.Second)
 	defer cancel()
-	state := &callState{ctx: ctx, capabilities: map[string]bool{}, hostCalls: &atomic.Int64{}, limits: r.limits}
-	vm, requireModule, err := r.newVM(state)
+	session, err := r.openValidationVM(ctx, r.bundle.manifest.Format)
 	if err != nil {
 		return err
 	}
-	defer r.states.Delete(vm)
-
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			vm.Interrupt(ctx.Err())
-		case <-done:
-		}
-	}()
-	defer close(done)
-	set, err := r.installRegistrationGlobals(vm, true)
+	defer session.close()
+	set, err := session.runBootstrap(true)
 	if err != nil {
 		return err
 	}
-	module, _ := r.bundle.canonicalModule(r.bundle.manifest.Bootstrap)
-	if _, err = requireModule.Require(virtualRoot + "/" + module); err != nil {
-		return fmt.Errorf("execute JavaScript bootstrap: %w", err)
-	}
-	set.closed = true
 	for _, route := range r.bundle.manifest.Routes {
-		if strings.HasPrefix(route.Handler.Export, registeredExportPrefix) && set.handlers[route.Handler.Export] == nil {
+		if strings.HasPrefix(route.Handler.Export, registeredExportPrefix) && set.handlers[route.Handler.Export].call == nil {
 			return fmt.Errorf("bootstrap route %s %s was not registered", route.Method, route.Pattern)
 		}
 	}
 	for _, job := range r.bundle.manifest.Jobs {
-		if strings.HasPrefix(job.Handler.Export, registeredExportPrefix) && set.handlers[job.Handler.Export] == nil {
+		if strings.HasPrefix(job.Handler.Export, registeredExportPrefix) && set.handlers[job.Handler.Export].call == nil {
 			return fmt.Errorf("bootstrap job %s was not registered", job.Name)
 		}
 	}
@@ -75,7 +56,7 @@ func (r *Runtime) collectBootstrap() error {
 }
 
 func (r *Runtime) installRegistrationGlobals(vm *goja.Runtime, collecting bool) (*registrationSet, error) {
-	set := &registrationSet{handlers: map[string]goja.Callable{}, handlerValues: map[string]goja.Value{}}
+	set := &registrationSet{handlers: map[string]scriptHandler{}}
 	target := vm.NewObject()
 	legacy := r.bundle.manifest.Format == LegacyManifestFormat
 	loaded, ok := r.states.Load(vm)
@@ -130,8 +111,7 @@ func (r *Runtime) installRegistrationGlobals(vm *goja.Runtime, collecting bool) 
 		}
 		id := registrationID(r.bundle.manifest.Bootstrap, kind, name, set.ordinal)
 		set.ordinal++
-		set.handlers[id] = callable
-		set.handlerValues[id] = handlerValue
+		set.handlers[id] = scriptHandler{call: callable, value: handlerValue}
 		return id, nil
 	}
 	if err := bind("routerUse", "middleware", func(values ...goja.Value) error {
@@ -389,13 +369,19 @@ func hookGlobalNames(event string) []string {
 	return []string{base}
 }
 
-func (r *Runtime) replayRegistrations(vm *goja.Runtime, requireModule *require.RequireModule) (*registrationSet, error) {
-	set, err := r.installRegistrationGlobals(vm, false)
+// Bootstrap collection and replay install identical registration bindings.
+// Only collection is allowed to rewrite manifest references.
+func (session *scriptVM) runBootstrap(collecting bool) (*registrationSet, error) {
+	r := session.runtime
+	set, err := r.installRegistrationGlobals(session.vm, collecting)
 	if err != nil {
 		return nil, err
 	}
 	module, _ := r.bundle.canonicalModule(r.bundle.manifest.Bootstrap)
-	if _, err = requireModule.Require(virtualRoot + "/" + module); err != nil {
+	if _, err = session.modules.Require(virtualRoot + "/" + module); err != nil {
+		if collecting {
+			return nil, fmt.Errorf("execute JavaScript bootstrap: %w", err)
+		}
 		return nil, err
 	}
 	set.closed = true

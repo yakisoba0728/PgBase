@@ -268,13 +268,9 @@ func (s *Service) readSequentialRootPage(
 			if err != nil {
 				return rootPageReadResult{}, err
 			}
-			releaseRootSuffix(request.hydrator, result.candidates, keep)
-			promoted, err := request.hydrator.ensurePrefix(ctx, result.candidates, keep)
-			if err != nil {
+			if err := result.retainPrefix(ctx, request.hydrator, keep); err != nil {
 				return rootPageReadResult{}, err
 			}
-			result.totalHydrated += promoted
-			noteRetainedRoots(&result, result.candidates, 0)
 			return finishRootPage(result, keep, cursor), nil
 		}
 		batchIndex := 0
@@ -333,13 +329,9 @@ func (s *Service) readSequentialRootPage(
 		if !complete && visited != len(batch) {
 			return rootPageReadResult{}, errors.New("hydrate relation values: incomplete batch")
 		}
-		releaseRootSuffix(request.hydrator, result.candidates, accepted)
-		promoted, err := request.hydrator.ensurePrefix(ctx, result.candidates, accepted)
-		if err != nil {
+		if err := result.retainPrefix(ctx, request.hydrator, accepted); err != nil {
 			return rootPageReadResult{}, err
 		}
-		result.totalHydrated += promoted
-		noteRetainedRoots(&result, result.candidates, 0)
 		if complete {
 			return finishRootPage(result, finalKeep, finalCursor), nil
 		}
@@ -352,14 +344,23 @@ func (s *Service) readSequentialRootPage(
 	if err != nil {
 		return rootPageReadResult{}, err
 	}
-	releaseRootSuffix(request.hydrator, result.candidates, keep)
-	promoted, err := request.hydrator.ensurePrefix(ctx, result.candidates, keep)
-	if err != nil {
+	if err := result.retainPrefix(ctx, request.hydrator, keep); err != nil {
 		return rootPageReadResult{}, err
 	}
-	result.totalHydrated += promoted
-	noteRetainedRoots(&result, result.candidates, 0)
 	return finishRootPage(result, keep, cursor), nil
+}
+
+// Cursor budgeting can shrink or grow the accepted prefix as more rows
+// arrive. Release speculative data before rehydrating any newly accepted rows.
+func (r *rootPageReadResult) retainPrefix(ctx context.Context, hydrator *rootHydrator, keep int) error {
+	releaseRootSuffix(hydrator, r.candidates, keep)
+	promoted, err := hydrator.ensurePrefix(ctx, r.candidates, keep)
+	if err != nil {
+		return err
+	}
+	r.totalHydrated += promoted
+	noteRetainedRoots(r, r.candidates, 0)
+	return nil
 }
 
 func releaseRootSuffix(hydrator *rootHydrator, candidates []pageCandidate, keep int) {

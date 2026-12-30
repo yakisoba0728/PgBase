@@ -42,20 +42,28 @@ func (e bootstrapError) Error() string { return e.err.Error() }
 
 func (e bootstrapError) Unwrap() error { return e.err }
 
-// openDatabase loads the environment, installs the redacting JSON logger on
-// stderr, validates the pool configuration and opens the pool. A configuration
-// rejection exits 2 and an unreachable database exits 1, so the two failures
-// are reported separately even though both leave the caller without a pool.
-func openDatabase(ctx context.Context, env environment, streams IO) (*databaseRuntime, error) {
+// Both pooled commands and the exclusive backup gate must use the active
+// restore target and the same redacting logger before contacting PostgreSQL.
+func databaseOptions(env environment, streams IO) (pgbase.Options, error) {
 	options, err := config.LoadEnv(env)
 	if err != nil {
-		return nil, bootstrapError{configuration: true, err: invalidConfiguration(err)}
+		return pgbase.Options{}, invalidConfiguration(err)
 	}
 	options, err = pgbase.ResolveActiveRestoreTarget(options)
 	if err != nil {
-		return nil, bootstrapError{configuration: true, err: invalidConfiguration(err)}
+		return pgbase.Options{}, invalidConfiguration(err)
 	}
 	options.Logger = observability.NewJSONLogger(streams.stderr())
+	return options, nil
+}
+
+// openDatabase distinguishes configuration rejection from connection failure
+// so callers can report the right diagnostic and exit code.
+func openDatabase(ctx context.Context, env environment, streams IO) (*databaseRuntime, error) {
+	options, err := databaseOptions(env, streams)
+	if err != nil {
+		return nil, bootstrapError{configuration: true, err: err}
+	}
 	pool, err := database.Open(ctx, options.DatabaseURL, options.StatementTimeout, options.AllowInsecureDatabase)
 	if err != nil {
 		configuration := database.Classify(err) == database.KindValidation

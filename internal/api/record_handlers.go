@@ -78,21 +78,54 @@ func (e recordEndpoints) enrich(ctx context.Context, collection string, record m
 	return nil
 }
 
+func (e recordEndpoints) beginRequest(w http.ResponseWriter, r *http.Request, kind string, event *RecordRequestEvent) (func(error), bool) {
+	finish, err := beginLifecycle(r.Context(), e.hooks, kind, event)
+	if err != nil {
+		finish(err)
+		writeRecordError(w, r, err)
+		return nil, false
+	}
+	return finish, true
+}
+
+// A hook may replace the input. The operation captures identity, target and
+// preconditions separately so changing the event cannot redirect a write.
+func (e recordEndpoints) mutate(w http.ResponseWriter, r *http.Request, kind string, event *RecordRequestEvent, operation func() (recordops.MutationResult, error)) (recordops.MutationResult, bool) {
+	finish, ok := e.beginRequest(w, r, kind, event)
+	if !ok {
+		return recordops.MutationResult{}, false
+	}
+	var result recordops.MutationResult
+	err := finishLifecycle(finish, func() error {
+		var err error
+		result, err = operation()
+		if e.hooks != nil {
+			event.Result = SnapshotMutationResult(result)
+		}
+		return err
+	})
+	if err != nil {
+		writeRecordError(w, r, err)
+		return recordops.MutationResult{}, false
+	}
+	return result, true
+}
+
 func (e recordEndpoints) list(w http.ResponseWriter, r *http.Request) {
 	values, err := neturl.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	if duplicateSingleton(values, "limit", "cursor", "filter", "sort", "expand", "fields", "compat", "page", "perPage", "skipTotal", "total") || values.Has("total") && values.Get("total") != "true" {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	limit := 50
 	if raw := values.Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil {
-			writeInvalidRecordRequest(w, r)
+			writeInvalidRequest(w, r)
 			return
 		}
 		limit = parsed
@@ -102,32 +135,26 @@ func (e recordEndpoints) list(w http.ResponseWriter, r *http.Request) {
 			limit = 200
 		}
 	}
-	if e.service == nil {
-		writeRecordError(w, r, errors.New("record service is unavailable"))
-		return
-	}
-	principal, ok := recordPrincipal(w, r)
+	principal, ok := e.principal(w, r)
 	if !ok {
 		return
 	}
 	pbPage, pbRequested, ok := parsePocketBasePage(values)
 	if !ok {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	event := &RecordRequestEvent{Actor: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), Limit: limit, Cursor: values.Get("cursor"), Filter: values.Get("filter"), Sort: values.Get("sort"), Expand: values.Get("expand"), Fields: values.Get("fields")}
 	if pbRequested {
 		event.Page, event.PerPage, event.SkipTotal = pbPage.Page, pbPage.PerPage, pbPage.SkipTotal
 	}
-	finish, err := beginLifecycle(r.Context(), e.hooks, "record.list", event)
-	if err != nil {
-		finish(err)
-		writeRecordError(w, r, err)
+	finish, ok := e.beginRequest(w, r, "record.list", event)
+	if !ok {
 		return
 	}
 	if (!pbRequested && (event.Limit < 1 || event.Limit > 200)) || (pbRequested && (event.Page < 1 || event.PerPage < 1 || event.PerPage > 1000)) {
 		finish(errors.New("record list hook produced an invalid limit"))
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	request := recordops.ListRequest{
@@ -220,30 +247,24 @@ func normalizePocketBaseHTTPPage(page, perPage int) (int, int) {
 func (e recordEndpoints) get(w http.ResponseWriter, r *http.Request) {
 	values, err := neturl.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	if duplicateSingleton(values, "expand", "fields", "compat") {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	id, ok := recordID(w, r)
 	if !ok {
 		return
 	}
-	if e.service == nil {
-		writeRecordError(w, r, errors.New("record service is unavailable"))
-		return
-	}
-	principal, ok := recordPrincipal(w, r)
+	principal, ok := e.principal(w, r)
 	if !ok {
 		return
 	}
 	event := &RecordRequestEvent{Actor: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), RecordID: id, Expand: values.Get("expand"), Fields: values.Get("fields")}
-	finish, err := beginLifecycle(r.Context(), e.hooks, "record.view", event)
-	if err != nil {
-		finish(err)
-		writeRecordError(w, r, err)
+	finish, ok := e.beginRequest(w, r, "record.view", event)
+	if !ok {
 		return
 	}
 	record, err := e.service.Get(r.Context(), recordops.GetRequest{
@@ -300,39 +321,22 @@ func (e recordEndpoints) create(w http.ResponseWriter, r *http.Request) {
 		writeRecordOperationError(w, r, &recordops.Error{Code: recordops.CodeInvalidIdempotencyKey})
 		return
 	}
-	if !e.admitAnonymousWrite(w, r) {
-		return
-	}
-	input, ok := recordInput(w, r)
+	input, ok := e.recordInput(w, r)
 	if !ok {
 		return
 	}
-	if e.service == nil {
-		writeRecordError(w, r, errors.New("record service is unavailable"))
-		return
-	}
-	principal, ok := recordPrincipal(w, r)
+	principal, ok := e.principal(w, r)
 	if !ok {
 		return
 	}
 	event := &RecordRequestEvent{Actor: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), IdempotencyKey: idempotencyKey, Input: input}
-	finish, err := beginLifecycle(r.Context(), e.hooks, "record.create", event)
-	if err != nil {
-		finish(err)
-		writeRecordError(w, r, err)
-		return
-	}
-	var result recordops.MutationResult
-	err = finishLifecycle(finish, func() error {
-		result, err = e.service.Create(r.Context(), recordops.CreateRequest{
+	result, ok := e.mutate(w, r, "record.create", event, func() (recordops.MutationResult, error) {
+		return e.service.Create(r.Context(), recordops.CreateRequest{
 			Principal: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"),
 			Input: event.Input, IdempotencyKey: idempotencyKey, RuleContext: ruleRequestContext(r),
 		})
-		event.Result = cloneMutationResult(result)
-		return err
 	})
-	if err != nil {
-		writeRecordError(w, r, err)
+	if !ok {
 		return
 	}
 	if result.Record == nil {
@@ -344,24 +348,18 @@ func (e recordEndpoints) create(w http.ResponseWriter, r *http.Request) {
 		writeRecordError(w, r, errors.New("record service returned an invalid created record id"))
 		return
 	}
-	w.Header().Set("ETag", result.Record.ETag)
 	w.Header().Set("Idempotency-Replayed", strconv.FormatBool(result.Replayed))
-	prefix := "/api/v1/collections/"
+	prefix := adminCollectionsPath
 	switch principal.Kind {
 	case identity.User:
-		prefix = "/api/v1/user/collections/"
+		prefix = userCollectionsPath
 	case identity.Service:
-		prefix = "/api/v1/service/collections/"
+		prefix = serviceCollectionsPath
 	case identity.Anonymous:
-		prefix = "/api/v1/public/collections/"
+		prefix = publicCollectionsPath
 	}
 	w.Header().Set("Location", prefix+neturl.PathEscape(r.PathValue("collection"))+"/records/"+neturl.PathEscape(createdID))
-	writeCompatibilityHeaders(w, result.Compatibility)
-	if err := e.enrich(r.Context(), event.Collection, result.Record.Data); err != nil {
-		writeCommittedRecordFallback(w, http.StatusCreated, createdID)
-		return
-	}
-	writeCommittedRecordJSON(w, http.StatusCreated, createdID, projection.Apply(result.Record.Data))
+	e.writeMutation(w, r, http.StatusCreated, event.Collection, createdID, result, projection)
 }
 
 func (e recordEndpoints) update(w http.ResponseWriter, r *http.Request) {
@@ -373,60 +371,40 @@ func (e recordEndpoints) update(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !e.admitAnonymousWrite(w, r) {
-		return
-	}
-	input, ok := recordInput(w, r)
+	input, ok := e.recordInput(w, r)
 	if !ok {
 		return
 	}
-	ifMatch, ok := parseIfMatch(r.Header)
-	if !ok {
-		// Preserve an invalid sentinel so the service can evaluate normal
-		// schema/type validation before the precondition, as required by
-		// RFC 9110 ordering. The service returns invalid_precondition only
-		// after the patch itself is known to be valid.
-		ifMatch = recordops.EntityTagSet{Present: true}
-	}
-	if e.service == nil {
-		writeRecordError(w, r, errors.New("record service is unavailable"))
-		return
-	}
-	principal, ok := recordPrincipal(w, r)
+	ifMatch := deferredIfMatch(r.Header)
+	principal, ok := e.principal(w, r)
 	if !ok {
 		return
 	}
 	event := &RecordRequestEvent{Actor: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), RecordID: id, Input: input}
-	finish, err := beginLifecycle(r.Context(), e.hooks, "record.update", event)
-	if err != nil {
-		finish(err)
-		writeRecordError(w, r, err)
-		return
-	}
-	var result recordops.MutationResult
-	err = finishLifecycle(finish, func() error {
-		result, err = e.service.Update(r.Context(), recordops.UpdateRequest{
+	result, ok := e.mutate(w, r, "record.update", event, func() (recordops.MutationResult, error) {
+		return e.service.Update(r.Context(), recordops.UpdateRequest{
 			Principal: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"),
 			PublicID: id, Input: event.Input, IfMatch: ifMatch, RuleContext: ruleRequestContext(r),
 		})
-		event.Result = cloneMutationResult(result)
-		return err
 	})
-	if err != nil {
-		writeRecordError(w, r, err)
+	if !ok {
 		return
 	}
 	if result.Record == nil {
 		writeRecordError(w, r, errors.New("record service returned no updated record"))
 		return
 	}
+	e.writeMutation(w, r, http.StatusOK, event.Collection, id, result, projection)
+}
+
+func (e recordEndpoints) writeMutation(w http.ResponseWriter, r *http.Request, status int, collection, id string, result recordops.MutationResult, projection query.Projection) {
 	w.Header().Set("ETag", result.Record.ETag)
 	writeCompatibilityHeaders(w, result.Compatibility)
-	if err := e.enrich(r.Context(), event.Collection, result.Record.Data); err != nil {
-		writeCommittedRecordFallback(w, http.StatusOK, id)
+	if err := e.enrich(r.Context(), collection, result.Record.Data); err != nil {
+		writeCommittedRecordFallback(w, status, id)
 		return
 	}
-	writeCommittedRecordJSON(w, http.StatusOK, id, projection.Apply(result.Record.Data))
+	writeCommittedRecordJSON(w, status, id, projection.Apply(result.Record.Data))
 }
 
 func writeCommittedRecordJSON(w http.ResponseWriter, status int, id string, projected any) {
@@ -463,12 +441,12 @@ func headerListContains(value, name string) bool {
 func compileMutationProjection(w http.ResponseWriter, r *http.Request) (query.Projection, bool) {
 	values, err := neturl.ParseQuery(r.URL.RawQuery)
 	if err != nil || duplicateSingleton(values, "fields") {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return query.Projection{}, false
 	}
 	projection, err := query.CompileProjection(values.Get("fields"))
 	if err != nil {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return query.Projection{}, false
 	}
 	return projection, true
@@ -477,50 +455,38 @@ func compileMutationProjection(w http.ResponseWriter, r *http.Request) (query.Pr
 func (e recordEndpoints) delete(w http.ResponseWriter, r *http.Request) {
 	values, err := neturl.ParseQuery(r.URL.RawQuery)
 	if err != nil || duplicateSingleton(values, "matchFilter") {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return
 	}
 	id, ok := recordID(w, r)
 	if !ok {
 		return
 	}
-	ifMatch, ok := parseIfMatch(r.Header)
-	if !ok {
-		// Defer the malformed precondition result until the service has
-		// established whether the target record exists. Missing records keep
-		// their normal 404 result before precondition evaluation.
-		ifMatch = recordops.EntityTagSet{Present: true}
-	}
-	if e.service == nil {
-		writeRecordError(w, r, errors.New("record service is unavailable"))
-		return
-	}
-	principal, ok := recordPrincipal(w, r)
+	ifMatch := deferredIfMatch(r.Header)
+	principal, ok := e.principal(w, r)
 	if !ok {
 		return
 	}
 	event := &RecordRequestEvent{Actor: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), RecordID: id}
-	finish, err := beginLifecycle(r.Context(), e.hooks, "record.delete", event)
-	if err != nil {
-		finish(err)
-		writeRecordError(w, r, err)
-		return
-	}
-	var result recordops.MutationResult
-	err = finishLifecycle(finish, func() error {
-		result, err = e.service.Delete(r.Context(), recordops.DeleteRequest{
+	result, ok := e.mutate(w, r, "record.delete", event, func() (recordops.MutationResult, error) {
+		return e.service.Delete(r.Context(), recordops.DeleteRequest{
 			Principal: principal, RequestID: requestID(r.Context()), Collection: r.PathValue("collection"), PublicID: id, IfMatch: ifMatch,
 			MatchFilter: values.Get("matchFilter"), RuleContext: ruleRequestContext(r),
 		})
-		event.Result = cloneMutationResult(result)
-		return err
 	})
-	if err != nil {
-		writeRecordError(w, r, err)
+	if !ok {
 		return
 	}
 	writeCompatibilityHeaders(w, result.Compatibility)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (e recordEndpoints) principal(w http.ResponseWriter, r *http.Request) (recordops.Principal, bool) {
+	if e.service == nil {
+		writeRecordError(w, r, errors.New("record service is unavailable"))
+		return recordops.Principal{}, false
+	}
+	return recordPrincipal(w, r)
 }
 
 func recordPrincipal(w http.ResponseWriter, r *http.Request) (recordops.Principal, bool) {
@@ -554,6 +520,17 @@ func parseIdempotencyKey(header http.Header) (string, bool) {
 		}
 	}
 	return values[0], true
+}
+
+// Single-record mutations defer a malformed precondition until after the
+// service checks the input and the target's existence (RFC 9110). Batches
+// and auth settings instead reject malformed conditions while decoding.
+func deferredIfMatch(header http.Header) recordops.EntityTagSet {
+	match, ok := parseIfMatch(header)
+	if !ok {
+		return recordops.EntityTagSet{Present: true}
+	}
+	return match
 }
 
 func parseIfMatch(header http.Header) (recordops.EntityTagSet, bool) {
@@ -631,10 +608,13 @@ func writeCompatibilityHeaders(w http.ResponseWriter, compatibility recordops.Co
 	w.Header().Set("PgBase-Compatibility", string(compatibility))
 }
 
-func recordInput(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, bool) {
+func (e recordEndpoints) recordInput(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, bool) {
+	if !e.admitAnonymousWrite(w, r) {
+		return nil, false
+	}
 	var input map[string]json.RawMessage
 	if err := decodeStrictJSON(r, &input); err != nil || input == nil {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return nil, false
 	}
 	return input, true
@@ -643,14 +623,10 @@ func recordInput(w http.ResponseWriter, r *http.Request) (map[string]json.RawMes
 func recordID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	id := r.PathValue("id")
 	if id == "" || len(id) > 1024 {
-		writeInvalidRecordRequest(w, r)
+		writeInvalidRequest(w, r)
 		return "", false
 	}
 	return id, true
-}
-
-func writeInvalidRecordRequest(w http.ResponseWriter, r *http.Request) {
-	writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
 }
 
 func writeRecordError(w http.ResponseWriter, r *http.Request, err error) {

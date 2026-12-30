@@ -36,12 +36,13 @@ func TestBackgroundCancellationRecognizesTransportTimeoutWithoutHidingActiveFail
 				}
 				return test.failure
 			}}}
-			done := app.startBackground(ctx)
+			stopping := app.startBackground(ctx)
 			<-started
 			if test.cancel {
 				cancel()
 			}
-			<-done
+			<-stopping
+			<-app.backgroundDone
 			if test.errorWanted == nil {
 				if app.backgroundErr != nil {
 					t.Fatalf("cancelled shutdown=%v", app.backgroundErr)

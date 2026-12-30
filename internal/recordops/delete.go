@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/accessrule"
 	"github.com/yakisoba0728/PgBase/internal/identity"
 	"github.com/yakisoba0728/PgBase/internal/membership"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/query"
+	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/recordartifact"
 	"github.com/yakisoba0728/PgBase/internal/relation"
 	"github.com/yakisoba0728/PgBase/internal/schema"
@@ -66,6 +69,61 @@ func newDeleteArtifactIdentityCache(rootEventID uuid.UUID) *deleteArtifactIdenti
 		rootEventID: rootEventID,
 		byRecord:    make(map[relation.RecordRef]deleteArtifactIdentity),
 	}
+}
+
+func (s *Service) Delete(ctx context.Context, request DeleteRequest) (result MutationResult, err error) {
+	ctx, hooks := s.hookContext(ctx)
+	defer hooks.finishOperation(ctx, &err, false)
+	operationStarted := time.Now()
+	relationOperation := false
+	defer s.finishRelationRecordOperation(ctx, observability.OperationRelationDelete, operationStarted, &err, &relationOperation)
+	if err := s.validateRequest(ctx, request.Principal, request.RequestID); err != nil {
+		return MutationResult{}, err
+	}
+	target, err := s.prepareMutationTarget(ctx, request.Collection, request.ID, request.PublicID)
+	if err != nil {
+		return MutationResult{}, err
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return MutationResult{}, s.recordIDErrorFirst(ctx, target, fmt.Errorf("generate record event id: %w", err))
+	}
+	compatibility := request.IfMatch.compatibility()
+	identityCache := newDeleteArtifactIdentityCache(eventID)
+	membershipWriter, err := s.members.writer(ctx)
+	if err != nil {
+		return MutationResult{}, s.recordIDErrorFirst(ctx, target, unavailableMembership(err))
+	}
+
+	err = s.deleteTx(ctx, request.Collection, func(tx pgx.Tx, catalog schema.Catalog, collection schema.Collection) error {
+		ctx := withWritePolicies(ctx, tx, request.Principal)
+		id, err := s.resolveMutationTarget(ctx, tx, catalog, target)
+		if err != nil {
+			return err
+		}
+		request.ID = id
+		inputHash := recordartifact.Digest("pgbase-delete-request-v1", []byte(request.Collection), request.ID[:])
+		if collection.IsView() {
+			return recordaccess.ErrUnsupported
+		}
+		if err := authorizeUserRecordOperationWithRequest(ctx, tx, catalog, collection, request.Principal, request.ID, "delete", request.RuleContext); err != nil {
+			return err
+		}
+		relationOperation = collectionParticipatesInRelations(catalog, collection)
+		writeFence, err := membershipWriter.Begin(ctx, tx)
+		if err != nil {
+			return transactionalMembership(err)
+		}
+		var operationErr error
+		result, operationErr = s.deleteGraphInTransaction(
+			ctx, tx, catalog, collection, request, identityCache, inputHash, compatibility, writeFence,
+		)
+		return operationErr
+	})
+	if err != nil {
+		return MutationResult{}, membershipBoundaryError(err)
+	}
+	return result, nil
 }
 
 func (s *Service) deleteGraphInTransaction(
@@ -256,14 +314,13 @@ func groupDeleteClosure(
 	deletes []relation.RecordRef,
 	updates []relation.Update,
 ) ([]deleteGroup, error) {
-	collections := catalogCollectionsByID(catalog)
-	byCollection := make(map[uuid.UUID]*deleteGroup, len(collections))
-	order := make([]uuid.UUID, 0, len(collections))
+	byCollection := make(map[uuid.UUID]*deleteGroup, len(catalog.Collections))
+	order := make([]uuid.UUID, 0, len(catalog.Collections))
 	group := func(collectionID uuid.UUID) (*deleteGroup, error) {
 		if existing, ok := byCollection[collectionID]; ok {
 			return existing, nil
 		}
-		collection, ok := collections[collectionID]
+		collection, ok := catalog.CollectionByID(collectionID)
 		if !ok {
 			return nil, schema.ErrConflict
 		}
@@ -543,14 +600,6 @@ func deleteArtifactBatches(
 		batches = append(batches, batch)
 	}
 	return batches, nil
-}
-
-func catalogCollectionsByID(catalog schema.Catalog) map[uuid.UUID]schema.Collection {
-	collections := make(map[uuid.UUID]schema.Collection, len(catalog.Collections))
-	for _, collection := range catalog.Collections {
-		collections[collection.ID] = collection
-	}
-	return collections
 }
 
 func sortedUniqueStrings(values []string) bool {

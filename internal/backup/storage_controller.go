@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 	"github.com/yakisoba0728/PgBase/internal/validation"
 )
 
@@ -346,18 +347,7 @@ func (c *StorageController) Open(ctx context.Context, id string) (io.ReadCloser,
 		release()
 		return nil, err
 	}
-	return &repositoryLeasedReader{ReadCloser: reader, release: release}, nil
-}
-
-type repositoryLeasedReader struct {
-	io.ReadCloser
-	release func()
-}
-
-func (r *repositoryLeasedReader) Close() error {
-	err := r.ReadCloser.Close()
-	r.release()
-	return err
+	return durablefile.ReleaseOnClose(reader, release), nil
 }
 
 func (c *StorageController) List(ctx context.Context) ([]Entry, error) {

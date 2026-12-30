@@ -115,31 +115,25 @@ func (s orderSpec) reloadAnchor(ctx context.Context, tx pgx.Tx, id uuid.UUID, me
 
 func (p rootPlan) scan(row RowScanner) (pageCandidate, error) {
 	order := p.order()
-	if !order.relationAnchor {
-		record, err := EncodeRecord(order.root, row)
+	var scanner *relationRecordScanner
+	if order.relationAnchor {
+		var err error
+		scanner, err = newRelationRecordScanner(row, order)
 		if err != nil {
 			return pageCandidate{}, err
 		}
-		values, err := order.recordValues(record)
-		if err != nil {
-			return pageCandidate{}, err
-		}
-		id, err := canonicalRecordID(record)
-		if err != nil {
-			return pageCandidate{}, err
-		}
-		return pageCandidate{id: id, root: record, wire: record, cursorValues: values}, nil
+		row = scanner
 	}
-
-	scanner, err := newRelationRecordScanner(row, order)
+	record, err := EncodeRecord(order.root, row)
 	if err != nil {
 		return pageCandidate{}, err
 	}
-	record, err := EncodeRecord(order.root, scanner)
-	if err != nil {
-		return pageCandidate{}, err
+	var values []json.RawMessage
+	if scanner == nil {
+		values, err = order.recordValues(record)
+	} else {
+		values, err = scanner.cursorValues(record)
 	}
-	values, err := scanner.cursorValues(record)
 	if err != nil {
 		return pageCandidate{}, err
 	}

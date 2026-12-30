@@ -45,7 +45,7 @@ function Status({ s, health }: { s: SystemStatus; health: UseQueryResult<SchemaH
   const yes = (ok: boolean, good: string, bad: string) => <Dot tone={ok ? "success" : "danger"}>{ok ? good : bad}</Dot>;
 
   return (
-    <div className="sys-scroll">
+    <div className="sys-scroll" role="region" aria-label={t("system.tab.status")} tabIndex={0}>
       <FormSection title={t("system.status.server")} hint={t("system.status.sampled", { time: time(s.sampledAt, true) })}>
         <Probes items={s.unavailable} />
         <Props

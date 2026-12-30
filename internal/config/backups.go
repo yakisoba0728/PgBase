@@ -9,7 +9,8 @@ import (
 
 const maximumBackupRetention = 2147483647
 
-func loadBackups(lookup func(string) (string, bool), options *pgbase.BackupOptions) error {
+func loadBackups(lookup func(string) (string, bool), opts *pgbase.Options) error {
+	options := &opts.Backups
 	options.Directory, _ = value(lookup, "PGBASE_BACKUPS_DIRECTORY")
 	options.S3.Bucket, _ = value(lookup, "PGBASE_BACKUPS_S3_BUCKET")
 	options.S3.Prefix, _ = value(lookup, "PGBASE_BACKUPS_S3_PREFIX")
@@ -24,12 +25,5 @@ func loadBackups(lookup func(string) (string, bool), options *pgbase.BackupOptio
 		}
 		options.Retention = parsed
 	}
-	if raw, ok := value(lookup, "PGBASE_BACKUPS_S3_PATH_STYLE"); ok && raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return fmt.Errorf("PGBASE_BACKUPS_S3_PATH_STYLE: %w", err)
-		}
-		options.S3.UsePathStyle = parsed
-	}
-	return nil
+	return parseSetting(lookup, "PGBASE_BACKUPS_S3_PATH_STYLE", &options.S3.UsePathStyle, strconv.ParseBool)
 }

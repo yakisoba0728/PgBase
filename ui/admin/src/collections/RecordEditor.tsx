@@ -1,3 +1,4 @@
+import { Progress } from "@yakihyuk0728/stratum-ui";
 import { useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { stringify } from "lossless-json";
@@ -146,7 +147,7 @@ function RecordForm({ collection, loaded, onClose, onCreated, onCreate }: Omit<R
           )}
           <SaveBar form={formId} dirty={form.dirty} busy={form.save.isPending || form.reloading} onDiscard={form.isNew ? onClose : form.reset}
             saveLabel={form.isNew ? t("records.create") : t("records.save")} saveDisabled={form.conflict || form.reloading || relationPending || (!form.dirty && !form.isNew)}>
-            {form.progress !== null && <progress className="progress-bar pane-progress" max={1} value={form.progress} aria-label={t("file.uploadingAll")} />}
+            {form.progress !== null && <Progress className="pane-progress" max={1} value={form.progress} aria-label={t("file.uploadingAll")} />}
           </SaveBar>
         </footer>
       )}

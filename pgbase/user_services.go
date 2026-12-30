@@ -1,11 +1,12 @@
 package pgbase
 
 import (
+	"context"
+	"fmt"
 	"time"
 
 	"github.com/yakisoba0728/PgBase/internal/adminauth"
 	"github.com/yakisoba0728/PgBase/internal/api"
-	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/mailer"
 	"github.com/yakisoba0728/PgBase/internal/recordaccess"
 	"github.com/yakisoba0728/PgBase/internal/runtimesettings"
@@ -13,35 +14,79 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/userauth"
 )
 
-// withUserServices installs the public identity capability as one unit, so the
-// bearer routes cannot be exposed without the collection policy service.
-func withUserServices(dependencies api.Dependencies, pool *database.Pool, options Options) (api.Dependencies, mailer.Sender, *userauth.Service, error) {
-	auth := userauth.NewService(pool, adminauth.NewArgon2idPasswords(), options.TokenSecret, 24*time.Hour)
-	auth.ConfigureMailMonitor(mailer.NewMonitor(options.Logger, dependencies.Metrics))
-	if dependencies.RuntimeSettings != nil {
-		applyRatePolicy := func(value runtimesettings.Settings) {
-			p := value.RateLimits.User
-			_ = auth.ConfigureRatePolicy(userauth.RatePolicy{AccountMaxFailures: p.AccountMaxFailures, NetworkMaxFailures: p.NetworkMaxFailures, RegistrationNetworkMaxFailures: p.RegistrationNetworkMaxFailures, Window: time.Duration(p.WindowSeconds) * time.Second, Block: time.Duration(p.BlockSeconds) * time.Second})
-		}
-		applyRatePolicy(dependencies.RuntimeSettings.Get())
-		dependencies.RuntimeSettings.Subscribe(applyRatePolicy)
+// All user endpoints share one implementation and the same hook decoration.
+type userEndpoints interface {
+	api.UserAuth
+	api.EmailActions
+	api.AuthCollections
+	api.AuthAdministration
+	api.AuthFactors
+}
+
+func (app *App) configureIdentity(ctx context.Context, deps *api.Dependencies) (*userauth.Service, mailer.Sender, error) {
+	o := app.options
+	admin := adminauth.NewService(app.pool, adminauth.NewArgon2idPasswords(), o.TokenSecret, o.SetupToken, o.AdminSessionTTL, nil)
+	admin.ConfigureMailMonitor(mailer.NewMonitor(o.Logger, deps.Metrics))
+	limits, err := app.configureRuntimeSettings(ctx, admin, deps.Metrics)
+	if err != nil {
+		return nil, nil, err
 	}
+	deps.AdminAuth = admin
+	deps.APIRateLimits = limits
+	deps.RuntimeSettings = app.runtimeSettings
+	deps.RequestLog = app.requestLog
+
+	users, sender, err := app.configureUsers(deps)
+	if err != nil {
+		return nil, nil, err
+	}
+	app.mailQueues = []queuedMail{admin, users}
+	if sender != nil {
+		if err := admin.ConfigurePasswordReset(sender, o.PublicURL.String(), time.Hour); err != nil {
+			return nil, nil, fmt.Errorf("configure administrator password reset: %w", err)
+		}
+		if err := admin.ConfigureEmailOTP(sender, 5*time.Minute); err != nil {
+			return nil, nil, fmt.Errorf("configure administrator email OTP: %w", err)
+		}
+	}
+	cleaner := adminauth.NewCleaner(app.pool, nil, o.Logger)
+	cleaner.SetUserCleanup(users.CleanExpiredCredentials)
+	app.cleaner = cleaner
+	return users, sender, nil
+}
+
+func (app *App) configureUsers(deps *api.Dependencies) (*userauth.Service, mailer.Sender, error) {
+	pool, options := app.pool, app.options
+	auth := userauth.NewService(pool, adminauth.NewArgon2idPasswords(), options.TokenSecret, 24*time.Hour)
+	auth.ConfigureMailMonitor(mailer.NewMonitor(options.Logger, deps.Metrics))
+	applyRatePolicy := func(value runtimesettings.Settings) {
+		p := value.RateLimits.User
+		_ = auth.ConfigureRatePolicy(userauth.RatePolicy{
+			AccountMaxFailures:             p.AccountMaxFailures,
+			NetworkMaxFailures:             p.NetworkMaxFailures,
+			RegistrationNetworkMaxFailures: p.RegistrationNetworkMaxFailures,
+			Window:                         time.Duration(p.WindowSeconds) * time.Second,
+			Block:                          time.Duration(p.BlockSeconds) * time.Second,
+		})
+	}
+	applyRatePolicy(deps.RuntimeSettings.Get())
+	deps.RuntimeSettings.Subscribe(applyRatePolicy)
 	if options.Hooks != nil {
 		auth.ConfigureMailerDecorator(func(sender mailer.Sender) mailer.Sender { return hookedMailer{options.Hooks, sender} })
 	}
 	if options.PublicURL != nil {
 		if err := auth.ConfigureEmailActionBaseURL(options.PublicURL.String(), time.Hour); err != nil {
-			return api.Dependencies{}, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	var extensionMailer mailer.Sender
 	if options.SMTP.Address != "" {
 		sender, err := mailer.NewSMTP(options.SMTP.config())
 		if err != nil {
-			return api.Dependencies{}, nil, nil, err
+			return nil, nil, err
 		}
 		if err := auth.ConfigureEmailActions(sender, options.PublicURL.String(), time.Hour); err != nil {
-			return api.Dependencies{}, nil, nil, err
+			return nil, nil, err
 		}
 		extensionMailer = sender
 		if options.Hooks != nil {
@@ -51,30 +96,25 @@ func withUserServices(dependencies api.Dependencies, pool *database.Pool, option
 	if len(options.OAuthProviders) > 0 {
 		providers, err := oauthProviders(options.OAuthProviders)
 		if err != nil {
-			return api.Dependencies{}, nil, nil, err
+			return nil, nil, err
 		}
 		if err := auth.ConfigureOAuth(providers, options.OAuthRedirects, 5*time.Minute); err != nil {
-			return api.Dependencies{}, nil, nil, err
+			return nil, nil, err
 		}
 	}
 	auth.ConfigureOAuthRegistration(options.UserRegistrationEnabled)
 	auth.ConfigureDefaultRegistration(options.UserRegistrationEnabled)
-	var userService api.UserAuth = auth
-	var emailActions api.EmailActions = auth
-	var authCollections api.AuthCollections = auth
-	var authAdministration api.AuthAdministration = auth
-	var authFactors api.AuthFactors = auth
+	var endpoints userEndpoints = auth
 	if options.Hooks != nil {
-		hooked := hookedUserAuth{Service: auth, registry: options.Hooks}
-		userService, emailActions, authCollections, authAdministration, authFactors = hooked, hooked, hooked, hooked, hooked
+		endpoints = hookedUserAuth{Service: auth, registry: options.Hooks}
 	}
-	dependencies.EmailActions = emailActions
-	dependencies.AuthCollections = authCollections
-	dependencies.AuthAdministration = authAdministration
-	dependencies.ServiceTokens = serviceauth.NewService(pool, options.TokenSecret)
-	dependencies.AuthFactors = authFactors
-	dependencies.UserAuth = userService
-	dependencies.RecordAccess = recordaccess.NewService(pool)
-	dependencies.UserRegistrationEnabled = options.UserRegistrationEnabled
-	return dependencies, extensionMailer, auth, nil
+	deps.UserAuth = endpoints
+	deps.EmailActions = endpoints
+	deps.AuthCollections = endpoints
+	deps.AuthAdministration = endpoints
+	deps.AuthFactors = endpoints
+	deps.ServiceTokens = serviceauth.NewService(pool, options.TokenSecret)
+	deps.RecordAccess = recordaccess.NewService(pool)
+	deps.UserRegistrationEnabled = options.UserRegistrationEnabled
+	return auth, extensionMailer, nil
 }

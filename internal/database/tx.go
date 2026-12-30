@@ -91,28 +91,35 @@ func (p *Pool) InTx(ctx context.Context, options pgx.TxOptions, fn func(pgx.Tx) 
 func finishTransaction(ctx context.Context, tx pgx.Tx, fn func(pgx.Tx) error) (err error) {
 	committed := false
 	defer func() {
-		if !committed {
-			cleanupCtx, cancel := BoundedCleanupContext(ctx)
-			defer cancel()
-			if rollbackErr := tx.Rollback(cleanupCtx); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-				// A failed savepoint rollback must never leave partial writes
-				// available for a later outer commit.
-				closeCtx, closeCancel := BoundedCleanupContext(ctx)
-				defer closeCancel()
-				_ = tx.Conn().Close(closeCtx)
-				err = errors.Join(err, rollbackErr)
-			}
+		if committed {
+			return
+		}
+		if rollbackErr := rollbackTransaction(ctx, tx); rollbackErr != nil {
+			err = errors.Join(err, rollbackErr)
 		}
 	}()
-
 	if err := fn(tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
+	err = tx.Commit(ctx)
+	committed = err == nil
+	return err
+}
+
+// Cleanup runs after callback failures, failed commits and panics. Closing
+// the connection on a failed savepoint rollback prevents a later outer commit
+// from exposing partial writes. Give the close a fresh cleanup budget.
+func rollbackTransaction(ctx context.Context, tx pgx.Tx) error {
+	cleanupCtx, cancel := BoundedCleanupContext(ctx)
+	defer cancel()
+	err := tx.Rollback(cleanupCtx)
+	if err == nil || errors.Is(err, pgx.ErrTxClosed) {
+		return nil
 	}
-	committed = true
-	return nil
+	closeCtx, closeCancel := BoundedCleanupContext(ctx)
+	defer closeCancel()
+	_ = tx.Conn().Close(closeCtx)
+	return err
 }
 
 const cleanupTimeout = time.Second

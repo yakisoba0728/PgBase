@@ -19,7 +19,7 @@ Start with one application instance and one PostgreSQL database. Run additional 
 - **Identity and authorization:** administrator sessions, named user realms, OAuth, MFA, email OTP, service tokens and typed action rules, including supported relation paths.
 - **Files and events:** local or S3 storage, file authorization, image variants, realtime subscriptions and durable background work.
 - **Development:** TypeScript and Dart SDK source, an OpenAPI route manifest, trusted JavaScript extensions, custom routes, CLI tools and an opt-in SQL console.
-- **Administration:** an embedded Korean/English UI for schema, records, users, settings, logs, jobs and configured backup/restore facilities; self-update tooling and observability integrations.
+- **Administration** uses an embedded [Korean/English UI](ui/admin/BUILDING.md) built with [Stratum](https://github.com/yakisoba0728/Stratum) for schema, records, users, settings, logs, jobs and configured backups and restores. PgBase also provides self-update tooling and observability integrations.
 
 Availability depends on configuration. In particular, SQL console activation is opt-in and managed backups require configuration. SDK source availability does not imply publication to npm or pub.dev.
 

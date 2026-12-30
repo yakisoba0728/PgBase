@@ -63,13 +63,15 @@ Field types follow the wire format, not the PostgreSQL column type:
 | `relation` multiple | `string[]` / `List<String>` | An array of visible record IDs, possibly empty. |
 | `file` | not in the record body | read attachments through the files API |
 
-Most fields that are not `required` are `T | null` in a record. A `hidden` field is optional because only administrators receive it. Create inputs omit `autodate` and `file` fields. A field is optional on create when it is not required, has a default, or is a text field with an `autogeneratePattern`. A non-required field also accepts `null` on create to store no value, except `editor`, `geoPoint`, `jsonb` with `allowedValues`, multiple relations and single relations with a positive `minSelect`. Leave those fields out to avoid a 422 response. For text record IDs, supply `id` unless the collection generates one.
+Most fields that are not `required` are `T | null` in a record. A `hidden` field is optional because only administrators receive it. Create inputs omit `autodate` and `file` fields. A field is optional on create when it is not required, has a default, or is a text field with an `autogeneratePattern`. A non-required field also accepts `null` on create to store no value, except `editor`, `geoPoint`, multiple relations and single relations with a positive `minSelect`. Leave those fields out to avoid a 422 response. For text record IDs, supply `id` unless the collection generates one.
 
 In auth realm profiles, numbers are exact JSON numbers, unset attributes are absent, file fields are arrays of attachment IDs, and password attributes appear only in the input type. A single relation in a profile can return `null` under the same visibility rules as a record. Required relations still require an ID on creation.
 
 ## Record data
 
 Schema import and export move collection definitions only. To move the records of one collection, use the administrator records view. **Export** writes a JSON array of records with exact values: ids, `bigint` and `numeric` values are strings, and JSONB numbers keep every digit. **Import** reads that same file back into a collection. No full-database backup restore is needed.
+
+For an optional multi-select field (`jsonb` with `allowedValues`), importing an explicit `null` clears the selection to SQL NULL, even if the field has a default. Omitting the field uses the default on creation and preserves the current value on update. An array, including `[]`, must satisfy the field's selection limits.
 
 The importer accepts UTF-8, UTF-16LE and UTF-16BE. UTF-16 files must start with a byte order mark. The browser rejects undecodable bytes and checks the whole file before sending anything. Every row must be an object. UUIDs are compared in lowercase. Text IDs are case-sensitive and must satisfy the collection's length limits and naming rules. Supply an ID on every row if the collection cannot generate one. Duplicate IDs, unknown fields and incompatible value types are listed by row and field. The server checks custom ID patterns when it processes the batch.
 

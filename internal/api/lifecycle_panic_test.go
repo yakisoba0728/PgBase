@@ -135,3 +135,37 @@ func TestRequestLifecyclePairsServicePanicsThroughHandlers(t *testing.T) {
 		}
 	})
 }
+
+func TestMutationHookSnapshotDetachesLargeJSONNumbers(t *testing.T) {
+	result := recordops.MutationResult{Record: &recordops.Record{Data: map[string]any{
+		"number": json.Number("1e309"),
+		"nested": map[string]any{"label": "committed"},
+	}}}
+	snapshot := SnapshotMutationResults([]recordops.MutationResult{result})[0].Record.Data
+	if snapshot["number"] != json.Number("1e309") {
+		t.Fatalf("snapshot lost numeric value: %v", snapshot)
+	}
+	snapshot["nested"].(map[string]any)["label"] = "edited by hook"
+	if result.Record.Data["nested"].(map[string]any)["label"] != "committed" {
+		t.Fatal("after hook changed committed record data")
+	}
+	result.Record.Data["number"] = 42
+	if number := SnapshotMutationResult(result).Record.Data["number"]; number != float64(42) {
+		t.Fatalf("normal numeric hook value changed to %T", number)
+	}
+}
+
+func TestMutationHookSnapshotOnlyConvertsLosslessNumbers(t *testing.T) {
+	const integer = json.Number("9007199254740993")
+	const decimal = json.Number("0.123456789012345678901")
+	values := []any{integer, decimal, 42, 0.125}
+	result := recordops.MutationResult{Record: &recordops.Record{Data: map[string]any{"values": values}}}
+	snapshot := SnapshotMutationResult(result).Record.Data["values"].([]any)
+	if snapshot[0] != integer || snapshot[1] != decimal || snapshot[2] != float64(42) || snapshot[3] != 0.125 {
+		t.Fatalf("hook values changed: %#v", snapshot)
+	}
+	snapshot[0] = "edited"
+	if values[0] != integer {
+		t.Fatal("hook changed the original slice")
+	}
+}

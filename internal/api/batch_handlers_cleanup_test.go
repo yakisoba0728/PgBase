@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yakisoba0728/PgBase/internal/filestore"
 	"github.com/yakisoba0728/PgBase/internal/identity"
 )
@@ -43,7 +47,8 @@ func TestMultipartBatchRequestsUseStrictJSONValidation(t *testing.T) {
 			request := httptest.NewRequest("POST", "/api/v1/collections/batch", &body)
 			request.Header.Set("Content-Type", writer.FormDataContentType())
 
-			_, staged, err := (recordEndpoints{files: &blockingBatchCleanupFiles{}}).decodeBatch(request, identity.Subject{})
+			staged := namedStagedFiles{}
+			_, err = (recordEndpoints{files: &blockingBatchCleanupFiles{}}).decodeBatch(request, identity.Subject{}, staged)
 			if err == nil || len(staged) != 0 {
 				t.Fatalf("decodeBatch error=%v staged=%v", err, staged)
 			}
@@ -80,5 +85,82 @@ func TestBatchCleanupUsesFreshBoundedContextAfterRequestCancellation(t *testing.
 	case <-done:
 	case <-time.After(batchStagedCleanupTimeout + time.Second):
 		t.Fatal("cleanup did not return at its bounded deadline")
+	}
+}
+
+type trackingBatchFiles struct {
+	admissionFiles
+	actions []string
+}
+
+func (f *trackingBatchFiles) IsFileField(_ context.Context, _ uuid.UUID, field string) (bool, error) {
+	return field == "cover", nil
+}
+
+func (f *trackingBatchFiles) CompleteStaged(_ []filestore.StagedFile, _ error) {
+	f.actions = append(f.actions, "complete")
+}
+
+func (f *trackingBatchFiles) Cleanup(_ context.Context, _ []filestore.StagedFile) error {
+	f.actions = append(f.actions, "cleanup")
+	return nil
+}
+
+func TestMultipartBatchCleansUpStagedFilesOnEveryExit(t *testing.T) {
+	const valid = `{"operations":[{"operation":"create","collection":"open","input":{"cover":{"$file":"file0"}}}]}`
+	const unreferenced = `{"operations":[{"operation":"create","collection":"open","input":{}}]}`
+	for _, tc := range []struct {
+		name, input string
+		service     RecordService
+		status      int
+		actions     []string
+	}{
+		{"invalid binding", unreferenced, &hookBatchService{}, http.StatusBadRequest, []string{"cleanup"}},
+		{"service panic", valid, &panicLifecycleBatchService{}, http.StatusInternalServerError, []string{"cleanup"}},
+		{"committed", valid, &hookBatchService{}, http.StatusOK, []string{"complete", "cleanup"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := &trackingBatchFiles{}
+			d := recordTestDependencies(&fakeAdminAuth{authenticateAdmin: validSession().Administrator}, tc.service)
+			d.MaximumFileUploadBytes = 1024
+			d.Files = files
+			body, contentType := multipartBatchBodySized(t, tc.input, 0, 1, 8)
+			request := authenticatedRecordRequest(http.MethodPost, "/api/v1/collections/batch", body.String(), true)
+			request.Header.Set("Content-Type", contentType)
+			response := httptest.NewRecorder()
+			mustRouter(t, d).ServeHTTP(response, request)
+			if response.Code != tc.status || files.stages != 1 || !slices.Equal(files.actions, tc.actions) {
+				t.Fatalf("status=%d stages=%d actions=%v body=%s", response.Code, files.stages, files.actions, response.Body)
+			}
+		})
+	}
+}
+
+// Closing the supplied file simulates a backend that has staged a file
+// successfully but leaves the temporary spool unable to close cleanly.
+type closingBatchFiles struct{ trackingBatchFiles }
+
+func (f *closingBatchFiles) Stage(ctx context.Context, principal identity.Subject, upload filestore.Upload) (filestore.StagedFile, error) {
+	file, err := f.admissionFiles.Stage(ctx, principal, upload)
+	if err == nil {
+		err = upload.Body.(*os.File).Close()
+	}
+	return file, err
+}
+
+func TestMultipartBatchCleansUpAfterSpoolCloseFailure(t *testing.T) {
+	probe := newTempDirProbe(t)
+	files := &closingBatchFiles{}
+	service := &hookBatchService{}
+	d := recordTestDependencies(&fakeAdminAuth{authenticateAdmin: validSession().Administrator}, service)
+	d.Files = files
+	d.MaximumFileUploadBytes = 1024
+	body, contentType := multipartBatchBodySized(t, `{"operations":[{"operation":"create","collection":"open","input":{"cover":{"$file":"file0"}}}]}`, 0, 1, 8)
+	request := authenticatedRecordRequest(http.MethodPost, "/api/v1/collections/batch", body.String(), true)
+	request.Header.Set("Content-Type", contentType)
+	response := httptest.NewRecorder()
+	mustRouter(t, d).ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || service.calls != 0 || files.stages != 1 || !slices.Equal(files.actions, []string{"cleanup"}) || probe.left() != 0 {
+		t.Fatalf("status=%d calls=%d stages=%d actions=%v spools=%d", response.Code, service.calls, files.stages, files.actions, probe.left())
 	}
 }

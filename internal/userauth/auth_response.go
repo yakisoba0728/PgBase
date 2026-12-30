@@ -4,10 +4,47 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+// signInResult keeps a committed authentication outcome separate from a
+// transaction failure. In particular, an MFA challenge must be committed
+// before the caller receives it, and a failed commit must never leak a token.
+type signInResult struct {
+	session Session
+	authErr error
+}
+
+func (r signInResult) resolve(txErr error) (Session, error) {
+	if txErr != nil {
+		return Session{}, txErr
+	}
+	if r.authErr != nil {
+		return Session{}, r.authErr
+	}
+	return r.session, nil
+}
+
+// issueSignInTx runs after the caller validates and consumes the first factor
+// under its own row locks. Completing MFA itself bypasses this step.
+func (s *Service) issueSignInTx(ctx context.Context, tx pgx.Tx, user User, now time.Time) (signInResult, error) {
+	required, err := s.mfaRequiredTx(ctx, tx, user)
+	if err != nil {
+		return signInResult{}, err
+	}
+	if required {
+		challenge, err := s.insertMFAChallenge(ctx, tx, user.ID, now)
+		if err != nil {
+			return signInResult{}, err
+		}
+		return signInResult{authErr: challenge}, nil
+	}
+	issued, err := s.insertSession(ctx, tx, user, now)
+	return signInResult{session: issued}, err
+}
 
 func (s *Service) ResolveAuthCollection(ctx context.Context, nameOrID string) (AuthCollection, error) {
 	value := strings.TrimSpace(nameOrID)
@@ -33,40 +70,25 @@ func (s *Service) IssueAuthResponseSession(ctx context.Context, collectionID, us
 	if err != nil {
 		return Session{}, err
 	}
-	var issued Session
-	var authErr error
+	var result signInResult
 	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var user User
 		err := scanSessionUser(tx.QueryRow(ctx, `select `+sessionUserColumns+` from pgbase_meta.users u where id=$1 and auth_collection_id=$2 and active for update`, userID, collectionID), &user)
 		if errors.Is(err, pgx.ErrNoRows) {
-			authErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if required, err := s.mfaRequiredTx(ctx, tx, user); err != nil {
-			return err
-		} else if required {
-			challenge, err := s.insertMFAChallenge(ctx, tx, user.ID, now)
-			if err != nil {
-				return err
-			}
-			authErr = challenge
-			return nil
-		}
-		issued, err = s.insertSession(ctx, tx, user, now)
+		result, err = s.issueSignInTx(ctx, tx, user, now)
 		return err
 	})
+	issued, err := result.resolve(err)
 	if err != nil {
 		return Session{}, err
 	}
-	if authErr != nil {
-		return Session{}, authErr
-	}
-	if added, _ := s.recordAuthOrigin(ctx, issued.User.ID, origin, now); added {
-		s.sendAuthAlert(ctx, issued.User, "New sign-in origin: "+origin)
-	}
+	s.trackAuthOrigin(ctx, issued.User, origin, now)
 	return issued, nil
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yakisoba0728/PgBase/internal/database"
 )
 
@@ -235,16 +236,19 @@ func TestCompanionIndexMaintenanceRecoversFromAKilledConcurrentBuild(t *testing.
 		t.Fatal(err)
 	}
 
-	buildContext, killBuild := context.WithCancel(ctx)
+	buildContext, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
 	buildDone := make(chan error, 1)
 	go func() {
 		_, err := service.MaintainCompanionIndexes(buildContext)
 		buildDone <- err
 	}()
-	waitForInvalidCompanionIndex(t, pool, companion)
-	killBuild()
-	if err := <-buildDone; err == nil {
-		t.Fatal("killed companion index build reported success")
+	// Cancel the server statement while the blocker is still held. Closing
+	// the client alone can let the build complete as soon as we roll back.
+	cancelBlockedCompanionBuild(t, pool, companion, blocking.Conn().PgConn().PID())
+	var pgErr *pgconn.PgError
+	if err := <-buildDone; !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("expected PostgreSQL query cancellation, got %v", err)
 	}
 	if err := blocking.Rollback(ctx); err != nil {
 		t.Fatal(err)
@@ -273,21 +277,23 @@ func TestCompanionIndexMaintenanceRecoversFromAKilledConcurrentBuild(t *testing.
 	assertCompanionIndexShape(t, pool, companion)
 }
 
-func waitForInvalidCompanionIndex(t *testing.T, pool *database.Pool, companion IndexSpec) {
+func cancelBlockedCompanionBuild(t *testing.T, pool *database.Pool, companion IndexSpec, blockerPID uint32) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		var present bool
-		if err := pool.QueryRow(context.Background(), `select exists(
-			select 1 from pg_index as indexes
+		var canceled bool
+		if err := pool.QueryRow(t.Context(), `select coalesce((
+			select pg_cancel_backend(build.pid) from pg_index as indexes
 			join pg_class as index_tables on index_tables.oid = indexes.indexrelid
 			join pg_namespace as schemas on schemas.oid = index_tables.relnamespace
+			join pg_stat_progress_create_index as build on build.index_relid = indexes.indexrelid
 			where schemas.nspname = $1 and index_tables.relname = $2
-				and not indexes.indisvalid)`,
-			companion.Namespace, companion.Name).Scan(&present); err != nil {
+				and not indexes.indisvalid and build.datname = current_database()
+				and $3 = any(pg_blocking_pids(build.pid))), false)`,
+			companion.Namespace, companion.Name, blockerPID).Scan(&canceled); err != nil {
 			t.Fatal(err)
 		}
-		if present {
+		if canceled {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

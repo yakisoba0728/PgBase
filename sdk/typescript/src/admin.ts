@@ -1,4 +1,4 @@
-import { responseJSON } from "./response.js";
+import { errorDetails, responseJSON } from "./response.js";
 
 export type FieldType = "boolean" | "integer" | "bigint" | "numeric" | "text" | "timestamptz" | "uuid" | "jsonb" | "relation" | "file" | "editor" | "geoPoint" | "autodate" | "password";
 export type FieldOptions = {
@@ -318,9 +318,8 @@ export class PgBaseAdminClient {
     assertCurrent();
     if (!response.ok) {
       if (response.status === 401) { this.#csrf = ""; this.#generation++; }
-      const data = body as { error?: { code?: string; details?: Record<string, string[]>; requestId?: unknown } } | undefined;
-      const requestId = typeof data?.error?.requestId === "string" && data.error.requestId ? data.error.requestId : response.headers.get("X-Request-ID") ?? undefined;
-      throw new AdminAPIError(response.status, data?.error?.code ?? "request_failed", data?.error?.details, response.headers.get("Retry-After") ?? undefined, requestId);
+      const { code, details, requestId, retryAfter } = errorDetails(response, body);
+      throw new AdminAPIError(response.status, code, details, retryAfter, requestId);
     }
     return body as T;
   }

@@ -183,7 +183,7 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 		return err
 	}
 	return s.consumeEmailAction(ctx, "password_reset", rawToken, func(ctx context.Context, tx pgx.Tx, action emailAction) error {
-		policy, err := authPolicyTx(ctx, tx, action.collectionID)
+		policy, err := readAuthPolicy(ctx, tx, action.collectionID)
 		if err != nil || !passwordMatchesPolicy(newPassword, policy) {
 			return ErrValidation
 		}
@@ -254,16 +254,12 @@ func (s *Service) RequestEmailChange(ctx context.Context, userID uuid.UUID, curr
 		return err
 	}
 	shapeValid := validatePassword(currentPassword) == nil && lookupErr == nil && user.Active
-	verifyHash, verifyPassword := hash, currentPassword
-	if !shapeValid {
-		verifyHash, verifyPassword = dummyPasswordHash, dummyPassword
-	}
-	verifyErr := s.passwords.Verify(verifyHash, verifyPassword)
+	matches, err := s.verifyPasswordCandidate(hash, currentPassword, shapeValid)
 	release()
-	if verifyErr != nil && !isPasswordMismatch(verifyErr) {
-		return verifyErr
+	if err != nil {
+		return err
 	}
-	if !shapeValid || verifyErr != nil {
+	if !matches {
 		if err := s.recordFailures(ctx, buckets, now); err != nil {
 			return err
 		}
@@ -349,7 +345,7 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, rawToken string) error
 		}
 		// The account row is already locked, so the policy is read without a
 		// lock, keeping the policy-before-account lock order of policy updates.
-		policy, err := authPolicyTx(ctx, tx, action.collectionID)
+		policy, err := readAuthPolicy(ctx, tx, action.collectionID)
 		if err != nil {
 			return err
 		}

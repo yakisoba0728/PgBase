@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"slices"
@@ -84,8 +83,7 @@ func runMembership(ctx context.Context, args []string, env environment, streams 
 		return configurationError{err: errors.New("missing membership subcommand"), message: membershipUsage}
 	}
 	subcommand, rest := args[0], args[1:]
-	flags := flag.NewFlagSet("membership", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("membership")
 	jsonOutput := flags.Bool("json", false, "")
 	var witnesses []membership.FleetMember
 	flags.Func("witness", "", func(value string) error {
@@ -96,7 +94,7 @@ func runMembership(ctx context.Context, args []string, env environment, streams 
 		witnesses = append(witnesses, member)
 		return nil
 	})
-	if err := flags.Parse(rest); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, rest) {
 		return configurationError{err: errors.New("invalid membership usage"), message: membershipUsage}
 	}
 	var proven bool

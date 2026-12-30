@@ -73,8 +73,8 @@
 }
 
 /* While the button shows, the id ends short of it, with an ellipsis. */
-.grid tr:hover .id-cell .cell-text,
-.grid tr:focus-within .id-cell .cell-text {
+.pg-table tr:hover .id-cell .cell-text,
+.pg-table tr:focus-within .id-cell .cell-text {
   padding-right: calc(var(--control-xs) - var(--sp-6));
 }
 
@@ -105,8 +105,8 @@
   transition: opacity var(--dur), background var(--dur), color var(--dur);
 }
 
-.grid tr:hover .peek-btn,
-.grid tr:focus-within .peek-btn {
+.pg-table tr:hover .peek-btn,
+.pg-table tr:focus-within .peek-btn {
   opacity: 1;
 }
 
@@ -235,7 +235,8 @@
   min-width: 0;
 }
 
-.columns-list .checkbox span {
+.columns-list .checkbox .choice-label {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -273,12 +274,12 @@
 
 /* Detail pane extras. Positioned so visually hidden inputs (file pickers) stay inside the scrolled
    pane instead of stretching the document, which focus scrolling would then scroll. */
-.split-pane .pane-body,
+.splitview-pane .pane-body,
 .file-list li {
   position: relative;
 }
 
-progress.pane-progress {
+.progress.pane-progress {
   width: 120px;
 }
 

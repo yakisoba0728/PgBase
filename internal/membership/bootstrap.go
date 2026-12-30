@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/yakisoba0728/PgBase/internal/database"
 )
 
 // seededOffCapabilityPredicate is exactly the row migration 7 inserts. It is
@@ -102,25 +101,12 @@ func (s *Service) BootstrapFreshInstall(ctx context.Context) (bool, error) {
 	if err := s.ready(); err != nil {
 		return false, err
 	}
-	var bootstrapped bool
-	err := database.Retry(ctx, func() error {
-		bootstrapped = false
-		// Read Committed on purpose. The vacuity proof has to observe every
-		// record committed before this transaction's locks were granted, and a
-		// repeatable-read snapshot would have been pinned before them.
-		return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-			promoted, err := bootstrapFreshInstall(ctx, tx)
-			if err != nil {
-				return err
-			}
-			bootstrapped = promoted
-			return nil
-		})
-	}, nil)
-	if err != nil {
-		return false, err
-	}
-	return bootstrapped, nil
+	// Read Committed is essential here. The vacuity proof must observe records
+	// committed before the locks were granted, including those from a writer
+	// that was still active when the transaction began.
+	return runCommitted(ctx, s.pool.InTx, pgx.TxOptions{}, func(tx pgx.Tx) (bool, error) {
+		return bootstrapFreshInstall(ctx, tx)
+	})
 }
 
 func bootstrapFreshInstall(ctx context.Context, tx pgx.Tx) (bool, error) {

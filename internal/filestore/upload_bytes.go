@@ -30,3 +30,32 @@ func (s *Service) writeVerifiedUpload(ctx context.Context, file File, body io.Re
 	}
 	return s.validateStoredType(ctx, file)
 }
+
+type countingReader struct {
+	reader  io.Reader
+	maximum int64
+	count   int64
+	err     error
+	eof     bool
+}
+
+func (r *countingReader) Read(buffer []byte) (int, error) {
+	if r.count >= r.maximum+1 {
+		r.err = ErrTooLarge
+		return 0, r.err
+	}
+	remaining := r.maximum + 1 - r.count
+	if int64(len(buffer)) > remaining {
+		buffer = buffer[:remaining]
+	}
+	n, err := r.reader.Read(buffer)
+	r.count += int64(n)
+	if errors.Is(err, io.EOF) {
+		r.eof = true
+	}
+	if r.count > r.maximum {
+		r.err = ErrTooLarge
+		return n, r.err
+	}
+	return n, err
+}

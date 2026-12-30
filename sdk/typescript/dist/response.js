@@ -10,3 +10,15 @@ export async function responseJSON(response, invalid) {
         return invalid();
     }
 }
+/** The server may report the request ID in the error envelope or only in the header. */
+export function errorDetails(response, body) {
+    const error = body?.error;
+    return {
+        code: error?.code ?? "request_failed",
+        details: error?.details ?? {},
+        requestId: typeof error?.requestId === "string" && error.requestId
+            ? error.requestId
+            : response.headers.get("X-Request-ID") ?? undefined,
+        retryAfter: response.headers.get("Retry-After") ?? undefined,
+    };
+}

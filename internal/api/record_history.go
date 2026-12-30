@@ -27,14 +27,14 @@ func recordHistoryHandler(history RecordHistory) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values, err := neturl.ParseQuery(r.URL.RawQuery)
 		if err != nil || duplicateSingleton(values, "before", "limit") || hasUnexpectedQuery(values, "before", "limit") {
-			writeInvalidRecordRequest(w, r)
+			writeInvalidRequest(w, r)
 			return
 		}
 		var before int64
 		if raw := values.Get("before"); raw != "" {
 			before, err = strconv.ParseInt(raw, 10, 64)
 			if err != nil || before < 1 {
-				writeInvalidRecordRequest(w, r)
+				writeInvalidRequest(w, r)
 				return
 			}
 		}
@@ -42,7 +42,7 @@ func recordHistoryHandler(history RecordHistory) http.Handler {
 		if raw := values.Get("limit"); raw != "" {
 			limit, err = strconv.Atoi(raw)
 			if err != nil || limit < 1 || limit > recordops.MaximumHistoryLimit {
-				writeInvalidRecordRequest(w, r)
+				writeInvalidRequest(w, r)
 				return
 			}
 		}

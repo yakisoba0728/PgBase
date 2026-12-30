@@ -1,8 +1,10 @@
+import { Nav, Spinner } from "@yakihyuk0728/stratum-ui";
 import type { MouseEvent, ReactNode } from "react";
-import { Link, NavLink, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import type { RemixiconComponentType } from "@remixicon/react";
 
 export function NavGroup({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+  if (!action) return <Nav.Section label={title} role="navigation" aria-label={title}>{children}</Nav.Section>;
   return (
     <nav className="nav-group" aria-label={title}>
       <div className="nav-group-title">
@@ -25,19 +27,25 @@ interface NavItemProps {
   children: ReactNode;
 }
 
-/** The label doubles as the tooltip so the icon rail stays readable. */
+/** Keep the current marker on the collection while navigating its subviews. */
 export function NavItem({ to, icon: Icon, className, target, label, children }: NavItemProps) {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const onClick = (event: MouseEvent) => {
     if (!target || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     void navigate(target());
   };
   return (
-    <NavLink to={to} onClick={onClick} aria-label={label} className={className ? `nav-link ${className}` : "nav-link"} title={typeof children === "string" ? children : undefined}>
-      <Icon size={16} aria-hidden />
-      <span className="nav-label">{children}</span>
-    </NavLink>
+    <Nav.Item
+      href={to}
+      current={pathname === to || pathname.startsWith(to + "/")}
+      icon={<Icon size={16} aria-hidden />}
+      label={children}
+      aria-label={label}
+      className={className}
+      onClick={onClick}
+    />
   );
 }
 
@@ -60,7 +68,7 @@ export function RunningOperations({ label, items }: { label: string; items: Runn
       {items.map((item) => {
         const content = (
           <>
-            {item.attention ? <span className="dot" data-tone="warning" aria-hidden /> : <span className="loader" aria-hidden />}
+            {item.attention ? <span className="dot" data-tone="warning" aria-hidden /> : <Spinner size="sm" aria-hidden />}
             <span className="nav-label">{item.label}</span>
             {item.progress && <span className="nav-op-progress">{item.progress}</span>}
           </>

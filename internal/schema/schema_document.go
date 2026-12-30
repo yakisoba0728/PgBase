@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -75,24 +74,19 @@ func (s *Service) ExportSchema(ctx context.Context) (SchemaDocument, error) {
 	doc := SchemaDocument{Format: SchemaDocumentFormat}
 	err := s.pool.InTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		store := NewStore(tx)
-		version, err := store.SchemaVersion(ctx)
+		export, err := store.loadCatalogExport(ctx)
 		if err != nil {
 			return err
 		}
-		catalog, err := store.ReadCatalog(ctx, version)
-		if err != nil {
-			return err
-		}
-		names := make([]string, 0, len(catalog.Collections))
-		for name := range catalog.Collections {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			collection := catalog.Collections[name]
-			item, err := exportDocumentCollection(ctx, tx, catalog, collection)
+		for _, collection := range export.collections {
+			item, err := export.documentCollection(collection)
 			if err != nil {
 				return err
+			}
+			if !collection.IsView() || collection.IsSQLView() {
+				if err := store.readExportPolicy(ctx, collection.ID, &item); err != nil {
+					return err
+				}
 			}
 			doc.Collections = append(doc.Collections, item)
 		}
@@ -100,55 +94,6 @@ func (s *Service) ExportSchema(ctx context.Context) (SchemaDocument, error) {
 		return err
 	})
 	return doc, err
-}
-
-func exportDocumentCollection(ctx context.Context, tx pgx.Tx, catalog Catalog, c Collection) (SchemaDocumentCollection, error) {
-	item := SchemaDocumentCollection{Name: c.Name, CompatibilityName: c.CompatibilityName, Type: c.Type, System: c.System, ValidationMode: c.ValidationMode, Rules: json.RawMessage(`{"list":{"op":"owner"},"view":{"op":"owner"},"create":{"op":"owner"},"update":{"op":"owner"},"delete":{"op":"owner"}}`)}
-	if c.RecordID.Kind == RecordIDText {
-		policy := c.RecordID
-		item.RecordID = &policy
-	}
-	for _, field := range c.Fields {
-		system := field.System
-		input := FieldInput{Name: field.Name, Type: field.Type, Required: field.Required, Unique: field.Unique, Indexed: field.Indexed, Hidden: field.Hidden, Presentable: field.Presentable, Help: field.Help, System: &system, Default: append(json.RawMessage(nil), field.Default...), Options: cloneFieldOptionsPointer(field.Options)}
-		if field.Relation != nil {
-			target, ok := collectionByID(catalog, field.Relation.TargetCollectionID)
-			if !ok {
-				return item, ErrCatalogInvalid
-			}
-			input.Relation = &RelationInput{TargetCollection: target.Name, Cardinality: field.Relation.Cardinality, MinSelect: intPointer(field.Relation.MinSelect), MaxSelect: intPointer(field.Relation.MaxSelect), OnDelete: field.Relation.OnDelete}
-		}
-		item.Fields = append(item.Fields, input)
-	}
-	for _, index := range c.Indexes {
-		item.Indexes = append(item.Indexes, indexInputFromCatalog(index))
-	}
-	if c.View != nil {
-		item.View = &ViewInput{Source: c.View.Source, Projection: append([]string(nil), c.View.Projection...), Filter: cloneViewFilter(c.View.Filter), SQL: c.View.SQL}
-		for _, dependencyID := range c.View.Dependencies {
-			if dependency, ok := collectionByID(catalog, dependencyID); ok {
-				item.DependsOn = append(item.DependsOn, dependency.Name)
-			}
-		}
-		if c.View.SQL == "" && c.View.Source != "" {
-			item.DependsOn = append(item.DependsOn, c.View.Source)
-		}
-		sort.Strings(item.DependsOn)
-	}
-	if c.IsView() && !c.IsSQLView() {
-		return item, nil
-	}
-	if err := tx.QueryRow(ctx, `select coalesce((select enabled from pgbase_meta.collection_access where collection_id=$1),false)`, c.ID).Scan(&item.UserAccess); err != nil {
-		return item, err
-	}
-	var rules []byte
-	err := tx.QueryRow(ctx, `select rules from pgbase_meta.collection_rules where collection_id=$1`, c.ID).Scan(&rules)
-	if err == nil {
-		item.Rules = append(json.RawMessage(nil), rules...)
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return item, err
-	}
-	return item, nil
 }
 
 func cloneFieldOptionsPointer(options FieldOptions) *FieldOptions {
@@ -421,7 +366,7 @@ func sameImportedBase(current Collection, requested SchemaDocumentCollection, fi
 			return false
 		}
 		if old.Relation != nil {
-			target, ok := collectionByID(catalog, old.Relation.TargetCollectionID)
+			target, ok := catalog.CollectionByID(old.Relation.TargetCollectionID)
 			if !ok || input.Relation.TargetCollection != target.Name || input.Relation.Cardinality != old.Relation.Cardinality || pointerInt(input.Relation.MinSelect) != old.Relation.MinSelect || pointerInt(input.Relation.MaxSelect) != old.Relation.MaxSelect || input.Relation.OnDelete != old.Relation.OnDelete {
 				return false
 			}
@@ -487,20 +432,20 @@ func orderImportedViews(views []SchemaDocumentCollection) ([]SchemaDocumentColle
 }
 
 func importedFields(catalog Catalog, current Collection, fields []FieldInput) ([]FieldInput, error) {
-	ids := map[string]uuid.UUID{}
-	existing := map[string]Field{}
+	existing := make(map[string]Field, len(current.Fields))
 	for _, field := range current.Fields {
-		ids[field.Name] = field.ID
 		existing[field.Name] = field
 	}
 	result := cloneFieldInputs(fields)
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(result))
 	for i := range result {
-		if old, ok := existing[result[i].Name]; ok && old.Type != result[i].Type {
-			return nil, validation("fields."+result[i].Name+".type", "type_conflict")
-		}
-		if id := ids[result[i].Name]; id != uuid.Nil {
-			result[i].ID = &id
+		if old, ok := existing[result[i].Name]; ok {
+			if old.Type != result[i].Type {
+				return nil, validation("fields."+result[i].Name+".type", "type_conflict")
+			}
+			if id := old.ID; id != uuid.Nil {
+				result[i].ID = &id
+			}
 		}
 		seen[result[i].Name] = true
 	}
@@ -508,15 +453,9 @@ func importedFields(catalog Catalog, current Collection, fields []FieldInput) ([
 		if seen[field.Name] {
 			continue
 		}
-		id := field.ID
-		system := field.System
-		input := FieldInput{ID: &id, Name: field.Name, Type: field.Type, Required: field.Required, Unique: field.Unique, Indexed: field.Indexed, Hidden: field.Hidden, Presentable: field.Presentable, Help: field.Help, System: &system, Default: append(json.RawMessage(nil), field.Default...), Options: cloneFieldOptionsPointer(field.Options)}
-		if field.Relation != nil {
-			target, ok := collectionByID(catalog, field.Relation.TargetCollectionID)
-			if !ok {
-				return nil, ErrCatalogInvalid
-			}
-			input.Relation = &RelationInput{TargetCollection: target.Name, Cardinality: field.Relation.Cardinality, MinSelect: intPointer(field.Relation.MinSelect), MaxSelect: intPointer(field.Relation.MaxSelect), OnDelete: field.Relation.OnDelete}
+		input, err := existingFieldInput(catalog, field)
+		if err != nil {
+			return nil, err
 		}
 		result = append(result, input)
 	}

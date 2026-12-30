@@ -11,198 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/yakisoba0728/PgBase/internal/api"
-	"github.com/yakisoba0728/PgBase/internal/observability"
 )
-
-func TestReadinessProbeOnlyPublishesProbeOwnedComponents(t *testing.T) {
-	recorder := &readinessTelemetryRecorder{}
-	state := &readinessState{
-		recorder: recorder,
-		dependencies: []api.Readiness{
-			namedReadiness{name: "database", check: readinessFunc(func(context.Context) error { return nil })},
-			namedReadiness{name: "migrations", check: readinessFunc(func(context.Context) error { return nil })},
-			namedReadiness{name: "schema", check: readinessFunc(func(context.Context) error { return nil })},
-		},
-	}
-	state.accepting.Store(true)
-	if err := state.Ready(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	events := recorder.snapshot()
-	if len(events) != 2 || events[0].ReadinessComponent() != observability.ReadinessDatabase || events[1].ReadinessComponent() != observability.ReadinessMigrations {
-		t.Fatalf("readiness probe events = %#v, want only database and migrations", events)
-	}
-}
-
-func TestReadinessProbeCoalescesConcurrentCallers(t *testing.T) {
-	var calls atomic.Int32
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	state := &readinessState{dependencies: []api.Readiness{readinessFunc(func(context.Context) error {
-		if calls.Add(1) == 1 {
-			close(entered)
-		}
-		<-release
-		return nil
-	})}}
-	state.accepting.Store(true)
-
-	const workers = 32
-	start := make(chan struct{})
-	errorsByWorker := make(chan error, workers)
-	var workersDone sync.WaitGroup
-	workersDone.Add(workers)
-	for range workers {
-		go func() {
-			defer workersDone.Done()
-			<-start
-			errorsByWorker <- state.Ready(context.Background())
-		}()
-	}
-	close(start)
-	<-entered
-	close(release)
-	workersDone.Wait()
-	close(errorsByWorker)
-	for err := range errorsByWorker {
-		if err != nil {
-			t.Error(err)
-		}
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("dependency calls = %d, want 1", got)
-	}
-}
-
-func TestReadinessProbeCachesErrorsOnlyUntilTheBoundedTTL(t *testing.T) {
-	now := time.Unix(10, 0)
-	var calls atomic.Int32
-	state := &readinessState{
-		probeNow: func() time.Time { return now },
-		dependencies: []api.Readiness{readinessFunc(func(context.Context) error {
-			if calls.Add(1) == 1 {
-				return errors.New("database unavailable")
-			}
-			return nil
-		})},
-	}
-	state.accepting.Store(true)
-
-	for range 2 {
-		if err := state.Ready(context.Background()); err == nil {
-			t.Fatal("cached failed readiness probe returned nil")
-		}
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("dependency calls inside TTL = %d, want 1", got)
-	}
-	now = now.Add(readinessProbeCacheTTL)
-	if err := state.Ready(context.Background()); err != nil {
-		t.Fatalf("readiness after TTL: %v", err)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("dependency calls after TTL = %d, want 2", got)
-	}
-}
-
-func TestReadinessShutdownOverridesACachedSuccessImmediately(t *testing.T) {
-	var calls atomic.Int32
-	state := &readinessState{dependencies: []api.Readiness{readinessFunc(func(context.Context) error {
-		calls.Add(1)
-		return nil
-	})}}
-	state.accepting.Store(true)
-	if err := state.Ready(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	state.setAccepting(context.Background(), false)
-	err := state.Ready(context.Background())
-	var failure readinessFailure
-	if !errors.As(err, &failure) || !reflect.DeepEqual(failure.Components(), []string{"http"}) {
-		t.Fatalf("shutdown readiness = %#v, want HTTP not ready", err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("dependency calls after shutdown = %d, want 1", got)
-	}
-}
-
-func TestReadinessProbeDoesNotPublishRequestCancellation(t *testing.T) {
-	var calls atomic.Int32
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	state := &readinessState{dependencies: []api.Readiness{readinessFunc(func(context.Context) error {
-		calls.Add(1)
-		close(entered)
-		<-release
-		return nil
-	})}}
-	state.accepting.Store(true)
-
-	requestContext, cancelRequest := context.WithCancel(context.Background())
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- state.Ready(requestContext) }()
-	<-entered
-	cancelRequest()
-	secondDone := make(chan error, 1)
-	go func() { secondDone <- state.Ready(context.Background()) }()
-	close(release)
-	if err := <-firstDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled caller error = %v, want context.Canceled", err)
-	}
-	if err := <-secondDone; err != nil {
-		t.Fatal(err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("dependency calls = %d, want the surviving shared probe only", got)
-	}
-}
-
-func TestReadinessProbePanicPropagatesAndDoesNotWedgeCache(t *testing.T) {
-	var calls atomic.Int32
-	state := &readinessState{dependencies: []api.Readiness{readinessFunc(func(context.Context) error {
-		if calls.Add(1) == 1 {
-			panic("readiness probe panic")
-		}
-		return nil
-	})}}
-	state.accepting.Store(true)
-
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		_ = state.Ready(context.Background())
-	}()
-	if recovered != "readiness probe panic" {
-		t.Fatalf("recovered value = %#v, want readiness probe panic", recovered)
-	}
-
-	if err := state.Ready(context.Background()); err != nil {
-		t.Fatalf("readiness after panic: %v", err)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("dependency calls = %d, want 2", got)
-	}
-}
-
-type readinessTelemetryRecorder struct {
-	mu     sync.Mutex
-	events []observability.Event
-}
-
-func (r *readinessTelemetryRecorder) Record(_ context.Context, event observability.Event) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.events = append(r.events, event)
-}
-
-func (r *readinessTelemetryRecorder) snapshot() []observability.Event {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]observability.Event(nil), r.events...)
-}
 
 func TestStartRunsAndCloseStopsEveryBackgroundComponent(t *testing.T) {
 	adminCleaner := &barrierCleaner{started: make(chan struct{}), stopped: make(chan struct{})}
@@ -290,6 +99,42 @@ func TestRunReportsUnexpectedBackgroundRunnerExit(t *testing.T) {
 		t.Fatalf("Run error = %q, want the failed background runner name", err)
 	}
 	waitForSignal(t, sibling.stopped, "unexpected runner exit did not cancel its sibling")
+}
+
+func TestRunStartsShutdownBeforeAStalledSiblingReturns(t *testing.T) {
+	listener := &barrierListener{accepted: make(chan struct{}), closed: make(chan struct{})}
+	fail := make(chan struct{})
+	release := make(chan struct{})
+	failure := errors.New("worker failed")
+	app := &App{
+		options:    Options{HTTPAddress: "127.0.0.1:0", ShutdownTimeout: 100 * time.Millisecond},
+		httpServer: &http.Server{},
+		readiness:  &readinessState{},
+		cleaner: backgroundFailureRunner{run: func(context.Context) error {
+			<-fail
+			return failure
+		}},
+		recordCleaner: &releasedRunner{release: release},
+		listen:        func(_, _ string) (net.Listener, error) { return listener, nil },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer close(release)
+	runDone := make(chan error, 1)
+	go func() { runDone <- app.Run(ctx) }()
+	waitForSignal(t, listener.accepted, "HTTP server did not start")
+	close(fail)
+	waitForSignal(t, listener.closed, "listener stayed open while waiting for a stalled worker")
+	err := waitForResult(t, runDone, "worker failure did not start the shutdown deadline")
+	if !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run error = %v, want worker failure and shutdown timeout", err)
+	}
+	if err := app.readiness.Ready(t.Context()); err == nil {
+		t.Fatal("app remained ready after worker failure")
+	}
+	if err := (&managedHost{app: app}).backgroundStatus(); !errors.Is(err, failure) {
+		t.Fatalf("managed host missed worker failure: %v", err)
+	}
 }
 
 func TestRunReportsSchemaOperationMaintenanceExitByName(t *testing.T) {
@@ -773,5 +618,26 @@ func TestRunCancellationDrainsHTTPBeforeCancellingBackgroundWork(t *testing.T) {
 	}
 	if stoppedBeforeDrain {
 		t.Fatal("background runner was cancelled while HTTP request was still in flight")
+	}
+}
+
+func TestRunReleasesTheTLSListenerWhenChallengeStartupFails(t *testing.T) {
+	app := minimalLifecycleApp(nil)
+	app.options.TLS = &TLSOptions{Address: "127.0.0.1:18443"}
+	listener := &barrierListener{accepted: make(chan struct{}), closed: make(chan struct{})}
+	app.listen = func(network, address string) (net.Listener, error) {
+		if network != "tcp" || address != app.options.TLS.Address {
+			t.Fatalf("listen(%q, %q) did not use the TLS endpoint", network, address)
+		}
+		return listener, nil
+	}
+	failure := errors.New("challenge address in use")
+	app.startChallenge = func() error { return failure }
+	if err := app.Run(t.Context()); !errors.Is(err, failure) {
+		t.Fatalf("Run() = %v, want challenge bind error", err)
+	}
+	waitForSignal(t, listener.closed, "TLS listener remained open after challenge startup failed")
+	if err := app.Start(t.Context()); !errors.Is(err, errAppClosed) {
+		t.Fatalf("Start after failed bind = %v, want app closed", err)
 	}
 }

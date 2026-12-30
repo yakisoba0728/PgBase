@@ -2,9 +2,11 @@ package responseprojection
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"html"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -29,14 +31,28 @@ type projectionModifier struct {
 	max      int
 	ellipsis bool
 }
+
 type projectionField struct {
 	path     []string
 	modifier *projectionModifier
 }
 
+// Each path prefix is shared by all of its descendants. A node can be
+// selected directly and also have children, as in "profile,profile.name".
+type projectionNode struct {
+	children map[string]*projectionNode
+	modifier *projectionModifier
+	// A terminal's one-based position preserves the order of overlapping
+	// wildcard and literal modifiers. Zero marks a prefix only.
+	position int
+}
+
 // Projection is a compiled PocketBase-style response picker. It is schema
 // independent so all response surfaces can share it after visibility filtering.
-type Projection struct{ fields []projectionField }
+type Projection struct {
+	root  projectionNode
+	roots []string
+}
 
 // CompileProjection compiles comma-separated dot paths, wildcards and terminal
 // :excerpt(max, withEllipsis?) modifiers. Empty input is an identity projection.
@@ -48,19 +64,27 @@ func CompileProjection(requested string) (Projection, error) {
 	if err != nil || len(parts) > maximumProjectionFields {
 		return Projection{}, invalid(ErrInvalidField)
 	}
-	result := Projection{fields: make([]projectionField, 0, len(parts))}
-	seen := make(map[string]struct{}, len(parts))
-	for _, raw := range parts {
+	result := Projection{roots: make([]string, len(parts))}
+	for index, raw := range parts {
 		field, err := parseProjectionField(strings.TrimSpace(raw))
 		if err != nil {
 			return Projection{}, err
 		}
-		key := strings.Join(field.path, ".")
-		if _, ok := seen[key]; ok {
+		result.roots[index] = field.path[0]
+		node := &result.root
+		for _, segment := range field.path {
+			if node.children == nil {
+				node.children = make(map[string]*projectionNode)
+			}
+			if node.children[segment] == nil {
+				node.children[segment] = &projectionNode{}
+			}
+			node = node.children[segment]
+		}
+		if node.position != 0 {
 			return Projection{}, invalid(ErrDuplicateField)
 		}
-		seen[key] = struct{}{}
-		result.fields = append(result.fields, field)
+		node.position, node.modifier = index+1, field.modifier
 	}
 	return result, nil
 }
@@ -129,23 +153,25 @@ func parseProjectionField(raw string) (projectionField, error) {
 
 // Apply returns a caller-owned JSON-shaped projection. Missing paths are ignored.
 func (p Projection) Apply(value any) any {
-	if len(p.fields) == 0 {
+	if p.Empty() {
 		return value
 	}
-	return applyProjection(value, p.fields)
+	return projectionLevel{&p.root}.apply(value)
 }
 
-func (p Projection) Empty() bool { return len(p.fields) == 0 }
+func (p Projection) Empty() bool { return len(p.roots) == 0 }
 
 func (p Projection) RootFields() []string {
-	result := make([]string, len(p.fields))
-	for i := range p.fields {
-		result[i] = p.fields[i].path[0]
-	}
+	result := make([]string, len(p.roots))
+	copy(result, p.roots)
 	return result
 }
 
-func applyProjection(value any, fields []projectionField) any {
+// Several paths can reach the same child through wildcards. Keep only the
+// matching branches for this depth, and reuse them for all array elements.
+type projectionLevel []*projectionNode
+
+func (level projectionLevel) apply(value any) any {
 	switch current := value.(type) {
 	case json.RawMessage:
 		var decoded any
@@ -154,44 +180,19 @@ func applyProjection(value any, fields []projectionField) any {
 		if decoder.Decode(&decoded) != nil {
 			return nil
 		}
-		return applyProjection(decoded, fields)
+		return level.apply(decoded)
 	case map[string]any:
-		result := make(map[string]any)
-		for key, child := range current {
-			matches := projectionMatches(fields, key)
-			if len(matches) == 0 {
-				continue
-			}
-			terminal := false
-			var nested []projectionField
-			for _, match := range matches {
-				if len(match.path) == 1 {
-					terminal = true
-					child = applyProjectionModifier(child, match.modifier)
-				} else {
-					next := match
-					next.path = next.path[1:]
-					nested = append(nested, next)
-				}
-			}
-			if len(nested) != 0 {
-				child = applyProjection(child, nested)
-			} else if !terminal {
-				continue
-			}
-			result[key] = child
-		}
-		return result
+		return level.projectMap(current)
 	case []map[string]any:
 		result := make([]map[string]any, len(current))
 		for i := range current {
-			result[i], _ = applyProjection(current[i], fields).(map[string]any)
+			result[i] = level.projectMap(current[i])
 		}
 		return result
 	case []any:
 		result := make([]any, len(current))
 		for i := range current {
-			result[i] = applyProjection(current[i], fields)
+			result[i] = level.apply(current[i])
 		}
 		return result
 	default:
@@ -199,12 +200,36 @@ func applyProjection(value any, fields []projectionField) any {
 	}
 }
 
-func projectionMatches(fields []projectionField, key string) []projectionField {
-	result := make([]projectionField, 0, len(fields))
-	for _, field := range fields {
-		if field.path[0] == key || field.path[0] == "*" {
-			result = append(result, field)
+func (level projectionLevel) projectMap(current map[string]any) map[string]any {
+	result := make(map[string]any)
+	for key, child := range current {
+		// A literal and a wildcard cover the common case without allocating
+		// a full list of candidate paths for every record field.
+		var pair [2]*projectionNode
+		matches := projectionLevel(pair[:0])
+		for _, parent := range level {
+			if node := parent.children[key]; node != nil {
+				matches = append(matches, node)
+			}
+			if wildcard := parent.children["*"]; key != "*" && wildcard != nil {
+				matches = append(matches, wildcard)
+			}
 		}
+		if len(matches) == 0 {
+			continue
+		}
+		if len(matches) > 1 {
+			slices.SortFunc(matches, func(a, b *projectionNode) int { return cmp.Compare(a.position, b.position) })
+		}
+		nested := false
+		for _, node := range matches {
+			child = applyProjectionModifier(child, node.modifier)
+			nested = nested || len(node.children) != 0
+		}
+		if nested {
+			child = matches.apply(child)
+		}
+		result[key] = child
 	}
 	return result
 }

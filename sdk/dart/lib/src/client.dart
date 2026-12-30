@@ -15,6 +15,7 @@ import 'transport.dart';
 import 'types.dart';
 
 part 'auth_protocol.dart';
+part 'requests.dart';
 
 typedef OAuthUrlLauncher = FutureOr<void> Function(Uri url);
 
@@ -29,7 +30,7 @@ final class OAuthBrowserAdapter {
   final void Function()? close;
 }
 
-final class PgBaseClient {
+final class PgBaseClient with _AuthRequests {
   PgBaseClient(Uri baseUri, {http.Client? httpClient, AuthStore? auth})
     : transport = PgBaseTransport(baseUri, client: httpClient),
       auth = auth ?? AuthStore();
@@ -38,12 +39,25 @@ final class PgBaseClient {
   final AuthStore auth;
   RealtimeService? _realtime;
   RealtimeService get realtime => _realtime ??= RealtimeService(this);
-  final Map<String, CancellationToken> _requestControllers = {};
-  bool _autoCancellation = true;
+  late final _requests = _JsonRequests(this);
+
+  @override
+  PgBaseClient get _authClient => this;
+  @override
+  String get _authPath => '/api/v1/auth';
+
   Future<UserSession>? _pendingRefresh;
   Future<void>? _pendingLogout;
-  int? _refreshGeneration;
-  int? _refreshOrigin;
+  ({int generation, int origin})? _rotation;
+
+  // Token rotations remain part of the initial login. A new login or a
+  // logout invalidates work still waiting on an earlier refresh.
+  int get _sessionOrigin {
+    final rotation = _rotation;
+    return rotation != null && rotation.generation == auth.generation
+        ? rotation.origin
+        : auth.generation;
+  }
 
   void close() {
     unawaited(_realtime?.unsubscribe());
@@ -53,29 +67,25 @@ final class PgBaseClient {
   /// Cancel older reads with the same URL or requests with an explicit key.
   /// Enabled by default; mutations require an explicit key to participate.
   PgBaseClient autoCancellation(bool enabled) {
-    _autoCancellation = enabled;
+    _requests.autoCancellation = enabled;
     return this;
   }
 
   PgBaseClient cancelRequest(String requestKey) {
-    _requestControllers.remove(requestKey)?.cancel();
+    _requests.cancel(requestKey);
     return this;
   }
 
   PgBaseClient cancelAllRequests() {
-    for (final token in _requestControllers.values) {
-      token.cancel();
-    }
-    _requestControllers.clear();
+    _requests.cancelAll();
     return this;
   }
 
   AuthRealm realm(String name) => AuthRealm(this, name);
+
   /// [scope] `RecordScope.public` uses the anonymous routes without the bearer.
-  Records records(
-    String collection, {
-    RecordScope scope = RecordScope.user,
-  }) => Records(this, collection, scope: scope);
+  Records records(String collection, {RecordScope scope = RecordScope.user}) =>
+      Records(this, collection, scope: scope);
   Files files(String collection, String recordId) =>
       Files(this, collection, recordId);
 
@@ -160,53 +170,8 @@ final class PgBaseClient {
     scope: scope,
   );
 
-  Future<UserSession> register(
-    String email,
-    String password, {
-    String? fields,
-    JsonObject? profile,
-    CancellationToken? cancellation,
-  }) => _authenticate(
-    '/api/v1/auth/register',
-    email,
-    password,
-    cancellation: cancellation,
-    fields: fields,
-    profile: profile,
-  );
-  Future<UserSession> login(
-    String email,
-    String password, {
-    String? fields,
-    CancellationToken? cancellation,
-  }) => _authenticate(
-    '/api/v1/auth/login',
-    email,
-    password,
-    cancellation: cancellation,
-    fields: fields,
-    mfa: true,
-  );
-  Future<UserSession> session({
-    String? fields,
-    CancellationToken? cancellation,
-  }) async => _decodeSession(
-    await request(
-      'GET',
-      '/api/v1/auth/session',
-      query: {if (fields != null) 'fields': fields},
-      cancellation: cancellation,
-    ),
-  );
-
-  Future<void> logout({CancellationToken? cancellation}) =>
-      _logout('/api/v1/auth/logout', cancellation);
-
   Future<UserSession> _refresh(String path, CancellationToken? cancellation) {
-    final queuedGeneration = auth.generation;
-    final queuedOrigin = _refreshGeneration == queuedGeneration
-        ? _refreshOrigin
-        : queuedGeneration;
+    final origin = _sessionOrigin;
     final previous = _pendingRefresh;
     final logout = _pendingLogout;
     final operation = () async {
@@ -220,11 +185,7 @@ final class PgBaseClient {
           await previous;
         } catch (_) {}
       }
-      // Queued rotations may replace this session's token, but explicit auth
-      // changes must not let old work act on the replacement session.
-      if (queuedGeneration != auth.generation &&
-          (_refreshGeneration != auth.generation ||
-              _refreshOrigin != queuedOrigin)) {
+      if (origin != _sessionOrigin) {
         throw const PgBaseError(403, 'session_changed');
       }
       if (auth.token == null)
@@ -236,8 +197,7 @@ final class PgBaseClient {
           await request('POST', path, cancellation: cancellation),
         );
         scope.check();
-        if (_refreshGeneration != generation) _refreshOrigin = generation;
-        _refreshGeneration = generation + 1;
+        _rotation = (generation: generation + 1, origin: origin);
         await scope.adopt(session.token!, record: session.user);
         return session;
       });
@@ -255,20 +215,15 @@ final class PgBaseClient {
   }
 
   Future<void> _logout(String path, CancellationToken? cancellation) {
-    final generation = auth.generation;
     final refresh = _pendingRefresh;
-    final origin = _refreshGeneration == generation
-        ? _refreshOrigin
-        : generation;
+    final origin = _sessionOrigin;
     final operation = () async {
       if (refresh != null) {
         try {
           await refresh;
         } catch (_) {}
       }
-      if (generation != auth.generation &&
-          (_refreshGeneration != auth.generation || _refreshOrigin != origin))
-        return;
+      if (origin != _sessionOrigin) return;
       final current = auth.generation;
       try {
         await request('POST', path, cancellation: cancellation);
@@ -300,12 +255,7 @@ final class PgBaseClient {
     }),
     cancellation,
   );
-  Future<void> requestPasswordReset(
-    String email, {
-    CancellationToken? cancellation,
-  }) => _voidPost('/api/v1/auth/request-password-reset', {
-    'email': JsonString(email),
-  }, cancellation);
+
   Future<void> confirmPasswordReset(
     String token,
     String newPassword, {
@@ -344,35 +294,6 @@ final class PgBaseClient {
     cancellation,
   );
 
-  Future<JsonObject> requestOtp(
-    String email, {
-    String? fields,
-    CancellationToken? cancellation,
-  }) async {
-    final value = await request(
-      'POST',
-      '/api/v1/auth/otp/request',
-      body: JsonObject({'email': JsonString(email)}),
-      query: {if (fields != null) 'fields': fields},
-      cancellation: cancellation,
-    );
-    if (value is! JsonObject)
-      throw const PgBaseProtocolError('invalid_otp_response');
-    return value;
-  }
-
-  Future<UserSession> completeOtp(
-    String otpId,
-    String code, {
-    String? fields,
-    CancellationToken? cancellation,
-  }) => _completeSession(
-    '/api/v1/auth/otp/complete',
-    {'otpId': JsonString(otpId), 'code': JsonString(code)},
-    cancellation,
-    mfa: true,
-    fields: fields,
-  );
   Future<UserSession> completeMfa(
     String challengeToken,
     String code, {
@@ -422,71 +343,6 @@ final class PgBaseClient {
       'code': JsonString(code),
     }),
     cancellation: cancellation,
-  );
-
-  /// [requireCodeVerifier] makes completion demand the returned `codeVerifier`.
-  Future<JsonObject> oauthStart(
-    String provider,
-    String redirectUri, {
-    bool requireCodeVerifier = false,
-    CancellationToken? cancellation,
-  }) => _objectRequest(
-    'POST',
-    '/api/v1/auth/oauth/start',
-    JsonObject({
-      'provider': JsonString(provider),
-      'redirectUri': JsonString(redirectUri),
-      // Servers before the opt-in reject unknown keys, so send it only when set.
-      if (requireCodeVerifier) 'requireCodeVerifier': const JsonBool(true),
-    }),
-    cancellation,
-  );
-
-  /// Starts OAuth and lets the host open a browser popup, redirect, or deep link.
-  Future<JsonObject> oauthStartAndOpen(
-    String provider,
-    String redirectUri,
-    OAuthUrlLauncher open, {
-    bool requireCodeVerifier = false,
-    CancellationToken? cancellation,
-  }) => _oauthStartAndOpen(
-    () => oauthStart(
-      provider,
-      redirectUri,
-      requireCodeVerifier: requireCodeVerifier,
-      cancellation: cancellation,
-    ),
-    open,
-  );
-
-  /// Runs OAuth start, launch, callback validation, and completion in one
-  /// cancellable operation. The adapter owns platform popup/deep-link I/O.
-  Future<UserSession> oauthWithBrowser(
-    String provider,
-    String redirectUri,
-    OAuthBrowserAdapter adapter, {
-    CancellationToken? cancellation,
-    JsonObject? profile,
-    String? fields,
-  }) => _oauthWithBrowser(
-    () => oauthStart(
-      provider,
-      redirectUri,
-      requireCodeVerifier: true,
-      cancellation: cancellation,
-    ),
-    redirectUri,
-    adapter,
-    cancellation,
-    (state, code, codeVerifier) => oauthComplete(
-      provider,
-      state,
-      code,
-      codeVerifier: codeVerifier,
-      cancellation: cancellation,
-      profile: profile,
-      fields: fields,
-    ),
   );
 
   Future<JsonObject> oauthLink(
@@ -553,41 +409,6 @@ final class PgBaseClient {
     fields: fields,
   );
 
-  /// Parses a browser redirect or mobile deep link then completes OAuth.
-  Future<UserSession> oauthCompleteFromUri(
-    String provider,
-    Uri callback, {
-    String? codeVerifier,
-    String? fields,
-    JsonObject? profile,
-    CancellationToken? cancellation,
-  }) {
-    final error = callback.queryParameters['error'];
-    if (error != null) {
-      throw OAuthCallbackError(
-        error,
-        callback.queryParameters['error_description'],
-      );
-    }
-    final state = callback.queryParameters['state'];
-    final code = callback.queryParameters['code'];
-    if (state == null || state.isEmpty || code == null || code.isEmpty) {
-      throw const OAuthCallbackError(
-        'invalid_callback',
-        'The OAuth callback is missing state or code.',
-      );
-    }
-    return oauthComplete(
-      provider,
-      state,
-      code,
-      codeVerifier: codeVerifier,
-      fields: fields,
-      profile: profile,
-      cancellation: cancellation,
-    );
-  }
-
   Future<JsonValue> request(
     String method,
     String path, {
@@ -597,68 +418,17 @@ final class PgBaseClient {
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
-  }) async {
-    final scope = AuthScope(auth);
-    final effectiveCancellation = _requestCancellation(
-      method,
-      path,
-      query,
-      requestKey,
-      cancellation,
-      autoCancel,
-    );
-    try {
-      final response = await scope.run(
-        () => transport.json(
-          method,
-          path,
-          headers: _headersForPath(path, headers),
-          body: body,
-          query: query,
-          cancellation: effectiveCancellation.token,
-        ),
-      );
-      if (response.status < 200 || response.status >= 300)
-        throw pgBaseError(response);
-      if (response.status == 204 || response.bytes.isEmpty)
-        return const JsonNull();
-      try {
-        return decodeExactJson(response.bytes);
-      } on PgBaseProtocolError {
-        throw const PgBaseProtocolError('invalid_success_json');
-      }
-    } finally {
-      effectiveCancellation.dispose();
-    }
-  }
-
-  _RequestCancellation _requestCancellation(
-    String method,
-    String path,
-    Map<String, String>? query,
-    String? key,
-    CancellationToken? external,
-    bool autoCancel,
-  ) {
-    final read =
-        method.toUpperCase() == 'GET' || method.toUpperCase() == 'HEAD';
-    if (!_autoCancellation || !autoCancel || (key == null && !read)) {
-      return _RequestCancellation(external, () {});
-    }
-    final requestKey = key == null || key.isEmpty
-        ? '${method.toUpperCase()} ${transport.uri(path, query)}'
-        : key;
-    cancelRequest(requestKey);
-    final token = CancellationToken();
-    _requestControllers[requestKey] = token;
-    final detach = external?.onCancel(token.cancel);
-    return _RequestCancellation(token, () {
-      detach?.call();
-      if (identical(_requestControllers[requestKey], token)) {
-        _requestControllers.remove(requestKey);
-      }
-    });
-  }
+  }) => _requests.send(
+    method,
+    path,
+    _decodeSuccess,
+    body: body,
+    headers: headers,
+    query: query,
+    cancellation: cancellation,
+    requestKey: requestKey,
+    autoCancel: autoCancel,
+  );
 
   Future<RecordResult<JsonObject>> recordRequest(
     String method,
@@ -669,41 +439,17 @@ final class PgBaseClient {
     CancellationToken? cancellation,
     String? requestKey,
     bool autoCancel = true,
-  }) async {
-    final scope = AuthScope(auth);
-    final effective = _requestCancellation(
-      method,
-      path,
-      query,
-      requestKey,
-      cancellation,
-      autoCancel,
-    );
-    try {
-      final response = await scope.run(
-        () => transport.json(
-          method,
-          path,
-          headers: _headersForPath(path, headers),
-          body: body,
-          query: query,
-          cancellation: effective.token,
-        ),
-      );
-      if (response.status < 200 || response.status >= 300)
-        throw pgBaseError(response);
-      final decoded = decodeExactJson(response.bytes);
-      if (decoded is! JsonObject)
-        throw const PgBaseProtocolError('invalid_record_response');
-      return RecordResult(
-        record: decoded,
-        etag: response.etag,
-        enrichmentFailed: response.headers['pgbase-enrichment'] == 'failed',
-      );
-    } finally {
-      effective.dispose();
-    }
-  }
+  }) => _requests.send(
+    method,
+    path,
+    _decodeRecord,
+    body: body,
+    headers: headers,
+    query: query,
+    cancellation: cancellation,
+    requestKey: requestKey,
+    autoCancel: autoCancel,
+  );
 
   /// The `requests` part is sent before the file parts, as anonymous batches
   /// require.

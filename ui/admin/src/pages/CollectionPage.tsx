@@ -1,3 +1,4 @@
+import { collectionTabs, collectionURL, isRecordView } from "../app/collectionRoutes";
 import { Link, Navigate, useParams } from "react-router";
 import { RiAddLine, RiDatabase2Line, RiErrorWarningLine } from "@remixicon/react";
 import { RecordsActions, RecordsView } from "../collections/RecordsView";
@@ -13,8 +14,6 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { useT } from "../i18n";
 import { useCollectionVisit, useRecentCollections } from "../app/recent";
 
-const subTabs = ["schema", "rules", "api"] as const;
-
 /** /collections/:name/:tab? — Records by default. */
 export function CollectionPage() {
   const t = useT();
@@ -22,7 +21,7 @@ export function CollectionPage() {
   const query = useCollection(name);
   const { collection, data } = query;
   useCollectionVisit(collection ? collection.name : "", tab);
-  if (tab && !subTabs.includes(tab as (typeof subTabs)[number])) return <Navigate to={`/collections/${encodeURIComponent(name)}`} replace />;
+  if (tab && !isRecordView(tab)) return <Navigate to={collectionURL(name)} replace />;
   if (query.looking) return <PageSkeleton />;
   if (!collection) {
     return (
@@ -31,13 +30,8 @@ export function CollectionPage() {
       </Page>
     );
   }
-  const base = `/collections/${encodeURIComponent(collection.name)}`;
-  const tabs = [
-    { to: base, label: t("tab.records"), end: true },
-    { to: `${base}/schema`, label: t("tab.schema") },
-    { to: `${base}/rules`, label: t("tab.rules") },
-    { to: `${base}/api`, label: t("tab.api") },
-  ];
+  const base = collectionURL(collection.name);
+  const tabs = collectionTabs(t, collection.name);
   return (
     <Page title={collection.name} crumb={t(`collections.type.${collection.type ?? "base"}`)} tabs={tabs} actions={!tab && <RecordsActions collection={collection} />}>
       {tab === "schema" ? (
@@ -63,7 +57,7 @@ export function CollectionsIndexPage() {
   if (query.isPending) return <PageSkeleton />;
   // The most recently opened collection, else the first one.
   const first = recent[0] ? { name: recent[0] } : data?.[0];
-  if (first) return <Navigate to={`/collections/${encodeURIComponent(first.name)}`} replace />;
+  if (first) return <Navigate to={collectionURL(first.name)} replace />;
   return (
     <Page title={t("nav.collections")}>
       <QueryView query={query}>{() => <EmptyState icon={RiDatabase2Line} action={<Link className="btn btn-sm" to="/new-collection"><RiAddLine size={16} aria-hidden />{t("collections.new")}</Link>}>{t("collections.empty")}</EmptyState>}</QueryView>

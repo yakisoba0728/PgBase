@@ -76,17 +76,7 @@ func (s *Service) ListPinned(ctx context.Context, tx pgx.Tx, catalog schema.Cata
 // repeatable-read transaction. PostgreSQL aggregates the result without
 // materializing records, hydrating relations, or issuing page cursors.
 func (s *Service) Count(ctx context.Context, request ListRequest) (total int64, err error) {
-	if err := s.ready(); err != nil {
-		return 0, err
-	}
-	if !request.Principal.Valid() {
-		return 0, validation("principal", "invalid")
-	}
-	filterNode, err := parseListFilter(request)
-	if err != nil {
-		return 0, err
-	}
-	sortKeys, err := parseSort(request.Sort)
+	filterNode, sortKeys, err := s.parseListRequest(request)
 	if err != nil {
 		return 0, err
 	}
@@ -103,6 +93,23 @@ func (s *Service) Count(ctx context.Context, request ListRequest) (total int64, 
 		return err
 	}, request.Collection)
 	return total, err
+}
+
+// List, Count and offset pagination validate the same grammar before opening
+// a transaction. Compatibility flags are set by the caller before parsing.
+func (s *Service) parseListRequest(request ListRequest) (filterNode, []SortKey, error) {
+	if err := s.ready(); err != nil {
+		return nil, nil, err
+	}
+	if !request.Principal.Valid() {
+		return nil, nil, validation("principal", "invalid")
+	}
+	filter, err := parseListFilter(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys, err := parseSort(request.Sort)
+	return filter, keys, err
 }
 
 type catalogReader func(context.Context, func(pgx.Tx, schema.Catalog, schema.Collection) error, string) error
@@ -124,9 +131,7 @@ func (s *Service) inTxCatalog(ctx context.Context, operation func(pgx.Tx, schema
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if tx, ok, err := s.pool.BorrowedTransaction(ctx); err != nil {
-		return err
-	} else if ok {
+	run := func(tx pgx.Tx) error {
 		catalog, err := s.schemas.EnsureCurrent(ctx, tx)
 		if err != nil {
 			return err
@@ -137,18 +142,13 @@ func (s *Service) inTxCatalog(ctx context.Context, operation func(pgx.Tx, schema
 		}
 		return operation(tx, catalog, collection)
 	}
+	if tx, borrowed, err := s.pool.BorrowedTransaction(ctx); err != nil {
+		return err
+	} else if borrowed {
+		return run(tx)
+	}
 	return database.Retry(ctx, func() error {
-		return s.pool.InTx(ctx, database.ReadSnapshotOptions(), func(tx pgx.Tx) error {
-			catalog, err := s.schemas.EnsureCurrent(ctx, tx)
-			if err != nil {
-				return err
-			}
-			collection, ok := catalog.Collections[collectionName]
-			if !ok {
-				return ErrCollectionNotFound
-			}
-			return operation(tx, catalog, collection)
-		})
+		return s.pool.InTx(ctx, database.ReadSnapshotOptions(), run)
 	}, func(cause database.RetryCause, exhausted bool) {
 		s.record(ctx, observability.TransactionRetryEvent(cause, exhausted))
 		if s.logger == nil {
@@ -203,13 +203,14 @@ func recordQueryError(err error) error {
 		return nil
 	}
 	var scanError *RecordScanError
-	if errors.As(err, &scanError) && errors.Is(scanError.diagnosticCause(), pgx.ErrNoRows) {
+	if !errors.As(err, &scanError) {
+		return err
+	}
+	cause := scanError.diagnosticCause()
+	if errors.Is(cause, pgx.ErrNoRows) {
 		return ErrRecordNotFound
 	}
-	if errors.As(err, &scanError) {
-		return scanError.diagnosticCause()
-	}
-	return err
+	return cause
 }
 
 // NormalizeRecordError converts the deliberately opaque row-scan sentinel into

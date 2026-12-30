@@ -235,3 +235,24 @@ func publicFileResult(file filestore.File) extensionFileResult {
 	return extensionFileResult{ID: emptyUUID(file.ID), RecordID: emptyUUID(file.RecordID), Field: file.Field,
 		Filename: file.Filename, ContentType: file.ContentType, Size: file.Size, SHA256: hex.EncodeToString(file.SHA256[:])}
 }
+
+func (host *extensionHost) selectLocalFile(input json.RawMessage) (json.RawMessage, error) {
+	var request struct{ Path, Name string }
+	if err := decodeExtensionInput(input, &request); err != nil {
+		return nil, err
+	}
+	if request.Name == "" || len(request.Name) > 255 || host.bridge.hostPolicy == nil {
+		return nil, extensionError("invalid_local_serve", errors.New("invalid local serve request"))
+	}
+	path, err := host.bridge.hostPolicy.safePath(request.Path, false)
+	if err != nil {
+		return nil, extensionError("invalid_local_serve", err)
+	}
+	host.objectMu.Lock()
+	defer host.objectMu.Unlock()
+	if host.servedObject != nil {
+		return nil, extensionError("invalid_local_serve", errors.New("response already selected"))
+	}
+	host.servedObject = &extensionServedObject{name: request.Name, path: path}
+	return json.RawMessage(`{"served":true}`), nil
+}

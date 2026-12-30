@@ -1,3 +1,4 @@
+import { collectionURL, isRecordView } from "./collectionRoutes";
 import { useEffect } from "react";
 import { createStore, readStorage, writeStorage } from "./store";
 
@@ -7,7 +8,6 @@ import { createStore, readStorage, writeStorage } from "./store";
 const recentKey = "pgbase.recent";
 const tabsKey = "pgbase.collectionTabs";
 const maxRecent = 5;
-const collectionTabs = ["schema", "rules", "api"];
 
 function readJson<T>(key: string, fallback: T, valid: (value: unknown) => boolean): T {
   try {
@@ -44,7 +44,7 @@ export function useCollectionVisit(name: string, tab: string | undefined): void 
       writeStorage(recentKey, JSON.stringify(next));
       recent.set(next);
     }
-    const value = tab && collectionTabs.includes(tab) ? tab : "";
+    const value = isRecordView(tab) ? tab : "";
     if ((tabs[name] ?? "") !== value) {
       tabs = { ...tabs, [name]: value };
       if (!value) delete tabs[name];
@@ -56,7 +56,7 @@ export function useCollectionVisit(name: string, tab: string | undefined): void 
 /** Where opening a collection from the navigation or palette lands: the tab last used there. Deep links never pass through here. */
 export function collectionPath(name: string): string {
   const tab = tabs[name];
-  return `/collections/${encodeURIComponent(name)}${tab && collectionTabs.includes(tab) ? `/${tab}` : ""}`;
+  return collectionURL(name, isRecordView(tab) ? tab : undefined);
 }
 
 /** Sign-out: these name collections of the administrator who used this device. */

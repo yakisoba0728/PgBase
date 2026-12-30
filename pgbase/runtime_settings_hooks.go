@@ -2,12 +2,57 @@ package pgbase
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"time"
 
+	"github.com/yakisoba0728/PgBase/internal/adminauth"
+	"github.com/yakisoba0728/PgBase/internal/apiratelimit"
+	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/internal/runtimesettings"
 )
+
+// Apply the stored policy before serving, then follow the same controller
+// for local updates and changes made by other instances.
+func (app *App) configureRuntimeSettings(ctx context.Context, authService *adminauth.Service, metrics *observability.Metrics) (*apiratelimit.Service, error) {
+	key := app.options.RuntimeSettingsEncryptionKey
+	if len(key) == 0 {
+		key = app.options.TokenSecret
+	}
+	settings, err := runtimesettings.NewWithTrustedProxies(ctx, app.pool, key, app.options.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("initialize runtime settings: %w", err)
+	}
+	app.runtimeSettings = settings
+	app.requestLog = newRequestLog(app.pool, app.options, settings, metrics)
+	initial := settings.Get()
+	apiLimits := apiratelimit.New(app.pool, app.options.TokenSecret, initial)
+	settings.Subscribe(apiLimits.Set)
+	applyAdminRatePolicy := func(value runtimesettings.Settings) {
+		p := value.RateLimits.Admin
+		_ = authService.ConfigureRatePolicy(adminauth.RatePolicy{
+			AccountMaxFailures: p.AccountMaxFailures,
+			NetworkMaxFailures: p.NetworkMaxFailures,
+			Window:             time.Duration(p.WindowSeconds) * time.Second,
+			Block:              time.Duration(p.BlockSeconds) * time.Second,
+		})
+	}
+	applyAdminRatePolicy(initial)
+	settings.Subscribe(applyAdminRatePolicy)
+	// Request diagnostics intentionally never retain IP addresses or auth
+	// material. The persisted privacy switches remain a truthful declaration of
+	// that fixed redaction boundary while retention is applied live.
+	pruneLogs := func(runtimesettings.Settings) {
+		retentionCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// The request log warns about a failed cleanup itself.
+		_ = app.requestLog.PruneExpired(retentionCtx)
+	}
+	pruneLogs(initial)
+	settings.Subscribe(pruneLogs)
+	return apiLimits, nil
+}
 
 type runtimeSettingsRefresher struct {
 	settings       *runtimesettings.Controller

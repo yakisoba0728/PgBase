@@ -2,7 +2,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { Navigate, useLocation } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import type { SetupStatus } from "../api/system";
-import { ErrorState, Skeleton } from "../components/Feedback";
+import { BootSkeleton, ErrorState } from "../components/Feedback";
 import { useT } from "../i18n";
 import { isUnauthorized, sessionQuery, setupStatusQuery, takeBootSessionCheck } from "./queries";
 
@@ -37,7 +37,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
       return <Fragment key={session.data?.administrator.id}>{children}</Fragment>;
     case "loading":
       // The same place and shape as index.html's boot skeleton, which it replaces.
-      return <Skeleton variant="form" className="boot-skeleton" />;
+      return <BootSkeleton />;
     case "redirect":
       return <Navigate to={decision.to} replace state={{ from: location.pathname + location.search + location.hash }} />;
     case "error":

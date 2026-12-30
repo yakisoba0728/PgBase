@@ -128,3 +128,32 @@ func TestBatchHooksCannotExceedRequestLimit(t *testing.T) {
 		t.Fatalf("status=%d calls=%d after=%d body=%s", response.Code, service.calls, afterCalls, response.Body.String())
 	}
 }
+
+func TestMultipartHookBindingsFreezeMutableSlices(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*recordops.UpdateRequest)
+	}{
+		{"precondition", func(op *recordops.UpdateRequest) { op.IfMatch.Values[0] = `"new"` }},
+		{"attachment field", func(op *recordops.UpdateRequest) { op.SidecarFields[0] = "other" }},
+		{"attachment fingerprint", func(op *recordops.UpdateRequest) { op.SidecarContext[0]++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := &recordops.UpdateRequest{
+				Collection: "posts", PublicID: "p1", Input: map[string]json.RawMessage{},
+				IfMatch:       recordops.EntityTagSet{Present: true, Values: []string{`"old"`}},
+				SidecarFields: []string{"cover"}, SidecarContext: []byte{1},
+			}
+			operations := []recordops.BatchOperation{{Update: op}}
+			bindings := newBatchAttachmentBindings(operations)
+			op.Input["title"] = json.RawMessage(`"updated"`)
+			if !bindings.compatible(operations) {
+				t.Fatal("input edit changed the attachment binding")
+			}
+			tc.change(op)
+			if bindings.compatible(operations) {
+				t.Fatal("in-place change was not detected")
+			}
+		})
+	}
+}
