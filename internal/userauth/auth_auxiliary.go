@@ -44,11 +44,15 @@ func WithAuthOrigin(ctx context.Context, address string) context.Context {
 
 func (s *Service) recordIssuedAuthOrigin(ctx context.Context, session Session, now time.Time) {
 	address, _ := ctx.Value(authOriginContextKey{}).(string)
+	s.trackAuthOrigin(ctx, session.User, address, now)
+}
+
+func (s *Service) trackAuthOrigin(ctx context.Context, user User, address string, now time.Time) {
 	if address == "" {
 		return
 	}
-	if added, _ := s.recordAuthOrigin(ctx, session.User.ID, address, now); added {
-		s.sendAuthAlert(ctx, session.User, "New sign-in origin: "+address)
+	if added, _ := s.recordAuthOrigin(ctx, user.ID, address, now); added {
+		s.sendAuthAlert(ctx, user, "New sign-in origin: "+address)
 	}
 }
 
@@ -90,34 +94,23 @@ func (s *Service) AdminListAuthAuxiliary(ctx context.Context, administrator iden
 	}
 	return s.listAuthAuxiliary(ctx, collectionID, userID, kind)
 }
+
 func (s *Service) listAuthAuxiliary(ctx context.Context, collectionID, userID uuid.UUID, kind string) ([]AuthAuxiliaryRecord, error) {
-	var query string
-	switch kind {
-	case "externalAuths":
-		query = `select id,'externalAuth',provider,null::boolean,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,created_at from pgbase_meta.user_oauth_identities where auth_collection_id=$1 and user_id=$2`
-	case "mfas":
-		query = `select id,'mfa','',active,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,created_at from pgbase_meta.user_totp_factors f where user_id=$2 and exists(select 1 from pgbase_meta.users u where u.id=f.user_id and u.auth_collection_id=$1)`
-	case "otps":
-		query = `select id,'otp','',null::boolean,expires_at,consumed_at,null::timestamptz,null::timestamptz,created_at from pgbase_meta.user_email_otps where auth_collection_id=$1 and user_id=$2 order by created_at desc limit 100`
-	case "authOrigins":
-		query = `select id,'authOrigin','',null::boolean,null::timestamptz,null::timestamptz,first_seen_at,last_seen_at,first_seen_at from pgbase_meta.user_auth_origins o where user_id=$2 and exists(select 1 from pgbase_meta.users u where u.id=o.user_id and u.auth_collection_id=$1) order by last_seen_at desc`
-	default:
+	// A scoped list must never omit either predicate.
+	if collectionID == uuid.Nil || userID == uuid.Nil {
 		return nil, ErrValidation
 	}
-	rows, err := s.pool.Query(ctx, query, collectionID, userID)
+	query, args, err := s.authAuxiliarySQL(AuthAuxiliaryQuery{Kind: kind, CollectionID: collectionID, UserID: userID})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	result := []AuthAuxiliaryRecord{}
-	for rows.Next() {
-		var v AuthAuxiliaryRecord
-		if err := rows.Scan(&v.ID, &v.Type, &v.Provider, &v.Active, &v.ExpiresAt, &v.ConsumedAt, &v.FirstSeenAt, &v.LastSeenAt, &v.CreatedAt); err != nil {
-			return nil, err
-		}
-		result = append(result, v)
+	switch kind {
+	case "otps":
+		query += " order by x.created_at desc limit 100"
+	case "authOrigins":
+		query += " order by x.last_seen_at desc"
 	}
-	return result, rows.Err()
+	return s.queryAuthAuxiliary(ctx, query, args...)
 }
 
 func (s *Service) DeleteAuthAuxiliary(ctx context.Context, collectionID, userID uuid.UUID, kind string, id uuid.UUID) error {
@@ -145,68 +138,64 @@ func (s *Service) AdminQueryAuthAuxiliary(ctx context.Context, administrator ide
 	if administrator.Kind != identity.Administrator || administrator.ID == uuid.Nil {
 		return nil, ErrValidation
 	}
-	args := []any{}
-	where := []string{"true"}
-	add := func(sql string, value any) {
-		args = append(args, value)
-		where = append(where, sql+"$"+fmt.Sprint(len(args)))
+	query, args, err := s.authAuxiliarySQL(q)
+	if err != nil {
+		return nil, err
 	}
+	return s.queryAuthAuxiliary(ctx, query+" order by 9 desc limit 1000", args...)
+}
+
+// Each source projects exactly the public auxiliary fields in scan order.
+// Factors and origins belong to a collection through the owning user.
+func (s *Service) authAuxiliarySQL(q AuthAuxiliaryQuery) (string, []any, error) {
 	var query string
+	collection := "x.auth_collection_id"
 	switch q.Kind {
 	case "externalAuths":
-		query = `select x.id,'externalAuth',x.provider,null::boolean,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,x.created_at from pgbase_meta.user_oauth_identities x`
-		if q.CollectionID != uuid.Nil {
-			add("x.auth_collection_id=", q.CollectionID)
-		}
-		if q.UserID != uuid.Nil {
-			add("x.user_id=", q.UserID)
-		}
-		if q.ID != uuid.Nil {
-			add("x.id=", q.ID)
-		}
-		if q.Provider != "" {
-			add("x.provider=", q.Provider)
-		}
+		query = `select x.id,'externalAuth',x.provider,null::boolean,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,x.created_at
+			from pgbase_meta.user_oauth_identities x`
 	case "mfas":
-		query = `select f.id,'mfa','',f.active,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,f.created_at from pgbase_meta.user_totp_factors f join pgbase_meta.users u on u.id=f.user_id`
-		if q.CollectionID != uuid.Nil {
-			add("u.auth_collection_id=", q.CollectionID)
-		}
-		if q.UserID != uuid.Nil {
-			add("f.user_id=", q.UserID)
-		}
-		if q.ID != uuid.Nil {
-			add("f.id=", q.ID)
-		}
+		query = `select x.id,'mfa','',x.active,null::timestamptz,null::timestamptz,null::timestamptz,null::timestamptz,x.created_at
+			from pgbase_meta.user_totp_factors x join pgbase_meta.users u on u.id=x.user_id`
+		collection = "u.auth_collection_id"
 	case "otps":
-		query = `select o.id,'otp','',null::boolean,o.expires_at,o.consumed_at,null::timestamptz,null::timestamptz,o.created_at from pgbase_meta.user_email_otps o`
-		if q.CollectionID != uuid.Nil {
-			add("o.auth_collection_id=", q.CollectionID)
-		}
-		if q.UserID != uuid.Nil {
-			add("o.user_id=", q.UserID)
-		}
-		if q.ID != uuid.Nil {
-			add("o.id=", q.ID)
-		}
+		query = `select x.id,'otp','',null::boolean,x.expires_at,x.consumed_at,null::timestamptz,null::timestamptz,x.created_at
+			from pgbase_meta.user_email_otps x`
 	case "authOrigins":
-		query = `select o.id,'authOrigin','',null::boolean,null::timestamptz,null::timestamptz,o.first_seen_at,o.last_seen_at,o.first_seen_at from pgbase_meta.user_auth_origins o join pgbase_meta.users u on u.id=o.user_id`
-		if q.CollectionID != uuid.Nil {
-			add("u.auth_collection_id=", q.CollectionID)
-		}
-		if q.UserID != uuid.Nil {
-			add("o.user_id=", q.UserID)
-		}
-		if q.ID != uuid.Nil {
-			add("o.id=", q.ID)
-		}
-		if q.Fingerprint != "" {
-			add("o.fingerprint_hash=", s.subjectHash("auth-origin", "network", q.Fingerprint))
-		}
+		query = `select x.id,'authOrigin','',null::boolean,null::timestamptz,null::timestamptz,x.first_seen_at,x.last_seen_at,x.first_seen_at
+			from pgbase_meta.user_auth_origins x join pgbase_meta.users u on u.id=x.user_id`
+		collection = "u.auth_collection_id"
 	default:
-		return nil, ErrValidation
+		return "", nil, ErrValidation
 	}
-	query += " where " + strings.Join(where, " and ") + " order by 9 desc limit 1000"
+	var args []any
+	var where []string
+	add := func(column string, value any) {
+		args = append(args, value)
+		where = append(where, fmt.Sprintf("%s=$%d", column, len(args)))
+	}
+	if q.CollectionID != uuid.Nil {
+		add(collection, q.CollectionID)
+	}
+	if q.UserID != uuid.Nil {
+		add("x.user_id", q.UserID)
+	}
+	if q.ID != uuid.Nil {
+		add("x.id", q.ID)
+	}
+	if q.Kind == "externalAuths" && q.Provider != "" {
+		add("x.provider", q.Provider)
+	}
+	if q.Kind == "authOrigins" && q.Fingerprint != "" {
+		add("x.fingerprint_hash", s.subjectHash("auth-origin", "network", q.Fingerprint))
+	}
+	if len(where) != 0 {
+		query += " where " + strings.Join(where, " and ")
+	}
+	return query, args, nil
+}
+
+func (s *Service) queryAuthAuxiliary(ctx context.Context, query string, args ...any) ([]AuthAuxiliaryRecord, error) {
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -230,7 +219,6 @@ func (s *Service) AdminDeleteAuthAuxiliaryScope(ctx context.Context, administrat
 		return ErrValidation
 	}
 	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		var tag pgconn.CommandTag
 		var err error
 		switch q.Kind {
 		case "externalAuths":
@@ -252,25 +240,24 @@ func (s *Service) AdminDeleteAuthAuxiliaryScope(ctx context.Context, administrat
 			return err
 		case "mfas":
 			if expired {
-				tag, err = tx.Exec(ctx, `delete from pgbase_meta.user_mfa_challenges where expires_at<=CURRENT_TIMESTAMP or consumed_at is not null`)
+				_, err = tx.Exec(ctx, `delete from pgbase_meta.user_mfa_challenges where expires_at<=CURRENT_TIMESTAMP or consumed_at is not null`)
 			} else {
-				tag, err = tx.Exec(ctx, `delete from pgbase_meta.user_totp_factors f using pgbase_meta.users u where f.user_id=u.id and u.auth_collection_id=$1 and f.user_id=$2`, q.CollectionID, q.UserID)
+				_, err = tx.Exec(ctx, `delete from pgbase_meta.user_totp_factors f using pgbase_meta.users u where f.user_id=u.id and u.auth_collection_id=$1 and f.user_id=$2`, q.CollectionID, q.UserID)
 			}
 		case "otps":
 			if expired {
-				tag, err = tx.Exec(ctx, `delete from pgbase_meta.user_email_otps where expires_at<=CURRENT_TIMESTAMP or consumed_at is not null`)
+				_, err = tx.Exec(ctx, `delete from pgbase_meta.user_email_otps where expires_at<=CURRENT_TIMESTAMP or consumed_at is not null`)
 			} else {
-				tag, err = tx.Exec(ctx, `delete from pgbase_meta.user_email_otps where auth_collection_id=$1 and user_id=$2`, q.CollectionID, q.UserID)
+				_, err = tx.Exec(ctx, `delete from pgbase_meta.user_email_otps where auth_collection_id=$1 and user_id=$2`, q.CollectionID, q.UserID)
 			}
 		case "authOrigins":
 			if expired {
 				return ErrValidation
 			}
-			tag, err = tx.Exec(ctx, `delete from pgbase_meta.user_auth_origins o using pgbase_meta.users u where o.user_id=u.id and u.auth_collection_id=$1 and o.user_id=$2`, q.CollectionID, q.UserID)
+			_, err = tx.Exec(ctx, `delete from pgbase_meta.user_auth_origins o using pgbase_meta.users u where o.user_id=u.id and u.auth_collection_id=$1 and o.user_id=$2`, q.CollectionID, q.UserID)
 		default:
 			return ErrValidation
 		}
-		_ = tag
 		return err
 	})
 }

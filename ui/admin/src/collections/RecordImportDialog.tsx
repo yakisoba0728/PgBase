@@ -1,3 +1,4 @@
+import { recordListKey } from "./queries";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RiUploadLine } from "@remixicon/react";
@@ -198,7 +199,7 @@ function ImportPanel({ collection, loaded, running, onClose }: { collection: Col
   /** An ETag change remounts the editor. Only its own explicit reload can preserve unsaved edits. */
   const refresh = () => {
     void markStale(queryClient);
-    void queryClient.resetQueries({ queryKey: ["records", collection.name, "list"] });
+    void queryClient.resetQueries({ queryKey: recordListKey(collection.name) });
     void queryClient.invalidateQueries({
       queryKey: ["records", collection.name],
       predicate: (query) => query.queryKey[2] !== "list" && query.queryKey[2] !== "one",

@@ -136,12 +136,22 @@ describe("reading a records export", () => {
     expect(file.problems).toHaveLength(100);
   });
 
+  it("round-trips unset selections without restoring defaults or keeping a stale value", async () => {
+    const json = await exported(JSON.stringify([{ id: id1, tags: null }, { id: id2, tags: [] }]));
+    const file = readImportFile(json, products);
+    expect(file.problems).toEqual([]);
+    for (const mode of ["create", "upsert"] as const) {
+      const plan = planImport(file, products.name, mode, "test");
+      expect(plan.requests.map((request) => request.body.tags)).toEqual([null, []]);
+    }
+  });
+
   it("only allows null where the server does", () => {
     expect(valueFits(products.fields.find((item) => item.name === "parts")!, null)).toBe(false);
     expect(valueFits(products.fields.find((item) => item.name === "owner")!, null)).toBe(true);
     for (const item of [
       field("body", "editor"), field("location", "geoPoint"), field("title", "text", { required: true }),
-      field("tags", "jsonb", { options: { allowedValues: ["a"] } }),
+      field("tags", "jsonb", { required: true, options: { allowedValues: ["a"] } }),
       field("author", "relation", { relation: { ...relation("single"), minSelect: 1 } }),
     ]) expect(valueFits(item, null)).toBe(false);
     const required = field("data", "jsonb", { required: true });

@@ -2,11 +2,7 @@ package adminauth
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // AuthenticateSessionWithIPPrefixes is AuthenticateSession plus the
@@ -15,10 +11,9 @@ import (
 // exactly those IPPrefixes returns (canonical text); their order does not
 // affect addressAllowed.
 func (s *Store) AuthenticateSessionWithIPPrefixes(ctx context.Context, tokenHash []byte, now time.Time) (Administrator, time.Time, []string, error) {
-	var administrator Administrator
 	var expiresAt time.Time
 	var prefixes []string
-	err := s.db.QueryRow(ctx, `
+	row := s.db.QueryRow(ctx, `
 		with refreshed as (
 			update pgbase_meta.admin_sessions as sessions
 			set last_seen_at = $2
@@ -50,16 +45,12 @@ func (s *Store) AuthenticateSessionWithIPPrefixes(ctx context.Context, tokenHash
 		           where allowlist.administrator_id = authenticated.id
 		           order by family(allowlist.prefix), masklen(allowlist.prefix), allowlist.prefix
 		       )
-		from authenticated`, tokenHash, now).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active,
-		&administrator.CreatedAt, &administrator.UpdatedAt, &expiresAt, &prefixes)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, time.Time{}, nil, ErrInvalidCredentials
-	}
+		from authenticated`, tokenHash, now)
+	administrator, err := scanAdministrator(row, "authenticate administrator session", &expiresAt, &prefixes)
 	if err != nil {
-		return Administrator{}, time.Time{}, nil, fmt.Errorf("authenticate administrator session: %w", err)
+		return Administrator{}, time.Time{}, nil, err
 	}
-	return administratorUTC(administrator), expiresAt.UTC(), prefixes, nil
+	return administrator, expiresAt.UTC(), prefixes, nil
 }
 
 // AuthenticateFromAddress is Authenticate followed by AuthorizeIP for the
@@ -68,6 +59,17 @@ func (s *Store) AuthenticateSessionWithIPPrefixes(ctx context.Context, tokenHash
 // against the allowlist, and a rejected (or unresolvable) address yields
 // ErrIPRestricted, matching the separate AuthorizeIP call it replaces.
 func (s *Service) AuthenticateFromAddress(ctx context.Context, rawToken, address string, addressValid bool) (Principal, error) {
+	return s.authenticate(ctx, rawToken, &sessionAddress{value: address, valid: addressValid})
+}
+
+// A nil address requests token validation only. A supplied but unresolved
+// address is an admission failure even when the allowlist is empty.
+type sessionAddress struct {
+	value string
+	valid bool
+}
+
+func (s *Service) authenticate(ctx context.Context, rawToken string, address *sessionAddress) (Principal, error) {
 	if err := s.ready(); err != nil {
 		return Principal{}, err
 	}
@@ -81,11 +83,13 @@ func (s *Service) AuthenticateFromAddress(ctx context.Context, rawToken, address
 	if err != nil {
 		return Principal{}, err
 	}
-	if !addressValid {
-		return Principal{}, ErrIPRestricted
-	}
-	if err := addressAllowed(prefixes, address); err != nil {
-		return Principal{}, err
+	if address != nil {
+		if !address.valid {
+			return Principal{}, ErrIPRestricted
+		}
+		if err := addressAllowed(prefixes, address.value); err != nil {
+			return Principal{}, err
+		}
 	}
 	return Principal{
 		Administrator: administrator,

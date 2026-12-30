@@ -59,7 +59,7 @@ func (s *Service) prepareRegistrationProfile(ctx context.Context, tx pgx.Tx, use
 	if err := validateAuthRelationTargets(ctx, tx, user.ID, profile, fields); err != nil {
 		return nil, nil, err
 	}
-	policy, err := authPolicyTx(ctx, tx, user.AuthCollectionID)
+	policy, err := readAuthPolicy(ctx, tx, user.AuthCollectionID)
 	if err == nil {
 		err = validateAuthIdentityUnique(ctx, tx, user.AuthCollectionID, user.ID, profile, user.Email, policy.IdentityFields)
 	}

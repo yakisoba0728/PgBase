@@ -153,14 +153,20 @@ func TestMigrationSnapshotIndexPreservesLogicalDefinition(t *testing.T) {
 		Keys:  []IndexKeyInput{{Expression: "lower(title)", Collation: "C", Order: "DESC"}},
 		Where: "score > 0",
 	}
-	got := migrationSnapshotIndex(index)
+	collection := Collection{Name: "items", Indexes: []Index{index, {Name: "ordinary", Fields: []string{"title"}}}}
+	item, err := (catalogExport{}).documentCollection(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexes := migrationSnapshotCollection(collection, item).Indexes
+	got := indexes[0]
 	if !reflect.DeepEqual(got.Keys, index.Keys) || got.Where != index.Where || len(got.Fields) != 0 || !got.Unique {
 		t.Fatalf("migration snapshot index lost logical definition: %+v", got)
 	}
 	got.Keys[0].Expression = "changed"
-	ordinary := migrationSnapshotIndex(Index{Name: "ordinary", Fields: []string{"title"}})
+	ordinary := indexes[1]
 	ordinary.Fields[0] = "changed"
-	if index.Fields[0] != "title" || index.Keys[0].Expression != "lower(title)" {
+	if collection.Indexes[1].Fields[0] != "title" || index.Fields[0] != "title" || index.Keys[0].Expression != "lower(title)" {
 		t.Fatal("migration snapshot index aliases catalog slices")
 	}
 }

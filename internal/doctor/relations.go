@@ -189,15 +189,3 @@ func classifyRelations(catalog []catalogRow, bindings []relationBinding, report 
 	}
 	return checks
 }
-
-// appendUniqueFinding keeps one code out of the report more than once. Finding
-// codes name no collection, field or object, so a second copy tells an operator
-// nothing and only grows the payload a badly drifted database produces.
-func appendUniqueFinding(report *Report, code, message string) {
-	for _, existing := range report.Findings {
-		if existing.Code == code {
-			return
-		}
-	}
-	report.Findings = append(report.Findings, finding(code, message))
-}

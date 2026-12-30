@@ -1,7 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { expect, it, vi } from "vitest";
-import { ExtensionScreenPage, registerScreen } from "./extensions";
+import { ExtensionScreenPage } from "./extensions";
+import { registerScreen } from "./extensionRegistry";
 
 it("shows a retryable error when an extension screen fails to mount", () => {
   vi.spyOn(console, "error").mockImplementation(() => {});

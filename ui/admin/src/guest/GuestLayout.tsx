@@ -1,3 +1,4 @@
+import { Card } from "@yakihyuk0728/stratum-ui";
 import type { ReactNode } from "react";
 import { ApiError } from "../api/http";
 import { LanguageMenu, ThemeMenu } from "../app/menus";
@@ -12,12 +13,12 @@ import { useT } from "../i18n";
  */
 export function GuestLayout({ title, lead, children }: { title: string; lead?: string; children: ReactNode }) {
   return (
-    <div className="guest">
-      <main className="guest-column">
+    <main className="guest">
+      <Card variant="elevated" className="guest-column">
         <header className="guest-head">
-          <div className="guest-brand wordmark">
-            <BrandMark />
-            <span><b>Pg</b>Base</span>
+          <div className="guest-brand nav-brand">
+            <span className="nav-mark" aria-hidden><BrandMark /></span>
+            <span>PgBase</span>
           </div>
           <LanguageMenu />
           <ThemeMenu />
@@ -28,9 +29,9 @@ export function GuestLayout({ title, lead, children }: { title: string; lead?: s
           {lead && <p className="guest-lead">{lead}</p>}
         </div>
         {children}
-      </main>
+      </Card>
       <p className="guest-host mono">{window.location.host}</p>
-    </div>
+    </main>
   );
 }
 

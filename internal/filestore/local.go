@@ -7,12 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 
 	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
-
-var objectKeyPattern = regexp.MustCompile(`^(?:(?:objects|thumbnails)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|extensions/[0-9a-f]{64}/[0-9a-f]{64}(?:/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)$`)
 
 type LocalStore struct{ root string }
 
@@ -31,7 +28,7 @@ func NewLocalStore(root string) (*LocalStore, error) {
 }
 
 func (s *LocalStore) path(key string) (string, error) {
-	if s == nil || !objectKeyPattern.MatchString(key) {
+	if s == nil || !storedObjectKey.MatchString(key) {
 		return "", ErrInvalid
 	}
 	return filepath.Join(s.root, filepath.FromSlash(key)), nil
@@ -48,38 +45,45 @@ func (s *LocalStore) Put(ctx context.Context, key string, source io.Reader) erro
 	if err := durablefile.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create object directory: %w", err)
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
-	if err != nil {
+	return durablefile.WithSyncedTemp(filepath.Dir(path), ".upload-*", func(temporary *os.File) error {
+		if err := temporary.Chmod(0o600); err != nil {
+			return err
+		}
+		if _, err := io.Copy(temporary, durablefile.ContextReader(ctx, source)); err != nil {
+			return fmt.Errorf("write object: %w", err)
+		}
+		return nil
+	}, func(temporary string) error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("write object: %w", err)
+		}
+		if err := durablefile.Rename(temporary, path); err != nil {
+			return fmt.Errorf("publish object: %w", err)
+		}
+		return nil
+	}, objectWriteError)
+}
+
+func objectWriteError(stage string, err error) error {
+	switch stage {
+	case "create":
 		return fmt.Errorf("create temporary object: %w", err)
-	}
-	temporaryPath := temporary.Name()
-	defer func() { _ = os.Remove(temporaryPath) }()
-	if err := temporary.Chmod(0o600); err != nil {
-		_ = temporary.Close()
+	case "sync", "close":
+		return fmt.Errorf("%s object: %w", stage, err)
+	default:
 		return err
 	}
-	_, copyErr := io.Copy(temporary, &contextReader{ctx: ctx, reader: source})
-	if copyErr == nil {
-		copyErr = ctx.Err()
-	}
-	syncErr := temporary.Sync()
-	closeErr := temporary.Close()
-	if copyErr != nil {
-		return fmt.Errorf("write object: %w", copyErr)
-	}
-	if syncErr != nil {
-		return fmt.Errorf("sync object: %w", syncErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close object: %w", closeErr)
-	}
-	if err := durablefile.Rename(temporaryPath, path); err != nil {
-		return fmt.Errorf("publish object: %w", err)
-	}
-	return nil
 }
 
 func (s *LocalStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	file, err := s.openFile(ctx, key, "open object")
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+func (s *LocalStore) openFile(ctx context.Context, key, operation string) (*os.File, error) {
 	path, err := s.path(key)
 	if err != nil {
 		return nil, err
@@ -92,25 +96,15 @@ func (s *LocalStore) Open(ctx context.Context, key string) (io.ReadCloser, error
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open object: %w", err)
+		return nil, fmt.Errorf("%s: %w", operation, err)
 	}
 	return file, nil
 }
 
 func (s *LocalStore) OpenRange(ctx context.Context, key string, requested ByteRange) (RangeRead, error) {
-	path, err := s.path(key)
+	file, err := s.openFile(ctx, key, "open object range")
 	if err != nil {
 		return RangeRead{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return RangeRead{}, err
-	}
-	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return RangeRead{}, ErrNotFound
-	}
-	if err != nil {
-		return RangeRead{}, fmt.Errorf("open object range: %w", err)
 	}
 	info, err := file.Stat()
 	if err != nil {
@@ -146,16 +140,4 @@ func (s *LocalStore) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("delete object: %w", err)
 	}
 	return nil
-}
-
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r *contextReader) Read(buffer []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(buffer)
 }

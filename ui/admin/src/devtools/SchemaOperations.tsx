@@ -1,3 +1,4 @@
+import { Badge, Spinner } from "@yakihyuk0728/stratum-ui";
 import type { ReactNode } from "react";
 import { windowOpen, windowShifted } from "../app/queries";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -19,15 +20,15 @@ import { useSearchState } from "../app/search";
 import { schemaOperationQuery, schemaOperationsQuery } from "./queries";
 import "../styles/devtools.css";
 
-const tone: Record<OperationStatus, string | undefined> = { running: "accent", unknown: "warning", failed: "danger", committed: undefined };
+const tone = { running: "accent", unknown: "warning", failed: "danger", committed: undefined } as const satisfies Record<OperationStatus, string | undefined>;
 
-function StatusChip({ status }: { status: OperationStatus }) {
+function StatusBadge({ status }: { status: OperationStatus }) {
   const t = useT();
   return (
-    <span className="chip" data-tone={tone[status]}>
-      {(status === "running" || status === "unknown") && <span className="loader" aria-hidden />}
+    <Badge tone={tone[status]}>
+      {(status === "running" || status === "unknown") && <Spinner size="sm" aria-hidden />}
       {t(`devtools.ops.status.${status}`)}
-    </span>
+    </Badge>
   );
 }
 
@@ -90,7 +91,7 @@ export function SchemaOperations() {
                       <td className="mono cell-time">{time(item.createdAt)}</td>
                       <td>{t(`devtools.ops.kind.${item.operation}`)}</td>
                       <td><Target id={item.collectionId} catalog={catalog} /></td>
-                      <td><StatusChip status={item.status} /></td>
+                      <td><StatusBadge status={item.status} /></td>
                       <td className="num">{item.committedVersion === undefined ? item.baseVersion : `${item.baseVersion} → ${item.committedVersion}`}</td>
                     </Row>
                   ))}
@@ -118,7 +119,7 @@ function OperationDetail({ id, catalog, onClose }: { id: string; catalog: Collec
     ? [
         [t("devtools.ops.kind"), t(`devtools.ops.kind.${receipt.operation}`)],
         [t("devtools.ops.target"), <span className="mono">{catalog?.find((collection) => collection.id === receipt.collectionId)?.name ?? receipt.collectionId}</span>],
-        [t("ops.logs.status"), <StatusChip status={receipt.status} />],
+        [t("ops.logs.status"), <StatusBadge status={receipt.status} />],
         [t("devtools.ops.failure"), receipt.failureCode ? <span className="txt-danger">{t(`devtools.ops.failure.${receipt.failureCode}`)} <span className="mono">({receipt.failureCode})</span></span> : null],
         [t("devtools.ops.baseVersion"), <span className="mono">{receipt.baseVersion}</span>],
         [t("devtools.ops.committedVersion"), receipt.committedVersion === undefined ? null : <span className="mono">{receipt.committedVersion}</span>],

@@ -97,7 +97,7 @@ func filterRelationValues(ctx context.Context, tx pgx.Tx, catalog schema.Catalog
 		}
 	}
 	for targetID, ids := range all {
-		target, ok := catalogCollectionByID(catalog, targetID)
+		target, ok := catalog.CollectionByID(targetID)
 		if !ok {
 			return schema.ErrConflict
 		}

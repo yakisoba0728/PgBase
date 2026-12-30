@@ -2,14 +2,15 @@ package sqlconsole
 
 import (
 	"bytes"
-	"github.com/jackc/pgx/v5/pgtype"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestPostgresSpecialDecimalResultsRemainTaggedText(t *testing.T) {
 	for _, oid := range []uint32{pgtype.NumericOID, pgtype.Float4OID, pgtype.Float8OID} {
 		for _, value := range []string{"NaN", "Infinity", "-Infinity"} {
-			cell, err := resultCell(pgtype.NewMap(), oid, []byte(value))
+			cell, err := resultCell(resultCellKind(oid), []byte(value))
 			if err != nil {
 				t.Fatal(err)
 			}

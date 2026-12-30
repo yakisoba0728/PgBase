@@ -1,53 +1,38 @@
-import { useRef, type KeyboardEvent, type MouseEvent, type SyntheticEvent } from "react";
-import { Link, useHref } from "react-router";
-import { RiPuzzle2Line, RiSearchLine, RiSidebarFoldLine, RiSidebarUnfoldLine } from "@remixicon/react";
-import { keyLabel } from "./keys";
+import { Nav } from "@yakihyuk0728/stratum-ui";
+import type { SyntheticEvent } from "react";
+import { useHref } from "react-router";
+import { RiPuzzle2Line, RiSearchLine } from "@remixicon/react";
 import { CollectionNav } from "../collections/CollectionNav";
 import { BrandMark } from "../components/BrandMark";
-import { IconButton } from "../components/Button";
 import { NavGroup, NavItem } from "../components/Nav";
-import { useTabIndicator } from "../components/Tabs";
 import { useT } from "../i18n";
-import { useExtensionScreens } from "./extensions";
+import { useExtensionScreens } from "./extensionRegistry";
+import { keyLabel } from "./keys";
 import { AccountMenu, LanguageMenu, ThemeMenu } from "./menus";
 import { navGroups } from "./navigation";
-import { RunningFeed } from "./RunningFeed";
 import { navTarget, warmPath } from "./prefetch";
-import { setDrawer, setPalette, toggleRail, useRail } from "./shell";
+import { RunningFeed } from "./RunningFeed";
+import { setPalette } from "./shell";
 
-/** The single navigation column: wordmark, Data / Auth / Operations / System, then account controls. */
-export function AppNav() {
+export function AppNav({ rail }: { rail: boolean }) {
   const t = useT();
-  const rail = useRail();
   const screens = useExtensionScreens();
-  // In the drawer, following a link closes it.
-  const onClick = (event: MouseEvent) => {
-    if ((event.target as HTMLElement).closest("a")) setDrawer(false);
-  };
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Escape") setDrawer(false);
-  };
-  // A link about to be followed starts loading its screen and first list, so the visit rarely waits on either.
   const base = useHref("/").replace(/\/$/, "");
+  // Start the screen and its first list together on keyboard or pointer intent.
   const warm = (event: SyntheticEvent) => {
     const link = (event.target as HTMLElement).closest("a");
     if (link?.pathname.startsWith(base)) warmPath(navTarget(link.pathname.slice(base.length)), link.search);
   };
-  // The current item's highlight glides between items (layout.css).
-  const scroll = useRef<HTMLDivElement>(null);
-  useTabIndicator(scroll, true, "y");
+  const shortcut = keyLabel("mod+k").join("");
   return (
-    <aside className="nav" aria-label={t("nav.main")} onClick={onClick} onKeyDown={onKeyDown} onPointerOver={warm} onFocus={warm}>
-      <div className="nav-top">
-        <Link to="/" className="wordmark">
-          <BrandMark />
-          <span><b>Pg</b>Base</span>
-        </Link>
-        <IconButton className="nav-search" label={`${t("palette.open")} (${keyLabel("mod+k").join("")})`} icon={RiSearchLine} onClick={() => setPalette(true)} />
-        <IconButton className="nav-collapse" label={rail ? t("nav.expand") : t("nav.collapse")} icon={rail ? RiSidebarUnfoldLine : RiSidebarFoldLine} onClick={toggleRail} />
+    <Nav aria-label={t("nav.main")} onPointerOver={warm} onFocus={warm}>
+      <Nav.Brand href="/" mark={<BrandMark />} closeLabel={t("common.close")}>PgBase</Nav.Brand>
+      <div className="command-launch">
+        <Nav.Item icon={<RiSearchLine aria-hidden />} label={t("palette.open")} badge={<kbd>{shortcut}</kbd>}
+          aria-keyshortcuts="Control+k Meta+k" aria-label={rail ? t("palette.open") : undefined} onSelect={() => setPalette(true)} />
       </div>
-      <div ref={scroll} className="nav-scroll">
-        <CollectionNav />
+      <Nav.List>
+        <CollectionNav rail={rail} />
         {navGroups.map((group) => (
           <NavGroup key={group.label} title={t(group.label)}>
             {group.items.map((item) => (
@@ -62,13 +47,16 @@ export function AppNav() {
             ))}
           </NavGroup>
         )}
-      </div>
+      </Nav.List>
       <RunningFeed />
-      <div className="nav-bottom">
-        <AccountMenu />
-        <LanguageMenu />
-        <ThemeMenu />
-      </div>
-    </aside>
+      <Nav.Footer>
+        <Nav.RailToggle collapseLabel={t("nav.collapse")} expandLabel={t("nav.expand")} />
+        <div className="nav-bottom">
+          <AccountMenu />
+          <LanguageMenu />
+          <ThemeMenu />
+        </div>
+      </Nav.Footer>
+    </Nav>
   );
 }

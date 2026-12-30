@@ -26,268 +26,178 @@ type ScalarValue struct {
 	Time   time.Time
 }
 
-// ScalarPredicate is a parsed, validated filter expression. Evaluate is pure:
-// callers provide the values, so compiling it grants no database authority.
+// ScalarPredicate compiles a bounded record filter for in-memory metadata.
+// Column bindings, typed literals and fixed LIKE patterns are resolved once.
+// The evaluator retains neither the caller's schema map nor any row values.
 type ScalarPredicate struct {
-	node   filterNode
-	fields map[string]ScalarKind
+	match scalarMatcher
 }
 
-// CompileScalarPredicate parses the bounded pgBase filter
-// grammar and restricts it to the supplied scalar fields. Dotted paths, field
-// to field comparisons, unsupported modifiers, and incompatible literals are
-// rejected during compilation.
+type scalarMatcher func(map[string]ScalarValue) bool
+
 func CompileScalarPredicate(expression string, fields map[string]ScalarKind) (ScalarPredicate, error) {
 	node, err := parseFilterRequest(expression)
 	if err != nil || node == nil {
 		return ScalarPredicate{}, err
 	}
-	node = normalizeScalarAnyMatch(node)
-	if err := validateScalarNode(node, fields); err != nil {
-		return ScalarPredicate{}, err
-	}
-	copyFields := make(map[string]ScalarKind, len(fields))
-	for name, kind := range fields {
-		copyFields[name] = kind
-	}
-	return ScalarPredicate{node: node, fields: copyFields}, nil
+	match, err := compileScalarNode(node, fields)
+	return ScalarPredicate{match: match}, err
 }
 
-func normalizeScalarAnyMatch(node filterNode) filterNode {
-	switch value := node.(type) {
-	case filterComparison:
-		value.operator = strings.TrimPrefix(value.operator, "?")
-		return value
-	case filterAnd:
-		for i := range value.children {
-			value.children[i] = normalizeScalarAnyMatch(value.children[i])
-		}
-		return value
-	case filterOr:
-		for i := range value.children {
-			value.children[i] = normalizeScalarAnyMatch(value.children[i])
-		}
-		return value
-	default:
-		return node
-	}
-}
-
-// Evaluate reports whether values match the compiled predicate.
+// Evaluate reports whether values match. As before, the zero predicate matches no rows.
 func (p ScalarPredicate) Evaluate(values map[string]ScalarValue) bool {
-	return evaluateScalarNode(p.node, p.fields, values)
+	return p.match != nil && p.match(values)
 }
 
-// ParseSort exposes the same bounded multi-sort parser used by record reads.
-func ParseSort(input string) ([]SortKey, error) { return parseSort(input) }
+// ParseScalarSort accepts exactly the metadata columns available to the predicate.
+// They can use mixed case and do not support record-only aliases or relations.
+func ParseScalarSort(input string, fields map[string]ScalarKind) ([]SortKey, error) {
+	return parseSortKeys(input, func(field string) (string, bool) {
+		_, ok := fields[field]
+		return field, ok
+	})
+}
 
-func validateScalarNode(node filterNode, fields map[string]ScalarKind) error {
+func compileScalarNode(node filterNode, fields map[string]ScalarKind) (scalarMatcher, error) {
 	switch value := node.(type) {
-	case filterAnd:
-		for _, child := range value.children {
-			if err := validateScalarNode(child, fields); err != nil {
-				return err
-			}
-		}
-	case filterOr:
-		for _, child := range value.children {
-			if err := validateScalarNode(child, fields); err != nil {
-				return err
-			}
-		}
 	case filterComparison:
-		kind, ok := scalarFieldKind(fields, value.field, value.modifier)
-		if !ok {
-			return validation("filter", "unknown_field")
-		}
-		if value.modifier != "" && value.modifier != "isset" && value.modifier != "changed" && !(value.modifier == "lower" && kind == ScalarString) {
-			return validation("filter", "invalid_filter")
-		}
-		if value.otherField != "" {
-			other, ok := scalarFieldKind(fields, value.otherField, value.otherModifier)
-			if !ok || other != kind || (value.otherModifier != "" && value.otherModifier != "isset" && value.otherModifier != "changed" && !(value.otherModifier == "lower" && kind == ScalarString)) {
-				return validation("filter", "unknown_field")
-			}
-			if (value.operator == "~" || value.operator == "!~") && kind != ScalarString {
-				return validation("filter", "invalid_filter")
-			}
-			if kind == ScalarBool && value.operator != "=" && value.operator != "!=" {
-				return validation("filter", "invalid_filter")
-			}
-			return nil
-		}
-		if (value.operator == "~" || value.operator == "!~") && kind != ScalarString {
-			return validation("filter", "invalid_filter")
-		}
-		if kind == ScalarBool && value.operator != "=" && value.operator != "!=" {
-			return validation("filter", "invalid_filter")
-		}
-		if value.value.kind == filterLiteralNull || !scalarLiteralMatches(kind, value.value) {
-			return validation("filter", "type_mismatch")
-		}
-	default:
-		return validation("filter", "invalid_filter")
-	}
-	return nil
-}
-
-func scalarFieldKind(fields map[string]ScalarKind, field, modifier string) (ScalarKind, bool) {
-	if modifier == "isset" || modifier == "changed" {
-		kind, ok := fields[field+":"+modifier]
-		return kind, ok && kind == ScalarBool
-	}
-	kind, ok := fields[field]
-	return kind, ok
-}
-
-func scalarLiteralMatches(kind ScalarKind, value filterLiteral) bool {
-	switch kind {
-	case ScalarString:
-		return value.kind == filterLiteralString
-	case ScalarBool:
-		return value.kind == filterLiteralBool
-	case ScalarNumber:
-		if value.kind != filterLiteralNumber {
-			return false
-		}
-		_, err := strconv.ParseFloat(value.text, 64)
-		return err == nil
-	case ScalarTime:
-		if value.kind != filterLiteralString {
-			return false
-		}
-		parsed, err := time.Parse(time.RFC3339Nano, value.text)
-		return err == nil && hasRFC3339Offset(value.text) && !parsed.IsZero()
-	default:
-		return false
-	}
-}
-
-func evaluateScalarNode(node filterNode, fields map[string]ScalarKind, values map[string]ScalarValue) bool {
-	switch value := node.(type) {
+		return compileScalarComparison(value, fields)
 	case filterAnd:
-		for _, child := range value.children {
-			if !evaluateScalarNode(child, fields, values) {
-				return false
-			}
-		}
-		return true
+		return compileScalarGroup(value.children, fields, false)
 	case filterOr:
-		for _, child := range value.children {
-			if evaluateScalarNode(child, fields, values) {
-				return true
+		return compileScalarGroup(value.children, fields, true)
+	default:
+		return nil, validation("filter", "invalid_filter")
+	}
+}
+
+// An OR stops at the first match. An AND stops at the first mismatch.
+func compileScalarGroup(children []filterNode, fields map[string]ScalarKind, disjunction bool) (scalarMatcher, error) {
+	matchers := make([]scalarMatcher, len(children))
+	for i, child := range children {
+		match, err := compileScalarNode(child, fields)
+		if err != nil {
+			return nil, err
+		}
+		matchers[i] = match
+	}
+	return func(values map[string]ScalarValue) bool {
+		for _, match := range matchers {
+			if match(values) == disjunction {
+				return disjunction
 			}
 		}
+		return !disjunction
+	}, nil
+}
+
+type scalarColumn struct {
+	key   string
+	kind  ScalarKind
+	lower bool
+}
+
+func bindScalarColumn(fields map[string]ScalarKind, field, modifier string) (scalarColumn, error) {
+	flag := modifier == "isset" || modifier == "changed"
+	if flag {
+		field += ":" + modifier
+	}
+	kind, found := fields[field]
+	if !found || flag && kind != ScalarBool {
+		return scalarColumn{}, validation("filter", "unknown_field")
+	}
+	if !flag && modifier != "" && !(modifier == "lower" && kind == ScalarString) {
+		return scalarColumn{}, validation("filter", "invalid_filter")
+	}
+	return scalarColumn{key: field, kind: kind, lower: modifier == "lower"}, nil
+}
+
+func (c scalarColumn) read(values map[string]ScalarValue) ScalarValue {
+	v := values[c.key]
+	if c.lower {
+		v.String = strings.ToLower(v.String)
+	}
+	return v
+}
+
+func compileScalarComparison(input filterComparison, fields map[string]ScalarKind) (scalarMatcher, error) {
+	left, err := bindScalarColumn(fields, input.field, input.modifier)
+	if err != nil {
+		return nil, err
+	}
+	var right scalarColumn
+	if input.otherField != "" {
+		right, err = bindScalarColumn(fields, input.otherField, input.otherModifier)
+		if err != nil || right.kind != left.kind {
+			return nil, validation("filter", "unknown_field")
+		}
+	}
+	// Any-match and ordinary operators are equivalent for scalar operands.
+	op := strings.TrimPrefix(input.operator, "?")
+	contains := op == "~" || op == "!~"
+	if (contains && left.kind != ScalarString) || (left.kind == ScalarBool && op != "=" && op != "!=") {
+		return nil, validation("filter", "invalid_filter")
+	}
+	var literal ScalarValue
+	var pattern []rune
+	if input.otherField == "" {
+		literal, err = parseScalarLiteral(left.kind, input.value)
+		if err != nil {
+			return nil, err
+		}
+		if contains && !input.literalLeft {
+			pattern = scalarLikePattern(literal.String)
+		}
+	}
+	literalLeft := input.literalLeft
+	return func(values map[string]ScalarValue) bool {
+		a, b := left.read(values), literal
+		if right.key != "" {
+			b = right.read(values)
+		}
+		if literalLeft {
+			a, b = b, a
+		}
+		switch left.kind {
+		case ScalarString:
+			if contains {
+				p := pattern
+				if p == nil {
+					p = scalarLikePattern(b.String)
+				}
+				return matchLike([]rune(a.String), p) == (op == "~")
+			}
+			return compareScalar(a.String, b.String, op)
+		case ScalarNumber:
+			return compareScalar(a.Number, b.Number, op)
+		case ScalarTime:
+			return compareScalar(a.Time.Compare(b.Time), 0, op)
+		case ScalarBool:
+			return (a.Bool == b.Bool) == (op == "=")
+		}
 		return false
-	case filterComparison:
-		field := value.field
-		if value.modifier == "isset" || value.modifier == "changed" {
-			field += ":" + value.modifier
-		}
-		otherField := value.otherField
-		if value.otherModifier == "isset" || value.otherModifier == "changed" {
-			otherField += ":" + value.otherModifier
-		}
-		if value.otherField != "" {
-			return evaluateScalarFields(value, fields[field], values[field], values[otherField])
-		}
-		return evaluateScalarComparison(value, fields[field], values[field])
-	default:
-		return false
-	}
+	}, nil
 }
 
-func evaluateScalarFields(comparison filterComparison, kind ScalarKind, left, right ScalarValue) bool {
-	switch kind {
-	case ScalarString:
-		first, second := left.String, right.String
-		if comparison.modifier == "lower" {
-			first = strings.ToLower(first)
+func parseScalarLiteral(kind ScalarKind, value filterLiteral) (ScalarValue, error) {
+	switch {
+	case kind == ScalarString && value.kind == filterLiteralString:
+		return ScalarValue{String: value.text}, nil
+	case kind == ScalarBool && value.kind == filterLiteralBool:
+		return ScalarValue{Bool: value.bool}, nil
+	case kind == ScalarNumber && value.kind == filterLiteralNumber:
+		if number, err := strconv.ParseFloat(value.text, 64); err == nil {
+			return ScalarValue{Number: number}, nil
 		}
-		if comparison.otherModifier == "lower" {
-			second = strings.ToLower(second)
+	case kind == ScalarTime && value.kind == filterLiteralString:
+		if parsed, err := time.Parse(time.RFC3339Nano, value.text); err == nil && hasRFC3339Offset(value.text) && !parsed.IsZero() {
+			return ScalarValue{Time: parsed}, nil
 		}
-		return compareScalarStrings(first, second, comparison.operator)
-	case ScalarBool:
-		if comparison.operator == "=" {
-			return left.Bool == right.Bool
-		}
-		return comparison.operator == "!=" && left.Bool != right.Bool
-	case ScalarNumber:
-		return compareScalarNumbers(left.Number, right.Number, comparison.operator)
-	case ScalarTime:
-		return compareScalarTimes(left.Time, right.Time, comparison.operator)
 	}
-	return false
+	return ScalarValue{}, validation("filter", "type_mismatch")
 }
 
-func evaluateScalarComparison(comparison filterComparison, kind ScalarKind, value ScalarValue) bool {
-	switch kind {
-	case ScalarString:
-		left, right := value.String, comparison.value.text
-		if comparison.modifier == "lower" {
-			left = strings.ToLower(left)
-		}
-		if comparison.literalLeft {
-			left, right = right, left
-		}
-		return compareScalarStrings(left, right, comparison.operator)
-	case ScalarBool:
-		if comparison.operator == "=" {
-			return value.Bool == comparison.value.bool
-		}
-		return comparison.operator == "!=" && value.Bool != comparison.value.bool
-	case ScalarNumber:
-		right, _ := strconv.ParseFloat(comparison.value.text, 64)
-		return compareScalarNumbers(value.Number, right, comparison.operator)
-	case ScalarTime:
-		parsed, _ := time.Parse(time.RFC3339Nano, comparison.value.text)
-		return compareScalarTimes(value.Time, parsed, comparison.operator)
-	}
-	return false
-}
-
-func compareScalarTimes(left, right time.Time, operator string) bool {
-	switch operator {
-	case "=":
-		return left.Equal(right)
-	case "!=":
-		return !left.Equal(right)
-	case ">":
-		return left.After(right)
-	case ">=":
-		return left.Equal(right) || left.After(right)
-	case "<":
-		return left.Before(right)
-	case "<=":
-		return left.Equal(right) || left.Before(right)
-	}
-	return false
-}
-
-func compareScalarStrings(left, right, operator string) bool {
-	switch operator {
-	case "=":
-		return left == right
-	case "!=":
-		return left != right
-	case "~":
-		return scalarContains(left, right)
-	case "!~":
-		return !scalarContains(left, right)
-	case ">":
-		return left > right
-	case ">=":
-		return left >= right
-	case "<":
-		return left < right
-	case "<=":
-		return left <= right
-	}
-	return false
-}
-
-func compareScalarNumbers(left, right float64, operator string) bool {
+func compareScalar[T int | string | float64](left, right T, operator string) bool {
 	switch operator {
 	case "=":
 		return left == right
@@ -305,13 +215,12 @@ func compareScalarNumbers(left, right float64, operator string) bool {
 	return false
 }
 
-// scalarContains applies SQL LIKE semantics: '%' is the only explicit
-// wildcard. A pattern with no unescaped '%' is escaped and wrapped in '%'.
-func scalarContains(value, pattern string) bool {
+// A pattern with no unescaped '%' is a literal substring.
+func scalarLikePattern(pattern string) []rune {
 	if !hasUnescapedPercent(pattern) {
 		pattern = "%" + escapeLikeLiteral(pattern) + "%"
 	}
-	return matchLike([]rune(value), []rune(pattern))
+	return []rune(pattern)
 }
 
 func hasUnescapedPercent(value string) bool {
@@ -331,6 +240,7 @@ func hasUnescapedPercent(value string) bool {
 	}
 	return false
 }
+
 func escapeLikeLiteral(value string) string {
 	var out strings.Builder
 	escaped := false
@@ -346,6 +256,7 @@ func escapeLikeLiteral(value string) string {
 	}
 	return out.String()
 }
+
 func matchLike(value, pattern []rune) bool {
 	i, j, wildcard, retry := 0, 0, -1, 0
 	for i < len(value) {

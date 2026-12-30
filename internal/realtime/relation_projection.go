@@ -1,10 +1,12 @@
 package realtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
+	"maps"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -30,13 +32,58 @@ func filterEventRelations(ctx context.Context, tx pgx.Tx, catalog schema.Catalog
 	if request.Principal.Kind == identity.Administrator {
 		return nil
 	}
-	projections := make([]eventRelationProjection, 0)
-	targetIDs := make(map[uuid.UUID]map[uuid.UUID]bool)
+	groups, err := collectEventRelations(collection, events, rawSnapshots)
+	if err != nil || len(groups) == 0 {
+		return err
+	}
+	// Look up the target collections in one pass. Keep the lock acquisition
+	// order stable even though the input and catalog maps are unordered.
+	for _, candidate := range catalog.Collections {
+		if group := groups[candidate.ID]; group != nil {
+			group.target = candidate
+		}
+	}
+	targets := slices.SortedFunc(maps.Keys(groups), func(a, b uuid.UUID) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	for _, id := range targets {
+		group := groups[id]
+		if group.target.ID == uuid.Nil {
+			return schema.ErrConflict
+		}
+		visible, err := query.VisibleRelationIDs(ctx, tx, catalog, group.target, request.Principal, slices.Collect(maps.Keys(group.ids)), request.RuleContext)
+		if errors.Is(err, recordaccess.ErrDenied) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		group.visible = visible
+	}
+	for _, group := range groups {
+		for _, projection := range group.projections {
+			projection.apply(group.visible)
+		}
+	}
+	return nil
+}
+
+// All fields pointing to the same collection share one policy lookup. Keep
+// the original IDs on each projection to preserve order and repeated values.
+type relationGroup struct {
+	target      schema.Collection
+	ids         map[uuid.UUID]bool
+	visible     map[uuid.UUID]bool
+	projections []eventRelationProjection
+}
+
+func collectEventRelations(collection schema.Collection, events []Event, rawSnapshots [][]byte) (map[uuid.UUID]*relationGroup, error) {
+	groups := make(map[uuid.UUID]*relationGroup)
 	for index, event := range events {
 		var snapshots map[uuid.UUID]recordartifact.RelationSnapshot
 		if len(rawSnapshots[index]) != 0 {
 			if err := json.Unmarshal(rawSnapshots[index], &snapshots); err != nil {
-				return errors.New("invalid realtime relation snapshot")
+				return nil, errors.New("invalid realtime relation snapshot")
 			}
 		}
 		for _, field := range collection.Fields {
@@ -54,64 +101,36 @@ func filterEventRelations(ctx context.Context, tx pgx.Tx, catalog schema.Catalog
 			}
 			values, err := eventRelationValues(field, value, snapshot.IDs)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			projections = append(projections, eventRelationProjection{record: event.Record, field: field, ids: snapshot.IDs, values: values})
-			if targetIDs[snapshot.TargetCollectionID] == nil {
-				targetIDs[snapshot.TargetCollectionID] = make(map[uuid.UUID]bool)
+			group := groups[snapshot.TargetCollectionID]
+			if group == nil {
+				group = &relationGroup{ids: make(map[uuid.UUID]bool)}
+				groups[snapshot.TargetCollectionID] = group
 			}
+			group.projections = append(group.projections, eventRelationProjection{record: event.Record, field: field, ids: snapshot.IDs, values: values})
 			for _, id := range snapshot.IDs {
-				targetIDs[snapshot.TargetCollectionID][id] = true
+				group.ids[id] = true
 			}
 		}
 	}
-	visible := make(map[uuid.UUID]map[uuid.UUID]bool)
-	targets := make([]uuid.UUID, 0, len(targetIDs))
-	for id := range targetIDs {
-		targets = append(targets, id)
+	return groups, nil
+}
+
+func (p eventRelationProjection) apply(visible map[uuid.UUID]bool) {
+	if p.field.Relation.Cardinality == schema.RelationSingle {
+		if len(p.ids) == 0 || !visible[p.ids[0]] {
+			p.record[p.field.Name] = nil
+		}
+		return
 	}
-	sort.Slice(targets, func(i, j int) bool { return targets[i].String() < targets[j].String() })
-	for _, targetID := range targets {
-		var target schema.Collection
-		for _, candidate := range catalog.Collections {
-			if candidate.ID == targetID {
-				target = candidate
-				break
-			}
+	values := make([]string, 0, len(p.values))
+	for index, id := range p.ids {
+		if visible[id] {
+			values = append(values, p.values[index])
 		}
-		if target.ID == uuid.Nil {
-			return schema.ErrConflict
-		}
-		ids := make([]uuid.UUID, 0, len(targetIDs[targetID]))
-		for id := range targetIDs[targetID] {
-			ids = append(ids, id)
-		}
-		set, err := query.VisibleRelationIDs(ctx, tx, catalog, target, request.Principal, ids, request.RuleContext)
-		if errors.Is(err, recordaccess.ErrDenied) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		visible[targetID] = set
 	}
-	for _, projection := range projections {
-		set := visible[projection.field.Relation.TargetCollectionID]
-		if projection.field.Relation.Cardinality == schema.RelationSingle {
-			if len(projection.ids) == 0 || !set[projection.ids[0]] {
-				projection.record[projection.field.Name] = nil
-			}
-			continue
-		}
-		values := make([]string, 0, len(projection.values))
-		for index, id := range projection.ids {
-			if set[id] {
-				values = append(values, projection.values[index])
-			}
-		}
-		projection.record[projection.field.Name] = values
-	}
-	return nil
+	p.record[p.field.Name] = values
 }
 
 func clearEventRelation(record map[string]any, field schema.Field) {

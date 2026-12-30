@@ -204,14 +204,7 @@ func writeDartNames(out *bytes.Buffer, name string, shapes []shape) {
 	out.WriteString("];\n")
 }
 
-func writeDartCollection(out *bytes.Buffer, s shape) {
-	fmt.Fprintf(out, "\n/// Record of %s.\n", s.title())
-	if len(s.files) > 0 {
-		fmt.Fprintf(out, "///\n/// File fields (%s) are not part of the record body; read them through the\n/// files API.\n", commentText(strings.Join(s.files, ", ")))
-	}
-	members := dartMembers(s.members, func(m member) bool { return m.inRecord }, "id", "createdAt", "updatedAt", "raw")
-	fmt.Fprintf(out, "final class %s {\n", s.recordType)
-	fmt.Fprintf(out, "  const %s({\n    required this.id,\n    required this.createdAt,\n    required this.updatedAt,\n", s.recordType)
+func writeDartRecordParameters(out *bytes.Buffer, members []dartMember) {
 	for _, m := range members {
 		if dartRecordNullable(m.member) {
 			fmt.Fprintf(out, "    this.%s,\n", m.name)
@@ -220,20 +213,31 @@ func writeDartCollection(out *bytes.Buffer, s shape) {
 		}
 	}
 	out.WriteString("    required this.raw,\n  });\n\n")
-	fmt.Fprintf(out, "  factory %s.fromJson(pgb.JsonObject json) => %s(\n", s.recordType, s.recordType)
-	out.WriteString("        id: _pgbRequired(json, 'id', _pgbString),\n")
-	out.WriteString("        createdAt: _pgbRequired(json, 'created_at', _pgbDate),\n")
-	out.WriteString("        updatedAt: _pgbRequired(json, 'updated_at', _pgbDate),\n")
+}
+
+func writeDartRecordReaders(out *bytes.Buffer, members []dartMember) {
 	for _, m := range members {
 		fmt.Fprintf(out, "        %s: %s(json, %s, %s),\n", m.name, dartReader(m.member), dartString(m.field.Name), dartDecoder(m.member))
 	}
 	out.WriteString("        raw: json,\n      );\n\n")
-	fmt.Fprintf(out, "  /// The collection name to pass to `client.records(...)`.\n  static const collection = %s;\n\n", dartString(s.name))
-	idNote := "UUID record ID."
-	if s.textID {
-		idNote = "Text record ID."
+}
+
+func writeDartCollection(out *bytes.Buffer, s shape) {
+	fmt.Fprintf(out, "\n/// Record of %s.\n", s.title())
+	if len(s.files) > 0 {
+		fmt.Fprintf(out, "///\n/// File fields (%s) are not part of the record body; read them through the\n/// files API.\n", commentText(strings.Join(s.files, ", ")))
 	}
-	fmt.Fprintf(out, "  /// %s\n  final String id;\n", idNote)
+	members := dartMembers(s.members, func(m member) bool { return m.inRecord }, "id", "createdAt", "updatedAt", "raw")
+	fmt.Fprintf(out, "final class %s {\n", s.recordType)
+	fmt.Fprintf(out, "  const %s({\n    required this.id,\n    required this.createdAt,\n    required this.updatedAt,\n", s.recordType)
+	writeDartRecordParameters(out, members)
+	fmt.Fprintf(out, "  factory %s.fromJson(pgb.JsonObject json) => %s(\n", s.recordType, s.recordType)
+	out.WriteString("        id: _pgbRequired(json, 'id', _pgbString),\n")
+	out.WriteString("        createdAt: _pgbRequired(json, 'created_at', _pgbDate),\n")
+	out.WriteString("        updatedAt: _pgbRequired(json, 'updated_at', _pgbDate),\n")
+	writeDartRecordReaders(out, members)
+	fmt.Fprintf(out, "  /// The collection name to pass to `client.records(...)`.\n  static const collection = %s;\n\n", dartString(s.name))
+	fmt.Fprintf(out, "  /// %s\n  final String id;\n", s.idNote())
 	out.WriteString("  final DateTime createdAt;\n  final DateTime updatedAt;\n")
 	for _, m := range members {
 		writeDartField(out, m, false, dartRecordNullable(m.member))
@@ -256,20 +260,10 @@ func writeDartRealm(out *bytes.Buffer, s shape) {
 		fmt.Fprintf(out, "  const %s({required this.raw});\n\n", s.recordType)
 	} else {
 		fmt.Fprintf(out, "  const %s({\n", s.recordType)
-		for _, m := range members {
-			if dartRecordNullable(m.member) {
-				fmt.Fprintf(out, "    this.%s,\n", m.name)
-			} else {
-				fmt.Fprintf(out, "    required this.%s,\n", m.name)
-			}
-		}
-		out.WriteString("    required this.raw,\n  });\n\n")
+		writeDartRecordParameters(out, members)
 	}
 	fmt.Fprintf(out, "  factory %s.fromJson(pgb.JsonObject json) => %s(\n", s.recordType, s.recordType)
-	for _, m := range members {
-		fmt.Fprintf(out, "        %s: %s(json, %s, %s),\n", m.name, dartReader(m.member), dartString(m.field.Name), dartDecoder(m.member))
-	}
-	out.WriteString("        raw: json,\n      );\n\n")
+	writeDartRecordReaders(out, members)
 	fmt.Fprintf(out, "  /// The realm name to pass to `client.realm(...)`.\n  static const realm = %s;\n", dartString(s.name))
 	if len(members) > 0 {
 		out.WriteString("\n")

@@ -14,6 +14,10 @@ type APIError struct {
 // turns that 400 into this error when the body was cut off at the cap.
 var requestTooLargeError = APIError{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large", Message: "Request body is too large"}
 
+func writeInvalidRequest(w http.ResponseWriter, r *http.Request) {
+	writeAPIError(w, r, APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Invalid request"})
+}
+
 func writeAPIError(w http.ResponseWriter, r *http.Request, apiError APIError) {
 	if apiError.Status == http.StatusBadRequest && requestTooLarge(r) {
 		apiError = requestTooLargeError

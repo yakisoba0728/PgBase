@@ -58,7 +58,7 @@ func NewS3Store(ctx context.Context, input S3Config) (*S3Store, error) {
 }
 
 func (s *S3Store) validate(key string) error {
-	if s == nil || s.client == nil || s.bucket == "" || !objectKeyPattern.MatchString(key) {
+	if s == nil || s.client == nil || s.bucket == "" || !storedObjectKey.MatchString(key) {
 		return ErrInvalid
 	}
 	return nil

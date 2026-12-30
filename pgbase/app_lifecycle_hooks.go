@@ -20,7 +20,7 @@ func (a *App) beginApplicationStart(ctx context.Context, serving bool) (func(err
 	}
 	event := &ApplicationEvent{Mode: "embedded"}
 	if serving {
-		event.Mode, event.Address = "server", a.options.HTTPAddress
+		event.Mode, event.Address = "server", a.options.listenAddress()
 	}
 	bootFinish, err := a.options.Hooks.Begin(ctx, &HookEvent{Kind: HookAppBoot, Data: event})
 	if err != nil {

@@ -21,6 +21,35 @@ const coordinationSessionIdleTime = time.Minute
 
 const coordinationSessionResetTimeout = 3 * time.Second
 
+// OpenCoordinationSession opens a connection outside the request pool for a
+// session-scoped advisory lock. Long-lived coordination must not borrow one of
+// the bounded request connections or concurrent workers can exhaust the pool
+// while each waits for a transaction on that same pool.
+func (p *Pool) OpenCoordinationSession(ctx context.Context) (*pgx.Conn, error) {
+	if p == nil || p.inner == nil {
+		return nil, errors.New("database pool is unavailable")
+	}
+	config := p.inner.Config().ConnConfig.Copy()
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if err := admitWriter(ctx, conn); err != nil {
+		_ = conn.Close(context.Background())
+		return nil, err
+	}
+	return conn, nil
+}
+
+// CloseCoordinationSession acknowledges lock release before closing the socket.
+// pgx Close alone does not wait for PostgreSQL to process session termination.
+func CloseCoordinationSession(ctx context.Context, conn *pgx.Conn) error {
+	cleanup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, unlockErr := conn.Exec(cleanup, `select pg_catalog.pg_advisory_unlock_all()`)
+	return errors.Join(unlockErr, conn.Close(cleanup))
+}
+
 // CoordinationSession is a borrowed session for short session-scoped advisory
 // locks. Like OpenCoordinationSession it is outside the request pool and holds
 // the backup-writer gate.
@@ -76,12 +105,10 @@ func (s *CoordinationSession) Release(reuse bool) {
 			return
 		}
 		defer func() { <-s.slots }()
-		if reuse && resetCoordinationSession(s.conn) {
-			s.pooled.Release()
-			return
+		if !reuse || !resetCoordinationSession(s.conn) {
+			// The pool destroys a closed connection instead of reusing it.
+			_ = CloseCoordinationSession(context.Background(), s.conn)
 		}
-		_ = CloseCoordinationSession(context.Background(), s.conn)
-		// The pool destroys a closed connection instead of reusing it.
 		s.pooled.Release()
 	})
 }
@@ -92,10 +119,9 @@ func (s *CoordinationSession) Release(reuse bool) {
 func resetCoordinationSession(conn *pgx.Conn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), coordinationSessionResetTimeout)
 	defer cancel()
-	var admitted bool
-	err := conn.QueryRow(ctx, `select pg_catalog.pg_try_advisory_lock_shared($1)
-		from (select pg_catalog.pg_advisory_unlock_all()) as released`, backupGateKey).Scan(&admitted)
-	return err == nil && admitted && conn.PgConn().TxStatus() == 'I'
+	err := checkGate(conn.QueryRow(ctx, `select pg_catalog.pg_try_advisory_lock_shared($1)
+		from (select pg_catalog.pg_advisory_unlock_all()) as released`, backupGateKey))
+	return err == nil && conn.PgConn().TxStatus() == 'I'
 }
 
 // coordinationPool lazily creates the reusable sessions. After the pool starts
@@ -111,7 +137,7 @@ func (p *Pool) coordinationPool() (*pgxpool.Pool, chan struct{}, error) {
 	}
 	if p.coordination == nil {
 		config := p.inner.Config()
-		config.AfterConnect = admitCoordinationSession
+		config.AfterConnect = admitWriter
 		config.BeforeAcquire = nil
 		config.PrepareConn = nil
 		config.AfterRelease = nil

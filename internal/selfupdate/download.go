@@ -102,22 +102,32 @@ func Fetch(ctx context.Context, options FetchOptions) (Fetched, error) {
 	if err != nil {
 		return Fetched{}, err
 	}
-	manifest, err := VerifyManifest(manifestRaw, signatureRaw, options.TrustKey)
+	candidate, err := verifiedCandidate(options, manifestRaw, signatureRaw)
 	if err != nil {
 		return Fetched{}, err
-	}
-	candidate, err := Select(manifest, Selection{Current: options.Current, Channel: options.Channel, Requested: options.Requested, AllowDowngrade: options.AllowDowngrade})
-	if err != nil {
-		return Fetched{}, err
-	}
-	if candidate.Artifact.Size > options.MaxArtifactBytes {
-		return Fetched{}, ErrDownloadLimit
 	}
 	artifactURL, err := url.Parse(candidate.Artifact.URL)
 	if err != nil || !sameOrigin(parsed, artifactURL) || validateRemoteURL(artifactURL, options.AllowInsecureLoopback) != nil {
 		return Fetched{}, ErrUntrustedManifest
 	}
 	return Fetched{ManifestRaw: manifestRaw, SignatureRaw: signatureRaw, Candidate: candidate, remote: &remoteSource{origin: originOf(parsed), client: client, allow: options.AllowInsecureLoopback}}, nil
+}
+
+// A local manifest and a remote manifest must meet the same trust,
+// release-selection and size requirements before resolving their sources.
+func verifiedCandidate(options FetchOptions, manifestRaw, signatureRaw []byte) (Candidate, error) {
+	manifest, err := VerifyManifest(manifestRaw, signatureRaw, options.TrustKey)
+	if err != nil {
+		return Candidate{}, err
+	}
+	candidate, err := Select(manifest, Selection{Current: options.Current, Channel: options.Channel, Requested: options.Requested, AllowDowngrade: options.AllowDowngrade})
+	if err != nil {
+		return Candidate{}, err
+	}
+	if candidate.Artifact.Size > options.MaxArtifactBytes {
+		return Candidate{}, ErrDownloadLimit
+	}
+	return candidate, nil
 }
 
 func fetchLocal(options FetchOptions, source string) (Fetched, error) {
@@ -139,16 +149,9 @@ func fetchLocal(options FetchOptions, source string) (Fetched, error) {
 	if err != nil {
 		return Fetched{}, err
 	}
-	manifest, err := VerifyManifest(manifestRaw, signatureRaw, options.TrustKey)
+	candidate, err := verifiedCandidate(options, manifestRaw, signatureRaw)
 	if err != nil {
 		return Fetched{}, err
-	}
-	candidate, err := Select(manifest, Selection{Current: options.Current, Channel: options.Channel, Requested: options.Requested, AllowDowngrade: options.AllowDowngrade})
-	if err != nil {
-		return Fetched{}, err
-	}
-	if candidate.Artifact.Size > options.MaxArtifactBytes {
-		return Fetched{}, ErrDownloadLimit
 	}
 	artifactURL, err := url.Parse(candidate.Artifact.URL)
 	if err != nil || artifactURL.Scheme != "file" || artifactURL.Host != "" || !filepath.IsAbs(artifactURL.Path) {

@@ -23,7 +23,7 @@ function grid(onOpen: () => void, current = false) {
 it("renders the scroll area and the named grid", () => {
   const { container } = grid(() => {});
   expect(container.firstElementChild).toHaveClass("grid-scroll");
-  expect(screen.getByRole("table", { name: "Jobs" })).toHaveClass("grid");
+  expect(screen.getByRole("table", { name: "Jobs" })).toHaveClass("pg-table");
 });
 
 it("opens on a plain click or Enter/Space on the row, marks the current row", () => {

@@ -268,7 +268,7 @@ func resolveRelationPath(catalog schema.Catalog, root schema.Collection, text, o
 		if !ok {
 			matches := 0
 			for _, ref := range catalog.Incoming[current.ID] {
-				source, found := catalogCollectionByID(catalog, ref.SourceCollectionID)
+				source, found := catalog.CollectionByID(ref.SourceCollectionID)
 				if !found {
 					return plannedRelationPath{}, schema.ErrConflict
 				}
@@ -319,7 +319,7 @@ func resolveRelationPath(catalog schema.Catalog, root schema.Collection, text, o
 		}
 		target := current
 		if !reverse {
-			target, ok = catalogCollectionByID(catalog, field.Relation.TargetCollectionID)
+			target, ok = catalog.CollectionByID(field.Relation.TargetCollectionID)
 			if !ok {
 				return plannedRelationPath{}, schema.ErrConflict
 			}
@@ -714,136 +714,6 @@ func jsonPathExpression(column string, path []string, literal filterLiteral) (st
 	default:
 		return text, field
 	}
-}
-func compileQualifiedComparison(field schema.Field, comparison filterComparison, column string, builder *statementBuilder) (string, error) {
-	anyMatch := strings.HasPrefix(comparison.operator, "?")
-	if anyMatch {
-		comparison.operator = strings.TrimPrefix(comparison.operator, "?")
-	}
-	if field.Type == schema.TypeJSONB || field.Type == schema.TypeGeoPoint || field.Type == schema.TypeFile || field.Type == schema.TypePassword {
-		return "", relationFilterUnsupported()
-	}
-	_ = anyMatch // scalar operands have identical PB any-match behavior
-	if (comparison.operator == "~" || comparison.operator == "!~") && (field.Type != schema.TypeText && field.Type != schema.TypeEditor || comparison.value.kind != filterLiteralString) || (field.Type == schema.TypeBoolean && comparison.operator != "=" && comparison.operator != "!=") {
-		return "", validation("filter", "type_mismatch")
-	}
-	if comparison.modifier != "" {
-		if field.Type != schema.TypeText && field.Type != schema.TypeEditor {
-			return "", validation("filter", "unsupported_modifier")
-		}
-		switch comparison.modifier {
-		case "lower":
-			column = "lower(" + column + ")"
-		case "length":
-			column = "char_length(" + column + ")"
-		default:
-			return "", validation("filter", "unsupported_modifier")
-		}
-	}
-	if comparison.value.kind == filterLiteralNull {
-		switch comparison.operator {
-		case "=":
-			return "(" + column + " IS NULL)", nil
-		case "!=":
-			return "(" + column + " IS NOT NULL)", nil
-		default:
-			return "", validation("filter", "type_mismatch")
-		}
-	}
-	valueField := field
-	if comparison.modifier == "length" {
-		valueField.Type = schema.TypeInteger
-	}
-	value, err := decodeFilterValue(valueField, comparison.value)
-	if err != nil {
-		return "", err
-	}
-	if field.Type == schema.TypeBoolean && comparison.operator == "!=" {
-		value = !value.(bool)
-		return "(" + column + " = " + builder.placeholder(value) + ")", nil
-	}
-	if comparison.operator == "~" || comparison.operator == "!~" {
-		placeholder := builder.placeholder(value)
-		if comparison.percentWildcard && !comparison.literalLeft {
-			pattern := comparison.value.text
-			if !strings.Contains(pattern, "%") {
-				pattern = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(pattern)
-				pattern = "%" + pattern + "%"
-			}
-			builder.args[len(builder.args)-1] = pattern
-			op := "LIKE"
-			if comparison.operator == "!~" {
-				op = "NOT LIKE"
-			}
-			return "(" + column + " " + op + " " + placeholder + ` ESCAPE '\')`, nil
-		}
-		if !comparison.literalLeft {
-			// Same substring semantics as strpos, but as one fully escaped LIKE
-			// pattern so a trigram index on the column can serve it.
-			needle, ok := value.(string)
-			if !ok {
-				return "", validation("filter", "type_mismatch")
-			}
-			builder.args[len(builder.args)-1] = "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(needle) + "%"
-			op := "LIKE"
-			if comparison.operator == "!~" {
-				op = "NOT LIKE"
-			}
-			return "(" + column + " " + op + " " + placeholder + ` ESCAPE '\')`, nil
-		}
-		column, placeholder = placeholder, column
-		comparisonSQL := "strpos(" + column + ", " + placeholder + ") > 0"
-		if comparison.operator == "!~" {
-			comparisonSQL = "NOT (" + comparisonSQL + ")"
-		}
-		return "(" + comparisonSQL + ")", nil
-	}
-	return "(" + column + " " + comparison.operator + " " + builder.placeholder(value) + ")", nil
-}
-
-func compileFieldComparison(left, right schema.Field, comparison filterComparison, leftColumn, rightColumn string) (string, error) {
-	if err := validateFieldComparison(left, right, comparison); err != nil {
-		return "", err
-	}
-	apply := func(field schema.Field, modifier, column string) (string, error) {
-		if modifier == "" {
-			return column, nil
-		}
-		if field.Type != schema.TypeText && field.Type != schema.TypeEditor {
-			return "", validation("filter", "unsupported_modifier")
-		}
-		switch modifier {
-		case "lower":
-			return "lower(" + column + ")", nil
-		case "length":
-			return "char_length(" + column + ")", nil
-		default:
-			return "", validation("filter", "unsupported_modifier")
-		}
-	}
-	var err error
-	leftColumn, err = apply(left, comparison.modifier, leftColumn)
-	if err != nil {
-		return "", err
-	}
-	rightColumn, err = apply(right, comparison.otherModifier, rightColumn)
-	if err != nil {
-		return "", err
-	}
-	if comparison.operator == "~" || comparison.operator == "!~" {
-		contains := "(strpos(" + leftColumn + ", " + rightColumn + ") > 0)"
-		if comparison.percentWildcard {
-			// PocketBase compatibility keeps PocketBase's own field contains:
-			// the other field's value is a LIKE pattern, so its '%' and '_'
-			// stay wildcards.
-			contains = "(" + leftColumn + " LIKE ('%' || " + rightColumn + " || '%') ESCAPE '\\')"
-		}
-		if comparison.operator == "!~" {
-			return "(NOT " + contains + ")", nil
-		}
-		return contains, nil
-	}
-	return "(" + leftColumn + " " + comparison.operator + " " + rightColumn + ")", nil
 }
 
 func renderRelationExists(

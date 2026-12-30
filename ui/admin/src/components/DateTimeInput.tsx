@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type T
 import { RiArrowLeftSLine, RiArrowRightSLine, RiCalendarLine } from "@remixicon/react";
 import { useLanguage, useT } from "../i18n";
 import { Button, IconButton } from "./Button";
-import { placeNear } from "./Popover";
+import { placeNear } from "./placeNear";
 
 // Native date inputs render differently per browser and OS locale (and datetime-local has no picker at all in some),
 // so dates are typed and shown in one fixed form, YYYY-MM-DD HH:mm:ss, with a calendar beside it whose month and
@@ -110,7 +110,7 @@ export function DateTimeInput({ value, onChange, time = true, utc = false, size,
 
   const onBeforeToggle = (event: ToggleEvent<HTMLDivElement>) => {
     const anchor = wrap.current?.getBoundingClientRect();
-    if (event.newState === "open" && panel.current && anchor) placeNear(panel.current, anchor, "start", panel.current.offsetWidth || 296);
+    if (event.newState === "open" && panel.current && anchor) placeNear(panel.current, anchor, panel.current.offsetWidth || 296);
   };
   const onToggle = (event: ToggleEvent<HTMLDivElement>) => {
     const opening = event.newState === "open";
@@ -160,7 +160,7 @@ export function DateTimeInput({ value, onChange, time = true, utc = false, size,
       >
         <RiCalendarLine size={16} aria-hidden />
       </button>
-      <div ref={panel} id={panelId} popover="auto" role="dialog" aria-label={t(time ? "date.chooseTime" : "date.choose")} className="popover date-picker" onBeforeToggle={onBeforeToggle} onToggle={onToggle}>
+      <div ref={panel} id={panelId} popover="auto" role="dialog" aria-label={t(time ? "date.chooseTime" : "date.choose")} className="anchored-panel date-picker" onBeforeToggle={onBeforeToggle} onToggle={onToggle}>
         {open && <DatePanel value={parseDateTime(text)} time={time} utc={utc} onChoose={choose} onClose={close} />}
       </div>
     </div>

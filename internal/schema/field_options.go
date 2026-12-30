@@ -27,11 +27,11 @@ func sameCanonicalDefault(previous, desired json.RawMessage) bool {
 func defaultSatisfiesOptions(typ FieldType, raw json.RawMessage, options FieldOptions) bool {
 	if typ == TypeText {
 		value, err := jsonvalue.String(raw)
-		return err == nil && fieldvalue.ValidateText(value, fieldValueOptions(options)) == ""
+		return err == nil && fieldvalue.ValidateText(value, options.ValueOptions()) == ""
 	}
 	if typ == TypeJSONB && len(options.AllowedValues) > 0 {
 		var values []string
-		return json.Unmarshal(raw, &values) == nil && values != nil && fieldvalue.ValidateSelection(values, fieldValueOptions(options)) == ""
+		return json.Unmarshal(raw, &values) == nil && values != nil && fieldvalue.ValidateSelection(values, options.ValueOptions()) == ""
 	}
 	if typ != TypeInteger && typ != TypeBigInt && typ != TypeNumeric {
 		return true
@@ -49,16 +49,25 @@ func defaultSatisfiesOptions(typ FieldType, raw json.RawMessage, options FieldOp
 			return false
 		}
 	}
-	return fieldvalue.ValidateNumeric(value, fieldValueOptions(options)) == ""
+	return fieldvalue.ValidateNumeric(value, options.ValueOptions()) == ""
 }
-func fieldValueOptions(o FieldOptions) fieldvalue.Options {
-	return fieldvalue.Options{MinLength: o.MinLength, MaxLength: o.MaxLength, MinSelect: o.MinSelect, MaxSelect: o.MaxSelect, Pattern: o.Pattern, Format: o.Format, AllowedDomains: o.AllowedDomains, DeniedDomains: o.DeniedDomains, AutogeneratePattern: o.AutogeneratePattern, AllowedValues: o.AllowedValues, Min: o.Min, Max: o.Max}
+
+// ValueOptions is the read-only view of constraints shared by schema checks,
+// generated values and record writes. Slice and pointer values belong to o.
+func (o FieldOptions) ValueOptions() fieldvalue.Options {
+	return fieldvalue.Options{
+		MinLength: o.MinLength, MaxLength: o.MaxLength, Pattern: o.Pattern, Format: o.Format,
+		AllowedDomains: o.AllowedDomains, DeniedDomains: o.DeniedDomains,
+		AutogeneratePattern: o.AutogeneratePattern, AllowedValues: o.AllowedValues,
+		MinSelect: o.MinSelect, MaxSelect: o.MaxSelect, Min: o.Min, Max: o.Max,
+	}
 }
+
 func fieldInputValueOptions(o *FieldOptions) fieldvalue.Options {
 	if o == nil {
 		return fieldvalue.Options{}
 	}
-	return fieldValueOptions(*o)
+	return o.ValueOptions()
 }
 func clonedInputOptions(o *FieldOptions) FieldOptions {
 	if o == nil {
@@ -90,16 +99,10 @@ func relationStorageName(collection string, field FieldInput) string {
 	return field.Name
 }
 func collectionNameByID(catalog Catalog, id uuid.UUID) (string, bool) {
-	if id == uuid.Nil {
-		return "", false
-	}
-	for name, collection := range catalog.Collections {
-		if collection.ID == id {
-			return name, true
-		}
-	}
-	return "", false
+	collection, found := catalog.CollectionByID(id)
+	return collection.Name, found
 }
+
 func collectionHasIncomingRelation(catalog Catalog, id uuid.UUID) bool {
 	for _, relation := range catalog.Incoming[id] {
 		if relation.SourceCollectionID != id {

@@ -14,17 +14,20 @@ import (
 // beyond that Go refuses the job rather than blocking the caller. Jobs live
 // only in memory and are lost if the process stops before they run.
 type Queue struct {
-	pending chan struct{}
-	running chan struct{}
+	workers int
 	timeout time.Duration
-	// panicked observes a contained job panic; it is set before use.
-	panicked func(context.Context)
 
-	mu     sync.Mutex
-	closed bool
-	active int
-	// idle is closed while no accepted job is unfinished.
-	idle chan struct{}
+	mu       sync.Mutex
+	closed   bool
+	active   int // running plus pending
+	pending  chan mailJob
+	idle     chan struct{} // closed when the last accepted job finishes
+	panicked func(context.Context)
+}
+
+type mailJob struct {
+	ctx context.Context
+	run func(context.Context)
 }
 
 // NewQueue returns a queue that runs at most workers jobs at once, holds at
@@ -35,58 +38,56 @@ func NewQueue(workers, capacity int, timeout time.Duration) *Queue {
 	if timeout <= 0 {
 		timeout = time.Minute
 	}
-	idle := make(chan struct{})
-	close(idle)
-	return &Queue{pending: make(chan struct{}, capacity), running: make(chan struct{}, workers), timeout: timeout, idle: idle}
+	return &Queue{workers: workers, pending: make(chan mailJob, capacity-workers), timeout: timeout}
 }
 
 // Go accepts job without waiting for it and reports whether it was accepted.
 // The job's context keeps the values of ctx but not its cancellation, so it
-// outlives the request that queued it, and it is cancelled after the queue's
-// timeout. A panicking job is contained.
+// outlives the request that queued it. The timeout starts when a worker is
+// available. A panicking job is contained.
 func (q *Queue) Go(ctx context.Context, job func(context.Context)) bool {
 	if q == nil || job == nil {
 		return false
 	}
 	q.mu.Lock()
-	if q.closed {
-		q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.closed || q.active >= q.workers+cap(q.pending) {
 		return false
 	}
-	select {
-	case q.pending <- struct{}{}:
-	default:
-		q.mu.Unlock()
-		return false
-	}
+	work := mailJob{ctx: context.WithoutCancel(ctx), run: job}
 	if q.active == 0 {
 		q.idle = make(chan struct{})
 	}
 	q.active++
-	q.mu.Unlock()
-	detached := context.WithoutCancel(ctx)
-	go func() {
-		defer q.finish()
-		defer func() { <-q.pending }()
-		q.running <- struct{}{}
-		defer func() { <-q.running }()
-		jobCtx, cancel := context.WithTimeout(detached, q.timeout)
-		defer cancel()
-		defer func() {
-			if recovered := recover(); recovered != nil && q.panicked != nil {
-				q.panicked(jobCtx)
-			}
-		}()
-		job(jobCtx)
-	}()
+	if q.active <= q.workers {
+		go q.execute(work, q.panicked)
+	} else {
+		// Only jobs beyond the worker limit occupy the buffer. Admission
+		// and handoff both hold mu, so an accepted job always has space.
+		q.pending <- work
+	}
 	return true
+}
+
+func (q *Queue) execute(work mailJob, panicked func(context.Context)) {
+	defer q.finish()
+	ctx, cancel := context.WithTimeout(work.ctx, q.timeout)
+	defer cancel()
+	defer func() {
+		if recovered := recover(); recovered != nil && panicked != nil {
+			panicked(ctx)
+		}
+	}()
+	work.run(ctx)
 }
 
 // OnPanic sets a function told about each contained job panic, so a crashing
 // mail job is visible to the operator. Call it before the first Go.
 func (q *Queue) OnPanic(observe func(context.Context)) {
 	if q != nil {
+		q.mu.Lock()
 		q.panicked = observe
+		q.mu.Unlock()
 	}
 }
 
@@ -94,17 +95,37 @@ func (q *Queue) finish() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.active--
-	if q.active == 0 {
+	if len(q.pending) > 0 {
+		// Hand the slot directly to the next accepted job, including
+		// during shutdown. Waiting jobs need no goroutine or timer.
+		go q.execute(<-q.pending, q.panicked)
+	} else if q.active == 0 {
 		close(q.idle)
 	}
 }
 
 // Wait blocks until every accepted job has finished or ctx ends.
 func (q *Queue) Wait(ctx context.Context) error {
+	return q.wait(ctx, false)
+}
+
+// Close stops accepting jobs and waits like Wait for the accepted ones.
+func (q *Queue) Close(ctx context.Context) error {
+	return q.wait(ctx, true)
+}
+
+func (q *Queue) wait(ctx context.Context, closeQueue bool) error {
 	if q == nil {
 		return nil
 	}
 	q.mu.Lock()
+	if closeQueue {
+		q.closed = true
+	}
+	if q.active == 0 {
+		q.mu.Unlock()
+		return nil
+	}
 	idle := q.idle
 	q.mu.Unlock()
 	select {
@@ -113,15 +134,4 @@ func (q *Queue) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// Close stops accepting jobs and waits like Wait for the accepted ones.
-func (q *Queue) Close(ctx context.Context) error {
-	if q == nil {
-		return nil
-	}
-	q.mu.Lock()
-	q.closed = true
-	q.mu.Unlock()
-	return q.Wait(ctx)
 }

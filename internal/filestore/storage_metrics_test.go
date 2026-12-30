@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +45,30 @@ func TestStorageCallsReportBoundedOutcomes(t *testing.T) {
 		if event.Operation() != want[index].operation || event.Outcome() != want[index].outcome ||
 			event.Component() != observability.ComponentStorage {
 			t.Fatalf("event %d = %s/%s/%s", index, event.Component(), event.Operation(), event.Outcome())
+		}
+	}
+}
+
+func TestSizedAndStreamingWritesChargeOneOperationPerCall(t *testing.T) {
+	recorder := &storageRecorder{}
+	controller := &StorageController{recorder: recorder}
+	store := &sizedRecordingStore{migrationMemoryStore: migrationMemoryStore{values: map[string][]byte{}}, sizes: map[string]int64{}}
+	ctx := context.WithValue(t.Context(), storageLeaseContextKey{}, storageLease{controller: controller, store: store})
+	if err := controller.PutSized(ctx, "known", strings.NewReader("abc"), 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Put(ctx, "stream", strings.NewReader("xyz")); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.sizes) != 1 || store.sizes["known"] != 3 || string(store.values["stream"]) != "xyz" {
+		t.Fatalf("sizes=%v data=%v", store.sizes, store.values)
+	}
+	if len(recorder.events) != 2 {
+		t.Fatalf("events=%v", recorder.events)
+	}
+	for _, event := range recorder.events {
+		if event.Operation() != observability.OperationStoragePut || event.Outcome() != observability.OutcomeSuccess {
+			t.Fatalf("event=%v", event)
 		}
 	}
 }

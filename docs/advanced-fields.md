@@ -62,7 +62,10 @@ Argon2id is irreversible, so changing password length or pattern options cannot 
 
 All four logical types and their options round-trip through catalog responses and `pgbase.schema/v1` export/import. Editor and geoPoint fixed defaults may appear in exported documents and import only when they match their exact zero value. Unsupported options are rejected rather than discarded.
 
-Numeric fields accept `field+` and `field-` mutation keys. Select and relation
+Numeric fields accept `field+` and `field-` mutation keys. On an `integer`
+field, both a supplied number and the increment or decrement must be signed
+32-bit JSON integers. A `null` increment or decrement is invalid. The field's
+configured minimum and maximum apply to the final result. Select and relation
 fields accept `field+` (append), `+field` (prepend), and `field-` (remove).
 Removing the current value of a single select or single relation clears the
 field to `null`, as an explicit `null` would; a required field then reports

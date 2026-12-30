@@ -47,14 +47,14 @@ export async function typedRecords(): Promise<void> {
 
   await posts.create({ title: "Hello", price: "9.99", place: { lon: 1, lat: 2 }, author: "author-id" }, "typed-create-0001");
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", big_count: null, featured: null, published_at: null, "views+": 1 }, "typed-create-0002");
-  // Non-required editor, geoPoint, multi-select and multiple relation fields may
+  // Non-required editor, geoPoint and multiple relation fields may
   // be omitted, but the server rejects null for them with 422.
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", body: "<p>x</p>", venue: { lon: 1, lat: 1 }, tags: ["news"], editors: [] }, "typed-create-0009");
   // @ts-expect-error editor input rejects null (type_mismatch).
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", body: null }, "typed-create-0010");
   // @ts-expect-error geoPoint input rejects null (type_mismatch).
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", venue: null }, "typed-create-0011");
-  // @ts-expect-error multi-select jsonb input rejects null (select_invalid_value).
+  // Explicit null clears an optional multi-select, even when it has a default.
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", tags: null }, "typed-create-0012");
   // @ts-expect-error multiple relation input rejects null (relation_invalid_value).
   await posts.create({ title: "Hi", price: "1", place: { lon: 0, lat: 0 }, author: "a", editors: null }, "typed-create-0013");
@@ -103,4 +103,40 @@ export async function typedRecords(): Promise<void> {
   void [displayName, karma];
   // @ts-expect-error password profile attributes are never returned.
   void profile.pin;
+}
+
+export async function projectedRecords(fields: string, options: { fields?: string }) {
+  const page = await posts.list({ fields: "id" });
+  assertType<Equal<typeof page.items[number], Pick<PostsRecord, "id">>>();
+  // @ts-expect-error Only id was requested.
+  page.items[0].title.toUpperCase();
+  const numbered = await posts.getList(1, 30, { fields: "title,price" });
+  assertType<Equal<typeof numbered.items[number], Pick<PostsRecord, "title" | "price">>>();
+  const record = await posts.get("id", { fields: "title" });
+  assertType<Equal<typeof record, Pick<PostsRecord, "title">>>();
+  const result = await posts.getWithETag("id", { fields: "id" });
+  // @ts-expect-error ETag metadata does not add other record fields.
+  void result.record.title;
+  const dynamic = await posts.get("id", { fields });
+  assertType<Equal<typeof dynamic, Partial<PostsRecord>>>();
+  const optional = await posts.list(options);
+  assertType<Equal<typeof optional.items[number], Partial<PostsRecord>>>();
+  const full = await posts.list({ limit: 10 });
+  assertType<Equal<typeof full.items[number], PostsRecord>>();
+  const created = await posts.create({ title: "a", price: "1", place: { lon: 0, lat: 0 }, author: "a" }, "projected-create-01", { fields: "id" });
+  // @ts-expect-error A projected create returns only id.
+  void created.title;
+  const updated = await posts.updateWithETag("id", { title: "b" }, '"etag"', { fields: "title" });
+  if (!updated.enrichmentFailed) {
+    // @ts-expect-error The projected update omits price.
+    void updated.record.price;
+  }
+  const batch = await typed.batch<PostsRecord>([], { fields: "id" });
+  assertType<Equal<typeof batch.results[number]["record"], Partial<PostsRecord> | undefined>>();
+  const requests = await typed.batchRequests<PostsRecord>([], { fields: "id" });
+  assertType<Equal<typeof requests.results[number]["body"], Partial<PostsRecord> | undefined>>();
+  for await (const item of typed.iterate<PostsRecord>("posts", { fields: "id" })) {
+    // @ts-expect-error Iteration cannot assume a full response.
+    item.title.toUpperCase();
+  }
 }

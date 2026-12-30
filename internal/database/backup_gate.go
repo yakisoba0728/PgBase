@@ -39,14 +39,9 @@ func TryBackupGate(ctx context.Context, databaseURL string, exclusive, allowInse
 	if exclusive {
 		query = `select pg_try_advisory_lock($1)`
 	}
-	var acquired bool
-	if err := conn.QueryRow(ctx, query, backupGateKey).Scan(&acquired); err != nil {
+	if err := checkGate(conn.QueryRow(ctx, query, backupGateKey)); err != nil {
 		_ = conn.Close(context.Background())
 		return nil, err
-	}
-	if !acquired {
-		_ = conn.Close(context.Background())
-		return nil, ErrBackupGateBusy
 	}
 	return &BackupGate{conn: conn}, nil
 }
@@ -82,8 +77,19 @@ func (g *BackupGate) restoreLock(ctx context.Context, sql string) error {
 	if g.conn == nil {
 		return errors.New("PostgreSQL writer gate is closed")
 	}
+	return checkGate(g.conn.QueryRow(ctx, sql, managedRestoreGateKey))
+}
+
+// Request and coordination connections hold the writer gate for the lifetime
+// of the PostgreSQL session.
+func admitWriter(ctx context.Context, conn *pgx.Conn) error {
+	return checkGate(conn.QueryRow(ctx, `select pg_catalog.pg_try_advisory_lock_shared($1)`, backupGateKey))
+}
+
+// Advisory functions distinguish a negative result from a query error.
+func checkGate(row pgx.Row) error {
 	var acquired bool
-	if err := g.conn.QueryRow(ctx, sql, managedRestoreGateKey).Scan(&acquired); err != nil {
+	if err := row.Scan(&acquired); err != nil {
 		return err
 	}
 	if !acquired {

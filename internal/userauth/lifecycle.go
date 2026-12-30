@@ -178,16 +178,12 @@ func (s *Service) ChangePassword(ctx context.Context, id uuid.UUID, currentPassw
 		return err
 	}
 	shapeValid := validatePassword(currentPassword) == nil && lookupErr == nil && user.Active
-	verifyHash, verifyPassword := currentHash, currentPassword
-	if !shapeValid {
-		verifyHash, verifyPassword = dummyPasswordHash, dummyPassword
-	}
-	verifyErr := s.passwords.Verify(verifyHash, verifyPassword)
-	if verifyErr != nil && !isPasswordMismatch(verifyErr) {
+	matches, err := s.verifyPasswordCandidate(currentHash, currentPassword, shapeValid)
+	if err != nil {
 		releasePassword()
-		return verifyErr
+		return err
 	}
-	if !shapeValid || verifyErr != nil {
+	if !matches {
 		releasePassword()
 		if err := s.recordFailures(ctx, buckets, now); err != nil {
 			return err

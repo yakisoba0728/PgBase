@@ -34,16 +34,11 @@ func RunWindowsHelper(request WindowsHelperRequest) error {
 		_ = lock.Close()
 		return ErrInvalidInput
 	}
-	defer func() { _ = lock.Close() }()
-	if err = acquireLock(lock); err != nil {
-		return err
-	}
-	defer func() { _ = releaseLock(lock) }()
-	executableLock, err := acquireUpdateExecutableLock(target)
+	release, err := acquireInstallationLocks(lock, target)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = closeExecutableLock(executableLock) }()
+	defer release()
 	entry, err := loadJournal(state)
 	if err != nil || entry.Phase != "replacement_started" || entry.Target != filepath.Base(target) || entry.Candidate != request.Candidate {
 		return ErrRecoveryRequired
@@ -56,28 +51,6 @@ func RunWindowsHelper(request WindowsHelperRequest) error {
 	if build, probeErr := ProbeBinary(context.Background(), candidate); probeErr != nil || !sameBuild(build, entry.New) {
 		return ErrProbeFailed
 	}
-	if err = replaceFile(candidate, target); err != nil {
-		return ErrReplaceFailed
-	}
-	entry.Phase = "replacement_visible"
-	if err = writeJournal(state, entry); err != nil {
-		return err
-	}
-	if digest, _, digestErr := fileDigestAndMode(target); digestErr != nil || digest != entry.NewSHA256 {
-		if _, rollbackErr := rollbackLocked(context.Background(), state, target, entry, ProbeBinary); rollbackErr != nil {
-			return rollbackErr
-		}
-		return ErrProbeFailed
-	}
-	if build, probeErr := ProbeBinary(context.Background(), target); probeErr != nil || !sameBuild(build, entry.New) {
-		if _, rollbackErr := rollbackLocked(context.Background(), state, target, entry, ProbeBinary); rollbackErr != nil {
-			return rollbackErr
-		}
-		return ErrProbeFailed
-	}
-	entry.Phase = "committed"
-	if err = writeJournal(state, entry); err != nil {
-		return err
-	}
-	return nil
+	_, err = publishCandidate(context.Background(), state, target, entry, ProbeBinary, nil)
+	return err
 }

@@ -3,17 +3,12 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yakisoba0728/PgBase/internal/backup"
-	"github.com/yakisoba0728/PgBase/internal/config"
 	"github.com/yakisoba0728/PgBase/internal/database"
-	"github.com/yakisoba0728/PgBase/internal/observability"
-	"github.com/yakisoba0728/PgBase/pgbase"
 )
 
 func runBackup(ctx context.Context, args []string, env environment, streams IO) (resultErr error) {
@@ -21,10 +16,9 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 		return backupUsage()
 	}
 	operation := args[0]
-	flags := flag.NewFlagSet("backup "+operation, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("backup " + operation)
 	directory := flags.String("directory", "", "")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *directory == "" {
+	if !parseFlagsOnly(flags, args[1:]) || *directory == "" {
 		return backupUsage()
 	}
 	if operation == "verify" {
@@ -35,15 +29,10 @@ func runBackup(ctx context.Context, args []string, env environment, streams IO) 
 		_, err = fmt.Fprintf(streams.stdout(), "backup verified: PostgreSQL %d, %d files, created %s\n", manifest.PostgreSQLMajor, len(manifest.Files), manifest.CreatedAt.Format("2006-01-02T15:04:05Z"))
 		return err
 	}
-	options, err := config.LoadEnv(env)
+	options, err := databaseOptions(env, streams)
 	if err != nil {
-		return invalidConfiguration(err)
+		return err
 	}
-	options, err = pgbase.ResolveActiveRestoreTarget(options)
-	if err != nil {
-		return invalidConfiguration(err)
-	}
-	options.Logger = observability.NewJSONLogger(streams.stderr())
 	files := ""
 	if options.Files.Driver != "" {
 		if options.Files.Driver != "local" {

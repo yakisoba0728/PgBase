@@ -1,47 +1,9 @@
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html,
-body {
-  margin: 0;
-}
-
 body {
   min-height: 100dvh;
-  background: var(--bg);
-  color: var(--text);
-  font: var(--font-size) / var(--line-height) var(--font);
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizelegibility;
   scrollbar-color: var(--surface-3) transparent;
 }
 
-/* Korean breaks between words, not inside them; a run too long for its line (an id, a URL) still wraps anywhere.
-   Rules that set their own word-break (break-all for tokens and code) keep it. */
-:root:lang(ko) {
-  word-break: keep-all;
-  overflow-wrap: anywhere;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-a {
-  color: inherit;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
+:where(a:not([class])) {
   color: inherit;
 }
 
@@ -62,12 +24,6 @@ textarea {
   height: var(--icon-lg);
 }
 
-code,
-kbd,
-.mono {
-  font-family: var(--font-mono);
-}
-
 /* A key cap: a hairline edge and a slightly heavier bottom, so it reads as a key and not a chip. */
 kbd {
   display: inline-block;
@@ -84,23 +40,8 @@ kbd {
   box-shadow: inset 0 0 0 1px var(--border-control), inset 0 -1px 0 var(--border-control);
 }
 
-::selection {
-  background: color-mix(in srgb, var(--accent), transparent 72%);
-}
-
 * {
   scrollbar-width: thin;
-}
-
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-/* Figures line up in every table and stat. */
-table,
-.mono {
-  font-variant-numeric: tabular-nums;
 }
 
 .link {
@@ -132,23 +73,6 @@ table,
   white-space: nowrap;
 }
 
-/* The one reduced-motion rule (tokens.css also zeroes travel distances; app/transitions.ts skips view transitions and
-   FLIP): everything changes at once, with no delay. */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after,
-  ::view-transition-group(*),
-  ::view-transition-old(*),
-  ::view-transition-new(*) {
-    transition-duration: 0s !important;
-    transition-delay: 0s !important;
-    animation-duration: 0s !important;
-    animation-delay: 0s !important;
-    animation-iteration-count: 1 !important;
-  }
-}
-
 /* View transitions (toast and pane exits) only move what is named: the page itself is never snapshotted,
    and clicks pass through the transition layer to the live page underneath. */
 :root {
@@ -163,7 +87,7 @@ table,
    Route: the main area cross-fades (the old one leaves with a small lift, the new one fades in under the live
    entrance of its body), and the page title morphs on its own so it reads as one heading that changed; the
    navigation is never captured, so it stays put. Guest (signing in or out) and theme: the whole page cross-fades. */
-:root[data-vt="route"] .main {
+:root[data-vt="route"] .shell-main {
   view-transition-name: main;
 }
 
@@ -375,8 +299,7 @@ button.link {
   cursor: pointer;
 }
 
-/* The one eyebrow label: small uppercase group titles (navigation groups, API and rule reference). */
-.nav-group-title,
+/* Compact headings in the API, rules and shortcut references. */
 .api-pane h3,
 .rules-ref-group h3,
 .shortcuts h3 {
@@ -385,23 +308,4 @@ button.link {
   font-weight: var(--weight-bold);
   letter-spacing: 0.04em;
   text-transform: uppercase;
-}
-
-.wordmark {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-8);
-  font-weight: var(--weight-bold);
-  letter-spacing: -0.02em;
-}
-
-/* Slightly taller than the text so the icon and the name read as one mark. */
-.brand-mark {
-  flex: none;
-  width: auto;
-  height: 1.1em;
-}
-
-.wordmark b {
-  color: var(--accent);
 }

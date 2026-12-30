@@ -14,6 +14,7 @@ function renderFeed() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter([{ path: "*", element: <RunningFeed /> }]);
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  return client;
 }
 
 beforeEach(() => {
@@ -33,8 +34,10 @@ it("settles discovery for the tab when a lookup is refused, so the 404 is not as
 
 it("keeps discovery for the next load when the session ended", async () => {
   vi.spyOn(schema, "listSchemaOperations").mockRejectedValue(new ApiError(401, "unauthorized", "gone"));
-  renderFeed();
-  await waitFor(() => expect(schema.listSchemaOperations).toHaveBeenCalled());
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  const client = renderFeed();
+  await waitFor(() => {
+    expect(client.getQueryState(["schema-operations", "discovery"])?.error).toMatchObject({ status: 401 });
+    expect(client.getQueryData(["storage", "migration", "latest"])).toBeNull();
+  });
   expect(sessionStorage.getItem(flag)).toBeNull();
 });

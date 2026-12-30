@@ -38,20 +38,9 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err := s.ready(); err != nil {
 		return Status{}, err
 	}
-	var status Status
-	err := database.Retry(ctx, func() error {
-		return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-			if err := pinSchemaShared(ctx, tx); err != nil {
-				return err
-			}
-			if err := requireCompleteInstallation(ctx, tx); err != nil {
-				return err
-			}
-			var err error
-			status, err = scanStatus(tx.QueryRow(ctx, capabilitySelect))
-			return err
-		})
-	}, nil)
+	status, err := runPinned(ctx, s, pgx.TxOptions{}, pinSchemaShared, func(tx pgx.Tx) (Status, error) {
+		return scanStatus(tx.QueryRow(ctx, capabilitySelect))
+	})
 	if err != nil {
 		return Status{}, fmt.Errorf("read record membership status: %w", err)
 	}

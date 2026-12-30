@@ -16,6 +16,8 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/realtime"
 )
 
+const defaultShutdownTimeout = 15 * time.Second
+
 const (
 	maximumAdminSessionTTL = 12 * time.Hour
 	// The setup endpoint has a 16 KiB body ceiling. Capping the configured
@@ -149,7 +151,7 @@ func (o Options) Normalized() (Options, error) {
 		o.StatementTimeout = 5 * time.Second
 	}
 	if o.ShutdownTimeout == 0 {
-		o.ShutdownTimeout = 15 * time.Second
+		o.ShutdownTimeout = defaultShutdownTimeout
 	}
 	if o.SchemaApplyTimeout == 0 {
 		o.SchemaApplyTimeout = 10 * time.Minute

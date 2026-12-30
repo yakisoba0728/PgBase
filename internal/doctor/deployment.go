@@ -8,11 +8,6 @@ import (
 	"github.com/yakisoba0728/PgBase/internal/database"
 )
 
-// SeverityWarning marks an advisory finding: a deployment risk the operator
-// should see, which does not make the report fail. Report.OK only reflects
-// error findings.
-const SeverityWarning = "warning"
-
 const (
 	superuserRoleCode    = "database_role_superuser"
 	superuserRoleMessage = "The connected PostgreSQL role is a superuser. Restoring a backup executes the archive's SQL with this role, " +
@@ -76,8 +71,4 @@ func PoolWarnings(maxConns int32, gomaxprocs int) []Finding {
 			"(one request connection per CPU plus headroom for background work), so requests can queue behind background work. "+
 			"Remove pool_max_conns from PGBASE_DATABASE_URL to use the default of %d, or raise it (see docs/deployment.md)",
 		maxConns, minimum, max(gomaxprocs, 1), database.DefaultPoolConnections(gomaxprocs)))}
-}
-
-func warning(code, message string) Finding {
-	return Finding{Severity: SeverityWarning, Code: code, Message: message}
 }

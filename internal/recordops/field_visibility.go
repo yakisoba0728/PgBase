@@ -28,10 +28,7 @@ func projectMutationResult(collection schema.Collection, principal Principal, re
 	if principal.Kind == PrincipalAdministrator || result == nil || result.Record == nil {
 		return
 	}
-	data := make(map[string]any, len(result.Record.Data))
-	for key, value := range result.Record.Data {
-		data[key] = value
-	}
+	data := cloneRecordData(result.Record.Data)
 	for _, field := range collection.Fields {
 		if field.Hidden {
 			delete(data, field.Name)

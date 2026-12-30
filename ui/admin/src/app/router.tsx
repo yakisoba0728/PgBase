@@ -1,15 +1,15 @@
 import { createBrowserRouter, Navigate, type RouterNavigateOptions, type To } from "react-router";
-import { LoginScreen } from "../guest/LoginScreen";
-import { ResetPasswordScreen } from "../guest/ResetPasswordScreen";
-import { SetupScreen } from "../guest/SetupScreen";
-import { NotFoundPage } from "../pages/NotFoundPage";
-import { AppShell } from "./AppShell";
-import { ExtensionScreenPage } from "./extensions";
 import { RequireAuth } from "./guard";
-import { screen } from "./screens";
+import { preloadScreen, screen } from "./screens";
 import { markTransition, navigationTransition, routeTransition } from "./transitions";
 
 // Each screen is its own chunk, loaded on first visit (or ahead, see screens.ts); the shell's Suspense shows the loader meanwhile.
+const AppShell = screen(null, () => import("./AppShell"), "AppShell");
+const LoginScreen = screen("login", () => import("../guest/LoginScreen"), "LoginScreen");
+const SetupScreen = screen("setup", () => import("../guest/SetupScreen"), "SetupScreen");
+const ResetPasswordScreen = screen("reset-password", () => import("../guest/ResetPasswordScreen"), "ResetPasswordScreen");
+const ExtensionScreenPage = screen("ext", () => import("./extensions"), "ExtensionScreenPage");
+const NotFoundPage = screen(null, () => import("../pages/NotFoundPage"), "NotFoundPage");
 const CollectionPage = screen("collections", () => import("../pages/CollectionPage"), "CollectionPage");
 const CollectionsIndexPage = screen("collections", () => import("../pages/CollectionPage"), "CollectionsIndexPage");
 const NewCollectionPage = screen("new-collection", () => import("../pages/NewCollectionPage"), "NewCollectionPage");
@@ -65,6 +65,19 @@ export const router = createBrowserRouter(
   ],
   { basename: "/admin" },
 );
+
+// Start downloads alongside the dictionary and session check. Public routes
+// need only their own form. Keep list queries and the shell off their path.
+export function warmInitialRoute(guarded: boolean) {
+  const { pathname, search, key } = router.state.location;
+  const path = pathname.slice((router.basename ?? "").length);
+  preloadScreen(guarded && (!path || path === "/") ? "/collections" : path);
+  if (!guarded) return;
+  AppShell.preload();
+  void import("./prefetch").then(({ prefetchData }) => {
+    if (router.state.location.key === key) prefetchData(path, search);
+  }).catch(() => {});
+}
 
 // Path changes play a view transition (base.css names what they snapshot); search-only changes (filters, the open
 // record) and sibling tabs (Page.tsx slides those) do not. Every link and navigate() call goes through here.

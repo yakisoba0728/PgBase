@@ -140,3 +140,30 @@ func TestResolveInputModifiersRemoveClearsSingleValueFields(t *testing.T) {
 		t.Fatalf("direct then remove validation = %v", err)
 	}
 }
+
+func TestIntegerModifiersValidateOperandsBeforeArithmetic(t *testing.T) {
+	collection := schema.Collection{Fields: []schema.Field{{Name: "count", Type: schema.TypeInteger}}}
+	for _, raw := range []string{`"2"`, `2.0000000000000001`, `2e0`, `2147483648`, `-2147483649`} {
+		for _, op := range []string{"count+", "count-"} {
+			input := map[string]json.RawMessage{"count": json.RawMessage(raw), op: json.RawMessage(`1`)}
+			if _, err := resolveInputModifiers(collection, input, nil); err == nil {
+				t.Errorf("accepted %s with %s", raw, op)
+			}
+		}
+	}
+	for _, op := range []string{"count+", "count-"} {
+		if _, err := resolveInputModifiers(collection, map[string]json.RawMessage{op: json.RawMessage(" null ")}, nil); err == nil {
+			t.Errorf("accepted null for %s", op)
+		}
+	}
+}
+
+func TestDirectJSONBPreservesPostgresNumbers(t *testing.T) {
+	collection := schema.Collection{Fields: []schema.Field{{Name: "data", Type: schema.TypeJSONB}}}
+	const document = `{"mass":1e309,"exact":9007199254740993}`
+	input := map[string]json.RawMessage{"data": json.RawMessage(document)}
+	got, err := resolveInputModifiers(collection, input, nil)
+	if err != nil || string(got["data"]) != document {
+		t.Fatalf("resolved JSONB = %s, err=%v", got["data"], err)
+	}
+}

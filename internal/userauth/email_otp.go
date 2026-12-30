@@ -182,13 +182,12 @@ func (s *Service) CompleteEmailOTPInCollection(ctx context.Context, collectionID
 		return Session{}, err
 	}
 	defer reservation.refund(ctx)
-	var issued Session
-	var operationErr error
+	var result signInResult
 	var wrongCode bool
 	err = s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var enabled bool
 		if err := tx.QueryRow(ctx, `select otp_enabled from pgbase_meta.auth_collection_policies where auth_collection_id=$1 for share`, collectionID).Scan(&enabled); err != nil || !enabled {
-			operationErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
 		var user User
@@ -197,7 +196,7 @@ func (s *Service) CompleteEmailOTPInCollection(ctx context.Context, collectionID
 		var keyVersion string
 		err := scanSessionUser(tx.QueryRow(ctx, `select `+sessionUserColumns+`,o.code_hash,o.token_key_version,o.attempts,o.max_attempts from pgbase_meta.user_email_otps o join pgbase_meta.users u on u.id=o.user_id where o.id=$1 and o.auth_collection_id=$2 and o.consumed_at is null and o.expires_at>CURRENT_TIMESTAMP and u.active for update of o,u`, id, collectionID), &user, &stored, &keyVersion, &attempts, &maxAttempts)
 		if errors.Is(err, pgx.ErrNoRows) {
-			operationErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
 		if err != nil {
@@ -207,12 +206,12 @@ func (s *Service) CompleteEmailOTPInCollection(ctx context.Context, collectionID
 		if keyVersion != "" {
 			var cipher []byte
 			if e := tx.QueryRow(ctx, `select key_ciphertext from pgbase_meta.auth_token_policies where auth_collection_id=$1 and purpose='otp' and key_version=$2`, collectionID, keyVersion).Scan(&cipher); e != nil {
-				operationErr = ErrInvalidCredentials
+				result.authErr = ErrInvalidCredentials
 				return nil
 			}
 			key, e := s.decrypt("auth-token-policy:otp", cipher)
 			if e != nil {
-				operationErr = ErrInvalidCredentials
+				result.authErr = ErrInvalidCredentials
 				return nil
 			}
 			expected = keyedDigest(key, emailOTPDomain(id, user.Email), code)
@@ -220,27 +219,18 @@ func (s *Service) CompleteEmailOTPInCollection(ctx context.Context, collectionID
 		if !hmac.Equal(stored, expected) {
 			attempts++
 			_, err = tx.Exec(ctx, `update pgbase_meta.user_email_otps set attempts=$2,consumed_at=case when $2>=max_attempts then CURRENT_TIMESTAMP else null end where id=$1`, id, attempts)
-			operationErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			wrongCode = true
 			return err
 		}
 		if err := s.enforceAuthRuleForSession(ctx, tx, user.AuthCollectionID, user.ID); err != nil {
-			operationErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
 		if _, err = tx.Exec(ctx, `update pgbase_meta.user_email_otps set consumed_at=CURRENT_TIMESTAMP where id=$1`, id); err != nil {
 			return err
 		}
-		active, requiredErr := s.mfaRequiredTx(ctx, tx, user)
-		if requiredErr != nil {
-			return requiredErr
-		}
-		if active {
-			challenge, e := s.insertMFAChallenge(ctx, tx, user.ID, now)
-			operationErr = challenge
-			return e
-		}
-		issued, err = s.insertSession(ctx, tx, user, now)
+		result, err = s.issueSignInTx(ctx, tx, user, now)
 		return err
 	})
 	if err != nil {
@@ -249,16 +239,16 @@ func (s *Service) CompleteEmailOTPInCollection(ctx context.Context, collectionID
 	// With an authentic id every refusal spends the budget, whether or not a
 	// stored code exists, is live or still has attempts: an unknown address
 	// never has one, so anything narrower would tell the two apart.
-	if wrongCode || authentic && errors.Is(operationErr, ErrInvalidCredentials) {
+	if wrongCode || authentic && errors.Is(result.authErr, ErrInvalidCredentials) {
 		if err := reservation.fail(); err != nil {
 			return Session{}, err
 		}
 	}
-	if operationErr != nil {
-		return Session{}, operationErr
+	if result.authErr != nil {
+		return Session{}, result.authErr
 	}
-	s.recordIssuedAuthOrigin(ctx, issued, now)
-	return issued, nil
+	s.recordIssuedAuthOrigin(ctx, result.session, now)
+	return result.session, nil
 }
 
 // An OTP id stays a version 4 UUID but carries, without storage, which budget

@@ -2,12 +2,10 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,13 +43,8 @@ type authenticatedUser struct {
 func userSessionMiddleware(auth UserAuth, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		values := r.Header.Values("Authorization")
-		if len(values) != 1 || len(values[0]) > 256 {
-			writeUserAuthError(w, r, userauth.ErrInvalidCredentials)
-			return
-		}
-		parts := strings.Fields(values[0])
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		token, ok := sessionBearerToken(r.Header)
+		if !ok {
 			writeUserAuthError(w, r, userauth.ErrInvalidCredentials)
 			return
 		}
@@ -59,7 +52,7 @@ func userSessionMiddleware(auth UserAuth, next http.Handler) http.Handler {
 			writeUserAuthError(w, r, errors.New("user authentication unavailable"))
 			return
 		}
-		principal, err := auth.Authenticate(r.Context(), parts[1])
+		principal, err := auth.Authenticate(r.Context(), token)
 		if err != nil {
 			writeUserAuthError(w, r, err)
 			return
@@ -71,7 +64,7 @@ func userSessionMiddleware(auth UserAuth, next http.Handler) http.Handler {
 		if metadata, ok := r.Context().Value(requestLogContextKey{}).(*requestLogContext); ok && metadata.includeAuth {
 			metadata.authKind, metadata.authID = "user", principal.User.ID.String()
 		}
-		ctx := context.WithValue(r.Context(), userPrincipalKey{}, authenticatedUser{principal: principal, token: parts[1]})
+		ctx := context.WithValue(r.Context(), userPrincipalKey{}, authenticatedUser{principal: principal, token: token})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -89,18 +82,8 @@ func (e userEndpoints) credentials(register bool) http.Handler {
 			writeAPIError(w, r, APIError{Status: http.StatusForbidden, Code: "registration_disabled", Message: "User registration is disabled"})
 			return
 		}
-		var input struct {
-			Email    string          `json:"email"`
-			Password string          `json:"password"`
-			Fields   json.RawMessage `json:"fields"`
-		}
-		if err := decodeStrictJSON(r, &input); err != nil || !register && input.Fields != nil {
-			writeUserAuthError(w, r, userauth.ErrValidation)
-			return
-		}
-		address, ok := clientAddress(r, e.dependencies.trustedProxies())
+		input, address, ok := e.dependencies.readCredentials(w, r, register)
 		if !ok {
-			writeUserAuthError(w, r, userauth.ErrValidation)
 			return
 		}
 		auth := e.dependencies.UserAuth
@@ -110,18 +93,12 @@ func (e userEndpoints) credentials(register bool) http.Handler {
 		}
 		var session userauth.Session
 		var err error
-		status := http.StatusOK
 		if register {
 			session, err = registerWithFields(r.Context(), auth, input.Email, input.Password, address, input.Fields)
-			status = http.StatusCreated
 		} else {
 			session, err = auth.Login(r.Context(), input.Email, input.Password, address)
 		}
-		if err != nil {
-			writeUserAuthError(w, r, err)
-			return
-		}
-		writeAuthProjectedJSON(w, status, projection, userSessionResponse{Token: session.RawToken, User: publicUser(session.User), ExpiresAt: session.ExpiresAt})
+		writeCredentialSession(w, r, projection, register, session, err)
 	})
 }
 
@@ -149,12 +126,19 @@ type userSessionResponse struct {
 	ImpersonatingAdministratorID string       `json:"impersonatingAdministratorId,omitempty"`
 }
 
+// Initial sign-in responses contain only the token, public user and expiry.
+// Refresh and impersonation additionally describe the acting administrator.
+func signInSession(session userauth.Session) userSessionResponse {
+	return userSessionResponse{Token: session.RawToken, User: publicUser(session.User), ExpiresAt: session.ExpiresAt}
+}
+
 func userSessionFromResult(session userauth.Session) userSessionResponse {
-	actor := ""
+	response := signInSession(session)
+	response.Impersonated = session.Impersonated
 	if session.ImpersonatingAdministratorID != uuid.Nil {
-		actor = session.ImpersonatingAdministratorID.String()
+		response.ImpersonatingAdministratorID = session.ImpersonatingAdministratorID.String()
 	}
-	return userSessionResponse{Token: session.RawToken, User: publicUser(session.User), ExpiresAt: session.ExpiresAt, Impersonated: session.Impersonated, ImpersonatingAdministratorID: actor}
+	return response
 }
 
 func userSessionFromPrincipal(principal userauth.Principal) userSessionResponse {
@@ -201,7 +185,7 @@ func (e userEndpoints) access(w http.ResponseWriter, r *http.Request) {
 			Enabled *bool `json:"enabled"`
 		}
 		if decodeStrictJSON(r, &input) != nil || input.Enabled == nil {
-			writeInvalidRecordRequest(w, r)
+			writeInvalidRequest(w, r)
 			return
 		}
 		policy, err = service.Set(r.Context(), r.PathValue("collection"), *input.Enabled)

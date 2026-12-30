@@ -131,6 +131,45 @@ test("auto cancellation retains body reads, leaves mutations independent and res
   await Promise.all([create, another, first, second]);
 });
 
+test("cancelAllRequests leaves work started by abort listeners registered", async () => {
+  const signals = [];
+  const client = new PgBaseClient("http://pgbase.test", { fetch: (_url, init) => new Promise((_resolve, reject) => {
+    signals.push(init.signal);
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  }) });
+  const first = assert.rejects(client.send("/old"), { name: "AbortError" });
+  let replacement;
+  signals[0].addEventListener("abort", () => {
+    replacement = assert.rejects(client.send("/replacement", {}, { requestKey: "latest" }), { name: "AbortError" });
+  }, { once: true });
+  client.cancelAllRequests();
+  await first;
+  assert.equal(signals[1].aborted, false);
+  client.cancelRequest("latest");
+  assert.equal(signals[1].aborted, true);
+  await replacement;
+});
+
+test("a request started by an abort listener keeps ownership of the same request key", async () => {
+  const signals = new Map();
+  const client = new PgBaseClient("http://pgbase.test", { fetch: (url, { signal }) => new Promise((_resolve, reject) => {
+    signals.set(url.pathname, signal);
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }) });
+  const start = (path) => assert.rejects(client.send(path, {}, { requestKey: "editor" }), { name: "AbortError" });
+  const first = start("/first");
+  let latest;
+  signals.get("/first").addEventListener("abort", () => { latest = start("/latest"); }, { once: true });
+  const middle = start("/middle");
+  await first;
+  assert.equal(signals.get("/middle").aborted, true);
+  assert.equal(signals.get("/latest").aborted, false);
+  client.cancelRequest("editor");
+  assert.equal(signals.get("/latest").aborted, true);
+  await Promise.all([middle, latest]);
+});
+
 test("mutations participate only with an explicit cancellation key", async () => {
   const client = new PgBaseClient("http://pgbase.test", { fetch: (_url, init) => new Promise((_resolve, reject) => {
     init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });

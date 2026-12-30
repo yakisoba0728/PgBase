@@ -1,3 +1,4 @@
+import { Menu } from "@yakihyuk0728/stratum-ui";
 import { useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { RiComputerLine, RiLogoutBoxRLine, RiMoonLine, RiSunLine, RiTranslate2, RiUser3Line, RiUserSettingsLine } from "@remixicon/react";
@@ -16,11 +17,15 @@ export function ThemeMenu() {
   const mode = useTheme();
   return (
     <Dropdown label={t("menu.theme")} heading={t("menu.theme")} icon={themeIcons[mode]} align="start">
-      {themeModes.map((option) => (
-        <DropdownItem key={option} icon={themeIcons[option]} checked={option === mode} onSelect={() => setTheme(option)}>
-          {t(`theme.${option}`)}
-        </DropdownItem>
-      ))}
+      <Menu.RadioGroup value={mode} onValueChange={(next) => {
+        const choice = themeModes.find((value) => value === next);
+        if (choice) setTheme(choice);
+      }}>
+        {themeModes.map((option) => {
+          const Icon = themeIcons[option];
+          return <Menu.RadioItem key={option} value={option} icon={<Icon size={16} aria-hidden />}>{t(`theme.${option}`)}</Menu.RadioItem>;
+        })}
+      </Menu.RadioGroup>
     </Dropdown>
   );
 }
@@ -30,11 +35,14 @@ export function LanguageMenu() {
   const language = useLanguage();
   return (
     <Dropdown label={t("menu.language")} heading={t("menu.language")} icon={RiTranslate2} align="start">
-      {languages.map((option) => (
-        <DropdownItem key={option} checked={option === language} onSelect={() => setLanguage(option)}>
-          <span lang={option}>{languageNames[option]}</span>
-        </DropdownItem>
-      ))}
+      <Menu.RadioGroup value={language} onValueChange={(next) => {
+        const choice = languages.find((value) => value === next);
+        if (choice) void setLanguage(choice);
+      }}>
+        {languages.map((option) => (
+          <Menu.RadioItem key={option} value={option}><span lang={option}>{languageNames[option]}</span></Menu.RadioItem>
+        ))}
+      </Menu.RadioGroup>
     </Dropdown>
   );
 }

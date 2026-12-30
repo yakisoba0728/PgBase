@@ -7,6 +7,43 @@ import { PgBaseClient, PgBaseError } from "../dist/index.js";
 const recordJSON = '{"id":"CaseSensitive01","payload":{"large":9007199254740993,"decimal":0.12345678901234567890123456789,"nested":[1.23000000000000000000000000000001,1e-400],"literal":"9007199254740993"}}';
 const pageJSON = `{"items":[${recordJSON}],"nextCursor":"ExactCursor01"}`;
 
+test("typed and exact record operations use the same URL, headers and write preconditions", async () => {
+  for (const scope of ["user", "public"]) {
+    const calls = [];
+    const client = new PgBaseClient("http://pgbase.test", { fetch: async (url, init) => {
+      calls.push({
+        path: url.pathname + url.search, method: init.method ?? "GET",
+        headers: Object.fromEntries(init.headers), body: init.body,
+      });
+      return Response.json({ id: "id +" }, { headers: { ETag: '"new"' } });
+    } });
+    client.auth.save("user-token");
+    const records = client.records("precise data", { scope });
+    const fields = { fields: "id,title", requestKey: "editor" };
+    const query = { ...fields, expand: "owner" };
+    const data = { title: "작업 + #1" };
+    const text = JSON.stringify(data);
+    const key = "create-identity-1";
+    await records.getWithETag("id +", query);
+    await records.getJSON("id +", query);
+    await records.createWithETag(data, key, fields);
+    await records.createJSON(text, key, fields);
+    await records.updateWithETag("id +", data, '"old"', fields);
+    await records.updateJSON("id +", text, '"old"', fields);
+    assert.equal(calls.length, 6);
+    for (let i = 0; i < calls.length; i += 2) {
+      assert.deepEqual(calls[i], calls[i + 1]);
+      assert.equal(calls[i].headers.authorization, scope === "public" ? undefined : "Bearer user-token");
+    }
+    const base = `/api/v1/${scope}/collections/precise%20data/records`;
+    assert.equal(calls[0].path, `${base}/id%20%2B?expand=owner&fields=id%2Ctitle`);
+    assert.equal(calls[2].path, `${base}?fields=id%2Ctitle`);
+    assert.equal(calls[2].headers["idempotency-key"], key);
+    assert.equal(calls[4].path, `${base}/id%20%2B?fields=id%2Ctitle`);
+    assert.equal(calls[4].headers["if-match"], '"old"');
+  }
+});
+
 test("raw record reads and writes preserve JSONB numbers across HTTP while parsed methods stay compatible", async (t) => {
   const calls = [];
   const server = createServer(async (request, response) => {

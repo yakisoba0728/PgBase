@@ -108,11 +108,9 @@ func ResolveTraversal(
 		return Traversal{}, traversalUnavailable(err)
 	}
 	var (
-		transactionTime                   time.Time
-		counterGeneration, lastOrdinal    int64
-		capability, counters, ordinals    bool
-		backfills, leases, historyMatches bool
-		historyCount                      int64
+		transactionTime                time.Time
+		counterGeneration, lastOrdinal int64
+		evidence                       installationEvidence
 	)
 	status, err := scanStatusWithTrailing(
 		tx.QueryRow(
@@ -123,27 +121,12 @@ func ResolveTraversal(
 			checksums,
 			len(versions)+1,
 		),
-		&transactionTime,
-		&counterGeneration,
-		&lastOrdinal,
-		&capability,
-		&counters,
-		&ordinals,
-		&backfills,
-		&leases,
-		&historyCount,
-		&historyMatches,
+		evidence.scanTargets([]any{&transactionTime, &counterGeneration, &lastOrdinal})...,
 	)
 	if err != nil {
 		return Traversal{}, traversalUnavailable(err)
 	}
-	present := 0
-	for _, exists := range []bool{capability, counters, ordinals, backfills, leases} {
-		if exists {
-			present++
-		}
-	}
-	if present != 5 || historyCount < 7 || historyCount > int64(len(versions)) || !historyMatches ||
+	if !evidence.complete(len(versions)) ||
 		transactionTime.IsZero() || !validTraversalStatus(status) ||
 		counterGeneration != status.Generation || lastOrdinal < 0 ||
 		status.V4RetiredAt == nil || status.State != StateReady || status.CursorIssueVersion != 5 {

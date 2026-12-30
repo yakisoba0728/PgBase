@@ -168,7 +168,7 @@ func (ledger *Ledger) CreatePending(ctx context.Context, identity LedgerIdentity
 		statement_count,created_at,updated_at)
 		values($1,$2,$3,$4,$5,$6,$7,'pending',$8,current_timestamp,current_timestamp)
 		on conflict do nothing
-		returning execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at`,
+		returning `+executionColumns,
 		identity.Request.ExecutionID, identity.AdministratorID, identity.Request.Mode, identity.Request.DryRun,
 		idempotency, identity.RequestHash[:], identity.QueryFingerprint[:], len(identity.Request.Statements))
 	execution, err := scanExecution(row)
@@ -196,10 +196,9 @@ func (ledger *Ledger) receipt(ctx context.Context, identity LedgerIdentity) (Exe
 		identity.RequestHash[:], identity.IdempotencyHash[:])
 	var execution Execution
 	var committedAt time.Time
-	var rows, resultBytes int
-	var affectedRows int64
+	var result Result
 	var sameRequest bool
-	if err := row.Scan(&execution.ID, &committedAt, &rows, &affectedRows, &resultBytes, &sameRequest); errors.Is(err, pgx.ErrNoRows) {
+	if err := row.Scan(&execution.ID, &committedAt, &result.Rows, &result.AffectedRows, &result.Bytes, &sameRequest); errors.Is(err, pgx.ErrNoRows) {
 		return Execution{}, false, nil
 	} else if err != nil {
 		return Execution{}, false, err
@@ -214,7 +213,8 @@ func (ledger *Ledger) receipt(ctx context.Context, identity LedgerIdentity) (Exe
 	execution.StartedAt = committedAt
 	execution.FinishedAt = committedAt
 	execution.ResultUntil = committedAt.Add(ResultTTL)
-	execution.Result = &Result{Rows: rows, AffectedRows: affectedRows, Bytes: resultBytes, Committed: &committed}
+	result.Committed = &committed
+	execution.Result = &result
 	return execution, true, nil
 }
 
@@ -223,37 +223,32 @@ func (ledger *Ledger) existing(ctx context.Context, identity LedgerIdentity) (Ex
 	if identity.Request.Mode == ModeWrite {
 		idempotency = identity.IdempotencyHash[:]
 	}
-	row := ledger.pool.QueryRow(ctx, `select execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at,
+	row := ledger.pool.QueryRow(ctx, `select `+executionColumns+`,
 		administrator_id=$2 and request_hash=$3 and mode=$4 and dry_run=$5 as same_request
 		from pgbase_meta.sql_console_executions
 		where execution_id=$1 or ($6::bytea is not null and administrator_id=$2 and idempotency_hash=$6)
 		order by (execution_id=$1) desc limit 1`,
 		identity.Request.ExecutionID, identity.AdministratorID, identity.RequestHash[:], identity.Request.Mode,
 		identity.Request.DryRun, idempotency)
-	var execution Execution
-	var startedAt, finishedAt, resultUntil *time.Time
 	var sameRequest bool
-	err := row.Scan(&execution.ID, &execution.Mode, &execution.DryRun, &execution.Status, &execution.CreatedAt,
-		&startedAt, &finishedAt, &resultUntil, &sameRequest)
+	execution, err := scanExecution(row, &sameRequest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Execution{}, ErrConflict
 	}
 	if err != nil {
 		return Execution{}, err
 	}
-	setExecutionTimes(&execution, startedAt, finishedAt, resultUntil)
 	if !sameRequest {
 		return Execution{}, ErrConflict
 	}
-	execution, err = ledger.Get(ctx, identity.AdministratorID, execution.ID)
-	return execution, err
+	return ledger.Get(ctx, identity.AdministratorID, execution.ID)
 }
 
 func (ledger *Ledger) MarkRunning(ctx context.Context, actorID, executionID uuid.UUID) (Execution, error) {
 	row := ledger.pool.QueryRow(ctx, `update pgbase_meta.sql_console_executions
 		set status='running',started_at=current_timestamp,updated_at=current_timestamp
 		where execution_id=$1 and administrator_id=$2 and status='pending'
-		returning execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at`, executionID, actorID)
+		returning `+executionColumns, executionID, actorID)
 	return scanExecution(row)
 }
 
@@ -313,8 +308,7 @@ func (ledger *Ledger) Cleanup(ctx context.Context) error {
 }
 
 func (ledger *Ledger) Get(ctx context.Context, actorID, executionID uuid.UUID) (Execution, error) {
-	row := ledger.pool.QueryRow(ctx, `select execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at,
-		row_count,affected_rows,result_bytes,sql_state,failure_code,committed
+	row := ledger.pool.QueryRow(ctx, `select `+durableExecutionColumns+`
 		from pgbase_meta.sql_console_executions where execution_id=$1 and administrator_id=$2`, executionID, actorID)
 	return scanDurableExecution(row)
 }
@@ -355,12 +349,12 @@ func (ledger *Ledger) Reconcile(ctx context.Context) error {
 }
 
 func (ledger *Ledger) List(ctx context.Context, actorID uuid.UUID, cursor Cursor) (Page, error) {
-	rows, err := ledger.pool.Query(ctx, `select execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at,
-		row_count,affected_rows,result_bytes,sql_state,failure_code,committed
+	createdAt, id := cursor.arguments()
+	rows, err := ledger.pool.Query(ctx, `select `+durableExecutionColumns+`
 		from pgbase_meta.sql_console_executions
 		where administrator_id=$1 and ($2::timestamptz is null or (created_at,execution_id)<($2,$3))
 			and (finished_at is null or finished_at >= current_timestamp-$5::interval)
-			order by created_at desc,execution_id desc limit $4`, actorID, nullableCursorTime(cursor), nullableCursorID(cursor), MaximumHistoryEntries+1, historyRetentionInterval())
+			order by created_at desc,execution_id desc limit $4`, actorID, createdAt, id, MaximumHistoryEntries+1, historyRetentionInterval())
 	if err != nil {
 		return Page{}, err
 	}
@@ -384,60 +378,28 @@ func (ledger *Ledger) List(ctx context.Context, actorID uuid.UUID, cursor Cursor
 	return page, nil
 }
 
-func nullableCursorTime(cursor Cursor) any {
+func (cursor Cursor) arguments() (any, any) {
 	if cursor.CreatedAt.IsZero() || cursor.ID == uuid.Nil {
-		return nil
+		return nil, nil
 	}
-	return cursor.CreatedAt
+	return cursor.CreatedAt, cursor.ID
 }
 
-func nullableCursorID(cursor Cursor) any {
-	if cursor.CreatedAt.IsZero() || cursor.ID == uuid.Nil {
-		return nil
-	}
-	return cursor.ID
-}
+// Keep the shared projection and scan destinations in the same order for
+// INSERT/UPDATE RETURNING, identity lookup, and durable history reads.
+const (
+	executionColumns        = "execution_id,mode,dry_run,status,created_at,started_at,finished_at,result_expires_at"
+	durableExecutionColumns = executionColumns + ",row_count,affected_rows,result_bytes,sql_state,failure_code,committed"
+)
 
-type rowScanner interface {
-	Scan(...any) error
-}
-
-func scanExecution(row rowScanner) (Execution, error) {
+func scanExecution(row pgx.Row, extra ...any) (Execution, error) {
 	var execution Execution
 	var startedAt, finishedAt, resultUntil *time.Time
-	err := row.Scan(&execution.ID, &execution.Mode, &execution.DryRun, &execution.Status, &execution.CreatedAt,
-		&startedAt, &finishedAt, &resultUntil)
-	setExecutionTimes(&execution, startedAt, finishedAt, resultUntil)
-	return execution, err
-}
-
-func scanDurableExecution(row rowScanner) (Execution, error) {
-	var execution Execution
-	var startedAt, finishedAt, resultUntil *time.Time
-	var rowCount, resultBytes int
-	var affectedRows int64
-	var sqlState, failureCode *string
-	var committed *bool
-	err := row.Scan(&execution.ID, &execution.Mode, &execution.DryRun, &execution.Status, &execution.CreatedAt,
-		&startedAt, &finishedAt, &resultUntil, &rowCount, &affectedRows, &resultBytes,
-		&sqlState, &failureCode, &committed)
-	if err != nil {
-		return Execution{}, err
+	destinations := []any{
+		&execution.ID, &execution.Mode, &execution.DryRun, &execution.Status, &execution.CreatedAt,
+		&startedAt, &finishedAt, &resultUntil,
 	}
-	setExecutionTimes(&execution, startedAt, finishedAt, resultUntil)
-	if terminalStatus(execution.Status) {
-		execution.Result = &Result{Rows: rowCount, AffectedRows: affectedRows, Bytes: resultBytes, DryRun: execution.DryRun, Committed: committed}
-	}
-	if failureCode != nil {
-		execution.Failure = &Failure{Code: *failureCode, Message: failureMessage(*failureCode)}
-		if sqlState != nil {
-			execution.Failure.SQLState = *sqlState
-		}
-	}
-	return execution, nil
-}
-
-func setExecutionTimes(execution *Execution, startedAt, finishedAt, resultUntil *time.Time) {
+	err := row.Scan(append(destinations, extra...)...)
 	if startedAt != nil {
 		execution.StartedAt = *startedAt
 	}
@@ -447,6 +409,34 @@ func setExecutionTimes(execution *Execution, startedAt, finishedAt, resultUntil 
 	if resultUntil != nil {
 		execution.ResultUntil = *resultUntil
 	}
+	return execution, err
+}
+
+func scanDurableExecution(row pgx.Row) (Execution, error) {
+	var result Result
+	var sqlState, failureCode *string
+	execution, err := scanExecution(row, &result.Rows, &result.AffectedRows, &result.Bytes,
+		&sqlState, &failureCode, &result.Committed)
+	if err != nil {
+		return Execution{}, err
+	}
+	if terminalStatus(execution.Status) {
+		result.DryRun = execution.DryRun
+		execution.Result = &result
+	}
+	execution.Failure = storedFailure(failureCode, sqlState)
+	return execution, nil
+}
+
+func storedFailure(code, sqlState *string) *Failure {
+	if code == nil {
+		return nil
+	}
+	failure := &Failure{Code: *code, Message: failureMessage(*code)}
+	if sqlState != nil {
+		failure.SQLState = *sqlState
+	}
+	return failure
 }
 
 func terminalStatus(status Status) bool {

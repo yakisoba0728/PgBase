@@ -38,7 +38,7 @@ describe("HTML summaries are text at every rendering boundary", () => {
       <RecordCell field={relation} name="related" record={{ id: "r2", related: ["r1"], expand: { related: [{ id: "r1", body: payload }] } }} collection="notes" catalog={[target]} settled={false} onPeek={vi.fn()} />
     </tr></tbody></table>);
     expect(container.querySelector(".cell-text")?.textContent).toBe(htmlText(payload, 300));
-    expect(container.querySelector(".chip")?.textContent).toBe(htmlText(payload));
+    expect(container.querySelector(".badge")?.textContent).toBe(htmlText(payload));
     expect(container.querySelector("script, img, svg:not([aria-hidden]), a[href^='javascript:'], [onerror]")).toBeNull();
   });
 

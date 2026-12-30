@@ -88,3 +88,38 @@ func advisoryLockKey(principal Principal, collectionScope, keyHash []byte) int64
 	digest := recordartifact.Digest("pgbase-idempotency-lock-v1", []byte(principal.Kind), principal.ID[:], collectionScope, keyHash)
 	return int64(binary.BigEndian.Uint64(digest[:8]))
 }
+
+// createReceipt captures the request before defaults or generated fields are
+// applied. Its hash part order is the persisted v1 replay contract.
+type createReceipt struct {
+	requestHash   [32]byte
+	keyHash       []byte
+	lock          *int64
+	compatibility Compatibility
+}
+
+func prepareCreateReceipt(request CreateRequest) (createReceipt, error) {
+	canonical, err := canonicalInput(request.Input)
+	if err != nil {
+		return createReceipt{}, err
+	}
+	parts := [][]byte{[]byte(request.Collection), canonical}
+	if request.ID != uuid.Nil {
+		parts = append(parts, request.ID[:])
+	}
+	if len(request.IdempotencyContext) > 0 {
+		parts = append(parts, request.IdempotencyContext)
+	}
+	receipt := createReceipt{requestHash: recordartifact.Digest("pgbase-create-request-v1", parts...)}
+	if request.IdempotencyKey == "" {
+		receipt.compatibility = CompatibilityMissingIdempotencyKey
+		return receipt, nil
+	}
+	if !validIdempotencyKey(request.IdempotencyKey) {
+		return createReceipt{}, &Error{Code: CodeInvalidIdempotencyKey}
+	}
+	key := recordartifact.Digest("pgbase-idempotency-key-v1", []byte(request.IdempotencyKey))
+	lock := advisoryLockKey(request.Principal, []byte(request.Collection), key[:])
+	receipt.keyHash, receipt.lock = key[:], &lock
+	return receipt, nil
+}

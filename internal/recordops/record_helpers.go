@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"sort"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/query"
 	"github.com/yakisoba0728/PgBase/internal/recordartifact"
 	"github.com/yakisoba0728/PgBase/internal/schema"
-	"io"
-	"sort"
 )
 
 func readRecord(ctx context.Context, tx pgx.Tx, collection schema.Collection, id uuid.UUID, lock bool) (map[string]any, error) {
@@ -57,26 +59,19 @@ func canonicalInput(input map[string]json.RawMessage) ([]byte, error) {
 	return encoded, nil
 }
 
-func sortedInputFields(input map[string]json.RawMessage) []string {
-	fields := make([]string, 0, len(input))
+func sortedInputFields(input map[string]json.RawMessage, sidecars ...string) []string {
+	fields := make([]string, 0, len(input)+len(sidecars))
 	for name := range input {
 		fields = append(fields, name)
 	}
+	fields = append(fields, sidecars...)
 	sort.Strings(fields)
-	return fields
+	return slices.Compact(fields)
 }
 
 func committedUserFields(collection schema.Collection) []string {
-	fields := make([]schema.Field, len(collection.Fields))
-	copy(fields, collection.Fields)
-	sort.Slice(fields, func(left, right int) bool {
-		if fields[left].Ordinal == fields[right].Ordinal {
-			return fields[left].Name < fields[right].Name
-		}
-		return fields[left].Ordinal < fields[right].Ordinal
-	})
-	names := make([]string, 0, len(fields))
-	for _, field := range fields {
+	names := make([]string, 0, len(collection.Fields))
+	for _, field := range collection.Fields {
 		names = append(names, field.Name)
 	}
 	// Audit consumers expect changed field names to be lexically stable rather

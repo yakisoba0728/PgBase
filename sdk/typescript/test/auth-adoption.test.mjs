@@ -16,6 +16,23 @@ const completions = [
   ["refresh", (client) => client.realm("members").refresh()],
 ];
 
+test("projected OTP, MFA and OAuth completions do not replace a session with a token-only response", async () => {
+  const client = new PgBaseClient("http://pgbase.test", { fetch: async (url) => {
+    assert.equal(url.search, "?fields=token");
+    return Response.json({ token: "projected" });
+  } });
+  client.auth.save("original");
+  const options = { fields: "token" };
+  for (const complete of [
+    () => client.completeOTP("otp", "123456", options),
+    () => client.completeMFA("challenge", "123456", options),
+    () => client.realm("members").oauthComplete("provider", "state", "code", options),
+  ]) {
+    assert.deepEqual(await complete(), { token: "projected" });
+    assert.equal(client.auth.token, "original");
+  }
+});
+
 for (const [name, complete] of completions) {
   test(`simultaneous ${name} responses cannot return an unadopted session`, async () => {
     const auth = new AuthStore();

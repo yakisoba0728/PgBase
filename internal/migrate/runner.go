@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/observability"
 	"github.com/yakisoba0728/PgBase/migrations/system"
@@ -41,11 +40,12 @@ func NewWithRecorder(pool *database.Pool, logger *slog.Logger, recorder observab
 	if logger == nil {
 		logger = slog.Default()
 	}
+	migrations := system.Migrations()
 	return &Runner{
 		pool:          pool,
 		logger:        logger,
-		migrations:    system.Migrations(),
-		compatibility: schemaCompilerGenerationPreparationPolicy(system.Migrations()),
+		migrations:    migrations,
+		compatibility: schemaCompilerGenerationPreparationPolicy(migrations),
 		recorder:      recorder,
 	}
 }
@@ -54,58 +54,17 @@ func NewWithRecorder(pool *database.Pool, logger *slog.Logger, recorder observab
 func (r *Runner) Up(ctx context.Context) (err error) {
 	started := time.Now()
 	defer r.finishOperation(ctx, observability.OperationMigrationUp, started, &err)
+	if err := r.validate(); err != nil {
+		return err
+	}
+	return r.applyPending(ctx, nil)
+}
+
+func (r *Runner) validate() error {
 	if r == nil || r.pool == nil {
 		return fmt.Errorf("migration pool is nil")
 	}
-	if err := validateMigrationManifest(r.migrations); err != nil {
-		return err
-	}
-
-	type appliedMigration struct {
-		version     int64
-		name        string
-		executionMS int64
-	}
-	appliedMigrations := make([]appliedMigration, 0)
-	err = r.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if err := lockMigrationTransaction(ctx, tx); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, bootstrapSQL); err != nil {
-			return fmt.Errorf("bootstrap system migration history: %w", err)
-		}
-
-		applied, err := readApplied(ctx, tx)
-		if err != nil {
-			return err
-		}
-		history := inspectHistory(r.migrations, applied)
-		if history.err != nil {
-			return history.err
-		}
-		if history.issue != nil {
-			return history.issue
-		}
-		for _, migration := range r.migrations {
-			if _, ok := history.applied[migration.Version]; ok {
-				continue
-			}
-
-			executionMS, err := applyMigration(ctx, tx, migration)
-			if err != nil {
-				return err
-			}
-			appliedMigrations = append(appliedMigrations, appliedMigration{version: migration.Version, name: migration.Name, executionMS: executionMS})
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, migration := range appliedMigrations {
-		r.logger.Info("applied system migration", "version", migration.version, "name", migration.name, "execution_ms", migration.executionMS)
-	}
-	return nil
+	return validateMigrationManifest(r.migrations)
 }
 
 func (r *Runner) record(ctx context.Context, event observability.Event) {

@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 )
@@ -63,16 +62,11 @@ func resumeScheduledPublication(ctx context.Context, repository Repository, id, 
 	// receipt. An interrupted or failed metadata write cannot erase it.
 	digest := sha256.New()
 	limited := &io.LimitedReader{R: archive, N: MaximumArchiveBytes + 1}
-	err = errors.Join(Unpack(ctx, io.TeeReader(limited, digest), directory), archive.Close())
-	if err != nil {
+	manifest, err := unpackVerifiedArchive(ctx, io.TeeReader(limited, digest), directory, maximumUnpackedBytes)
+	if err = errors.Join(err, archive.Close()); err != nil {
 		return false, err
 	}
-	manifest, _, _, err := readBackupLayout(ctx, directory)
-	if err != nil {
-		return false, err
-	}
-	entry := Entry{ID: id, CreatedAt: manifest.CreatedAt, Size: MaximumArchiveBytes + 1 - limited.N,
-		PostgreSQLMajor: manifest.PostgreSQLMajor, SHA256: hex.EncodeToString(digest.Sum(nil)), StorageFormat: s3StorageFormat}
+	entry := archiveEntry(id, manifest, MaximumArchiveBytes+1-limited.N, digest.Sum(nil))
 	err = recoverable.publishArchiveEntry(ctx, entry)
 	return err == nil, err
 }

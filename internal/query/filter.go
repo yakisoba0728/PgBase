@@ -435,6 +435,17 @@ func isWordByte(current byte) bool {
 }
 
 func parseSort(input string) ([]SortKey, error) {
+	return parseSortKeys(input, func(field string) (string, bool) {
+		if field == "@rowid" {
+			// PostgreSQL has no SQLite rowid. The compatibility adapter gives
+			// this token the documented durable internal-id ordering instead.
+			return internalRowIDSort, true
+		}
+		return field, field == "@random" || field == internalRowIDSort || validSortFieldName(field)
+	})
+}
+
+func parseSortKeys(input string, resolve func(string) (string, bool)) ([]SortKey, error) {
 	if input == "" {
 		return nil, nil
 	}
@@ -449,16 +460,11 @@ func parseSort(input string) ([]SortKey, error) {
 	seen := make(map[string]struct{}, len(segments))
 	for _, segment := range segments {
 		desc := strings.HasPrefix(segment, "-")
-		field := strings.TrimPrefix(segment, "-")
-		if strings.HasPrefix(field, "+") {
-			field = strings.TrimPrefix(field, "+")
+		if desc || strings.HasPrefix(segment, "+") {
+			segment = segment[1:]
 		}
-		if field == "@rowid" {
-			// PostgreSQL has no SQLite rowid. The compatibility adapter gives
-			// this token the documented durable internal-id ordering instead.
-			field = internalRowIDSort
-		}
-		if field != "@random" && field != internalRowIDSort && !validSortFieldName(field) {
+		field, ok := resolve(segment)
+		if !ok {
 			return nil, validation("sort", "invalid_sort")
 		}
 		if _, duplicate := seen[field]; duplicate {

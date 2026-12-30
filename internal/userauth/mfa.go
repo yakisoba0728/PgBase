@@ -52,8 +52,8 @@ func validMFARule(raw string) bool {
 	return false
 }
 func (s *Service) mfaRequiredTx(ctx context.Context, tx pgx.Tx, user User) (bool, error) {
-	var policy AuthPolicy
-	if err := tx.QueryRow(ctx, `select password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts from pgbase_meta.auth_collection_policies where auth_collection_id=$1`, user.AuthCollectionID).Scan(&policy.PasswordEnabled, &policy.MinimumPasswordBytes, &policy.MaximumPasswordBytes, &policy.PasswordPattern, &policy.IdentityFields, &policy.MFAEnabled, &policy.MFADurationSeconds, &policy.MFARule, &policy.OTPEnabled, &policy.OTPDurationSeconds, &policy.OTPMaxAttempts); err != nil {
+	policy, err := readAuthPolicy(ctx, tx, user.AuthCollectionID)
+	if err != nil {
 		return false, err
 	}
 	if !policy.MFAEnabled {
@@ -355,16 +355,12 @@ func (s *Service) verifyUserPassword(ctx context.Context, userID uuid.UUID, pass
 		return ManagedUser{}, "", err
 	}
 	valid := lookupErr == nil && user.Active && validatePassword(password) == nil
-	verifyHash, verifyPassword := hash, password
-	if !valid {
-		verifyHash, verifyPassword = dummyPasswordHash, dummyPassword
-	}
-	verifyErr := s.passwords.Verify(verifyHash, verifyPassword)
+	matches, err := s.verifyPasswordCandidate(hash, password, valid)
 	release()
-	if verifyErr != nil && !isPasswordMismatch(verifyErr) {
-		return ManagedUser{}, "", verifyErr
+	if err != nil {
+		return ManagedUser{}, "", err
 	}
-	if !valid || verifyErr != nil {
+	if !matches {
 		if err := s.recordFailures(ctx, buckets, now); err != nil {
 			return ManagedUser{}, "", err
 		}
@@ -386,7 +382,8 @@ func (s *Service) checkFactorCodeTx(ctx context.Context, tx pgx.Tx, userID uuid.
 	valid, err := s.consumeFactorCode(ctx, tx, userID, code, now)
 	if err == nil && !valid {
 		policy := s.currentRatePolicy()
-		_, err = recordFailureInTx(ctx, tx, hash, min(mfaFailureLimit, policy.AccountMaxFailures), now, policy.Window, policy.Block)
+		bucket := rateLimitBucket{hash: hash, limit: min(mfaFailureLimit, policy.AccountMaxFailures)}
+		_, err = recordFailureInTx(ctx, tx, bucket.withPolicy(policy), now)
 	}
 	return valid, err
 }

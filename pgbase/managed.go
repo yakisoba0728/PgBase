@@ -22,6 +22,9 @@ import (
 // builds and checks a fresh target, drains requests, swaps the app, and retains
 // the previous target for recovery. An activation receipt survives restart.
 func RunManaged(ctx context.Context, options Options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := validateBackupOptions(options.Backups); err != nil {
 		return err
 	}
@@ -30,7 +33,19 @@ func RunManaged(ctx context.Context, options Options) error {
 		if err != nil {
 			return err
 		}
-		return app.Run(ctx)
+		err = app.Run(ctx)
+		// A hook veto leaves a caller-owned App available for another start.
+		// Here no caller holds the App. Close it unless Run already started
+		// shutdown, in which case its deadline and result must stand.
+		app.lifecycleMu.Lock()
+		inactive := app.lifecycleState == appLifecycleInactive
+		app.lifecycleMu.Unlock()
+		if inactive {
+			if closeErr := app.shutdown(nil, nil); closeErr != nil {
+				return errors.Join(err, closeErr)
+			}
+		}
+		return err
 	}
 	normalized, err := options.Normalized()
 	if err != nil {
@@ -40,87 +55,89 @@ func RunManaged(ctx context.Context, options Options) error {
 	if err = h.loadTarget(); err != nil {
 		return err
 	}
-	controllerPool, err := database.Open(ctx, h.options.DatabaseURL, h.options.StatementTimeout, h.options.AllowInsecureDatabase)
-	if err != nil {
-		return err
-	}
-	if normalized.AutoMigrate {
-		runner := migrate.New(controllerPool, normalized.Logger)
-		status, statusErr := runner.Status(ctx)
-		if statusErr != nil {
-			controllerPool.Close()
-			return statusErr
-		}
-		if status.Current == 0 {
-			if err = runner.Up(ctx); err != nil {
-				controllerPool.Close()
-				return err
-			}
-		}
-	}
-	controller, err := backup.NewStorageController(ctx, controllerPool, h.options.TokenSecret, backup.NewLocalRepository(h.options.Backups.Directory), backup.StorageConfig{Driver: func() string {
-		if h.options.Backups.S3.Bucket != "" {
-			return "s3"
-		}
-		return "local"
-	}(), Bucket: h.options.Backups.S3.Bucket, Prefix: h.options.Backups.S3.Prefix, Region: h.options.Backups.S3.Region, Endpoint: h.options.Backups.S3.Endpoint, AccessKey: h.options.Backups.S3.AccessKey, SecretKey: h.options.Backups.S3.SecretKey, UsePathStyle: h.options.Backups.S3.UsePathStyle, Retention: h.options.Backups.Retention})
-	if err != nil {
-		controllerPool.Close()
-		return err
-	}
-	h.controller, h.controllerPool = controller, controllerPool
-	alerter := newBackupFailureAlerter(controllerPool, normalized)
-	h.backupAlerter = alerter
-	relay := &backupFinishRelay{}
-	manager, err := backup.NewManager(backup.ManagerOptions{Directory: normalized.Backups.Directory, Repository: controller, Retention: normalized.Backups.Retention, Lifecycle: backupLifecycle(normalized.Hooks), LogError: func(ctx context.Context, err error) {
-		normalized.Logger.ErrorContext(ctx, "backup operation failed", "error", err)
-	}, OnFailure: func(ctx context.Context, job backup.Job) { alerter.Notify(ctx, job) }, OnFinish: relay.finished, Create: h.createBackup, Restore: h.restoreBackup})
-	if err != nil {
-		controllerPool.Close()
-		return err
-	}
-	h.options.Backups.manager = manager
-	h.options.Backups.controller = controller
-	h.options.Backups.finishRelay = relay
+	return h.run(ctx)
+}
+
+func (h *managedHost) run(ctx context.Context) (resultErr error) {
+	var server *http.Server
+	timeout := h.options.ShutdownTimeout
+	// The controller pool and app can both change during restore. Close the
+	// currently serving pair on every exit, including partial startup.
 	defer func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), normalized.ShutdownTimeout)
+		shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		_ = manager.Shutdown(shutdown)
-		h.controllerPool.Close()
+		resultErr = errors.Join(resultErr, h.shutdown(shutdown, server))
 	}()
+	if err := h.configureBackups(ctx); err != nil {
+		return err
+	}
 	app, err := New(ctx, h.options)
 	if err != nil {
 		return err
 	}
 	h.app = app
-	if err = app.Start(context.WithoutCancel(ctx)); err != nil {
-		_ = app.Close(context.Background())
+	if err := app.Start(context.WithoutCancel(ctx)); err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", managedListenAddress(normalized))
+	listener, err := app.openListener()
 	if err != nil {
-		_ = app.Close(context.Background())
 		return err
 	}
 	server, serve := managedServer(app, h)
-	if err = h.startChallenge(app); err != nil {
-		_ = listener.Close()
-		_ = app.Close(context.Background())
-		return fmt.Errorf("listen for ACME HTTP challenge: %w", err)
-	}
+	// The outer listener also owns the challenge server across app swaps.
+	h.challengeServer, app.challengeServer = app.challengeServer, nil
 	served := make(chan error, 1)
 	go func() { served <- serve(listener) }()
-	err = h.wait(ctx, served)
-	shutdown, cancel := context.WithTimeout(context.Background(), normalized.ShutdownTimeout)
-	defer cancel()
-	err = errors.Join(err, manager.Shutdown(shutdown))
+	return h.wait(ctx, served)
+}
+
+func (h *managedHost) configureBackups(ctx context.Context) error {
+	o := h.options
+	pool, err := database.Open(ctx, o.DatabaseURL, o.StatementTimeout, o.AllowInsecureDatabase)
+	if err != nil {
+		return err
+	}
+	h.controllerPool = pool
+	if o.AutoMigrate {
+		if err := bootstrapEmptyDatabase(ctx, migrate.New(pool, o.Logger)); err != nil {
+			return err
+		}
+	}
+	controller, err := newBackupController(ctx, pool, o)
+	if err != nil {
+		return err
+	}
+	h.controller = controller
+	h.backupAlerter = newBackupFailureAlerter(pool, o)
+	managerOptions := backupManagerOptions(o, controller, h.backupAlerter)
+	managerOptions.Create = h.createBackup
+	managerOptions.Restore = h.restoreBackup
+	managerOptions.OnFinish = h.recordBackupResult
+	manager, err := backup.NewManager(managerOptions)
+	if err != nil {
+		return err
+	}
+	h.options.Backups.manager = manager
+	h.options.Backups.controller = controller
+	return nil
+}
+
+func (h *managedHost) shutdown(ctx context.Context, server *http.Server) error {
 	h.mu.Lock()
-	current := h.app
 	h.shuttingDown = true
 	h.maintenance = true
+	current, pool, manager := h.app, h.controllerPool, h.options.Backups.manager
 	h.mu.Unlock()
-	current.pauseRealtime()
-	return errors.Join(err, server.Shutdown(shutdown), shutdownManagedChallenge(h.challengeServer, shutdown), current.Close(shutdown))
+
+	var err error
+	if manager != nil {
+		err = manager.Shutdown(ctx)
+	}
+	if current != nil {
+		current.pauseRealtime()
+		err = errors.Join(err, drainHTTP(ctx, server), drainHTTP(ctx, h.challengeServer), current.Close(ctx))
+	}
+	return errors.Join(err, pool.CloseContext(ctx))
 }
 
 type managedHost struct {
@@ -165,44 +182,11 @@ func (h *managedHost) restoreDependencies() managedRestoreDependencies {
 // to the outer server, so swapping the inner application cannot downgrade an
 // HTTPS listener or discard the ACME certificate cache.
 func managedServer(app *App, handler http.Handler) (*http.Server, func(net.Listener) error) {
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
-	if app.httpServer == nil || app.httpServer.TLSConfig == nil {
-		return server, server.Serve
+	server := newHTTPServer(app.options.listenAddress(), handler)
+	if app.httpServer != nil && app.httpServer.TLSConfig != nil {
+		server.TLSConfig = app.httpServer.TLSConfig.Clone()
 	}
-	server.TLSConfig = app.httpServer.TLSConfig.Clone()
-	return server, func(listener net.Listener) error { return server.ServeTLS(listener, "", "") }
-}
-
-func managedListenAddress(options Options) string {
-	if options.TLS != nil {
-		return options.TLS.Address
-	}
-	return options.HTTPAddress
-}
-
-func (h *managedHost) startChallenge(app *App) error {
-	if app.startChallenge == nil {
-		return nil
-	}
-	if err := app.startChallenge(); err != nil {
-		return err
-	}
-	h.challengeServer = app.challengeServer
-	// The stable managed listener owns ACME lifecycle. A restored inner App
-	// must be closeable without stopping the challenge endpoint.
-	app.challengeServer = nil
-	return nil
-}
-
-func shutdownManagedChallenge(server *http.Server, ctx context.Context) error {
-	if server == nil {
-		return nil
-	}
-	err := server.Shutdown(ctx)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return server, serveHTTP(server)
 }
 
 func (h *managedHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +211,7 @@ func (h *managedHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	app.Handler().ServeHTTP(w, r)
 }
+
 func (h *managedHost) createBackup(ctx context.Context, destination string) error {
 	h.mu.Lock()
 	app := h.app
@@ -237,6 +222,7 @@ func (h *managedHost) createBackup(ctx context.Context, destination string) erro
 	}
 	return backup.CreateOnline(ctx, destination, app.options.DatabaseURL, source)
 }
+
 func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resultErr error) {
 	h.mu.Lock()
 	options := h.options
@@ -259,9 +245,8 @@ func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resu
 	if err != nil {
 		return err
 	}
-	targetPoolAdopted := false
 	defer func() {
-		if !targetPoolAdopted {
+		if !activated {
 			targetPool.Close()
 		}
 	}()
@@ -282,9 +267,8 @@ func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resu
 	if err != nil {
 		return err
 	}
-	started := false
 	defer func() {
-		if !started {
+		if !activated {
 			closeCtx, cancel := context.WithTimeout(context.Background(), options.ShutdownTimeout)
 			defer cancel()
 			_ = candidate.Close(closeCtx)
@@ -329,9 +313,7 @@ func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resu
 	if err = backup.Progress(ctx, "activating_target"); err != nil {
 		return err
 	}
-	nextControllerPool := targetPool
-	if err = h.controller.ValidatePool(ctx, nextControllerPool); err != nil {
-		nextControllerPool.Close()
+	if err = h.controller.ValidatePool(ctx, targetPool); err != nil {
 		return err
 	}
 	if err = old.backupGate.BeginRestoreActivation(ctx); err != nil {
@@ -344,20 +326,10 @@ func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resu
 			resultErr = errors.Join(resultErr, old.backupGate.CancelRestoreActivation(cleanup))
 		}
 	}()
-	if err = h.persistTarget(target); err != nil {
-		nextControllerPool.Close()
+	previousControllerPool, err := h.activateTarget(ctx, target, targetPool, candidate, nextOptions)
+	if err != nil {
 		return err
 	}
-	previousControllerPool := h.controllerPool
-	h.controller.RebindPool(nextControllerPool)
-	h.backupAlerter.RebindPool(nextControllerPool)
-	h.controllerPool = nextControllerPool
-	targetPoolAdopted = true
-	h.mu.Lock()
-	h.app = candidate
-	h.options = nextOptions
-	h.mu.Unlock()
-	started = true
 	activated = true
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), options.ShutdownTimeout)
 	defer closeCancel()
@@ -367,6 +339,31 @@ func (h *managedHost) restoreBackup(ctx context.Context, directory string) (resu
 	previousControllerPool.Close()
 	return nil
 }
+
+// Publish the activation receipt and swap ownership under the same lock as
+// shutdown. Once shutdown selects its app and pool, a late restore must not
+// replace either of them, even if waiting for the manager times out.
+func (h *managedHost) activateTarget(ctx context.Context, target RestoreTarget, pool *database.Pool, candidate *App, options Options) (*database.Pool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.shuttingDown {
+		return nil, errAppClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := h.persistTarget(target); err != nil {
+		return nil, err
+	}
+	previous := h.controllerPool
+	h.controller.RebindPool(pool)
+	h.backupAlerter.RebindPool(pool)
+	h.controllerPool = pool
+	h.app = candidate
+	h.options = options
+	return previous, nil
+}
+
 func restoredFileOptions(previous FileOptions, directory string) FileOptions {
 	previous.Driver = "local"
 	previous.LocalDirectory = directory
@@ -378,9 +375,11 @@ func restoredFileOptions(previous FileOptions, directory string) FileOptions {
 	previous.S3UsePathStyle = false
 	return previous
 }
+
 func (h *managedHost) targetPath() string {
 	return filepath.Join(h.options.Backups.Directory, "active-target.json")
 }
+
 func (h *managedHost) loadTarget() error {
 	options, err := ResolveActiveRestoreTarget(h.options)
 	if err == nil {
@@ -449,30 +448,32 @@ func (h *managedHost) wait(ctx context.Context, served <-chan error) error {
 			}
 			return err
 		case <-ticker.C:
-			// Keep selection and the nonblocking health read under the host lock.
-			// Otherwise activation can swap/close an old app after selection and
-			// its expected shutdown would be mistaken for a new target failure.
-			h.mu.Lock()
-			app := h.app
-			if h.maintenance {
-				h.mu.Unlock()
-				continue
-			}
-			app.closeMu.Lock()
-			select {
-			case <-app.backgroundDone:
-				err := app.backgroundErr
-				app.closeMu.Unlock()
-				h.mu.Unlock()
-				if err == nil {
-					err = errors.New("application background work stopped")
-				}
+			if err := h.backgroundStatus(); err != nil {
 				return err
-			default:
-				app.closeMu.Unlock()
-				h.mu.Unlock()
 			}
 		}
+	}
+}
+
+// Hold the host lock through the nonblocking check. Otherwise restore can
+// swap and close the selected app and look like an unexpected worker exit.
+func (h *managedHost) backgroundStatus() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.maintenance {
+		return nil
+	}
+	app := h.app
+	app.closeMu.Lock()
+	defer app.closeMu.Unlock()
+	select {
+	case <-app.backgroundStopping:
+		if app.backgroundErr != nil {
+			return app.backgroundErr
+		}
+		return errors.New("application background work stopped")
+	default:
+		return nil
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"regexp/syntax"
 	"strings"
@@ -15,21 +16,28 @@ import (
 // RandomStringByPattern can construct a value directly. The maximum byte bound
 // prevents an autogenerate expression from bypassing the record text budget.
 func ValidateRandomPattern(pattern string, maximumBytes int) error {
-	if len(pattern) == 0 || len(pattern) > 1024 {
-		return errors.New("invalid pattern size")
+	_, err := parseRandomPattern(pattern, maximumBytes)
+	return err
+}
+
+// Validate the entire tree before drawing randomness. An unsupported
+// alternative must be rejected even when a different branch would be drawn.
+func parseRandomPattern(pattern string, maximumBytes int) (*syntax.Regexp, error) {
+	if len(pattern) == 0 || len(pattern) > maxPatternBytes {
+		return nil, errors.New("invalid pattern size")
 	}
 	parsed, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	minimum, maximum, err := randomPatternBounds(parsed)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if maximumBytes < 1 || maximum < 1 || minimum > maximum || maximum > maximumBytes {
-		return errors.New("generated value exceeds bounds")
+		return nil, errors.New("generated value exceeds bounds")
 	}
-	return nil
+	return parsed, nil
 }
 
 // RandomStringByPattern generates one cryptographically random value from the
@@ -38,7 +46,8 @@ func RandomStringByPattern(reader io.Reader, pattern string) (string, error) {
 	if reader == nil {
 		return "", errors.New("random reader is required")
 	}
-	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	// The caller's field-specific byte budget is checked at definition time.
+	parsed, err := parseRandomPattern(pattern, math.MaxInt)
 	if err != nil {
 		return "", err
 	}
@@ -56,17 +65,16 @@ func writeRandomPattern(reader io.Reader, expression *syntax.Regexp, result *str
 	case syntax.OpLiteral:
 		_, err := result.WriteString(string(expression.Rune))
 		return err
-	case syntax.OpCharClass:
-		value, err := randomRune(reader, expression.Rune)
-		if err == nil {
-			_, err = result.WriteRune(value)
+	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		pairs := expression.Rune
+		if expression.Op != syntax.OpCharClass {
+			pairs = []rune{'0', '9', 'A', 'Z', 'a', 'z'}
 		}
-		return err
-	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
-		value, err := randomRune(reader, []rune{'0', '9', 'A', 'Z', 'a', 'z'})
-		if err == nil {
-			_, err = result.WriteRune(value)
+		value, err := randomRune(reader, pairs)
+		if err != nil {
+			return err
 		}
+		_, err = result.WriteRune(value)
 		return err
 	case syntax.OpCapture:
 		return writeRandomPattern(reader, expression.Sub[0], result)
@@ -83,18 +91,19 @@ func writeRandomPattern(reader io.Reader, expression *syntax.Regexp, result *str
 			return err
 		}
 		return writeRandomPattern(reader, expression.Sub[index], result)
-	case syntax.OpQuest:
-		return writeRandomRepeat(reader, expression.Sub[0], result, 0, 1)
-	case syntax.OpRepeat:
-		if expression.Max < 0 {
-			return errors.New("unbounded pattern repetition")
-		}
-		return writeRandomRepeat(reader, expression.Sub[0], result, expression.Min, expression.Max)
-	case syntax.OpStar, syntax.OpPlus:
-		return errors.New("unbounded pattern repetition")
+	case syntax.OpQuest, syntax.OpRepeat:
+		minimum, maximum := repeatBounds(expression)
+		return writeRandomRepeat(reader, expression.Sub[0], result, minimum, maximum)
 	default:
 		return fmt.Errorf("unsupported pattern operation %d", expression.Op)
 	}
+}
+
+func repeatBounds(expression *syntax.Regexp) (int, int) {
+	if expression.Op == syntax.OpQuest {
+		return 0, 1
+	}
+	return expression.Min, expression.Max
 }
 
 func writeRandomRepeat(reader io.Reader, child *syntax.Regexp, result *strings.Builder, minimum, maximum int) error {
@@ -208,14 +217,9 @@ func randomPatternBounds(expression *syntax.Regexp) (int, int, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		minimum, maximum := expression.Min, expression.Max
-		switch expression.Op {
-		case syntax.OpQuest:
-			minimum, maximum = 0, 1
-		case syntax.OpRepeat:
-			if maximum < 0 {
-				return 0, 0, errors.New("unbounded pattern repetition")
-			}
+		minimum, maximum := repeatBounds(expression)
+		if maximum < 0 {
+			return 0, 0, errors.New("unbounded pattern repetition")
 		}
 		return childMinimum * minimum, childMaximum * maximum, nil
 	case syntax.OpStar, syntax.OpPlus:

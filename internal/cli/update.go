@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,17 +36,21 @@ func updateFailure(err error) error {
 	return updateOperationalError{cause: err}
 }
 
-// runUpdate is private until integration composes it into commandTable. It
-// does not read PgBase environment settings or contact PostgreSQL.
+func (e updateOperationalError) writeJSON(stdout io.Writer) error {
+	return json.NewEncoder(stdout).Encode(map[string]any{
+		"schemaVersion": updateJSONSchemaVersion,
+		"error":         map[string]string{"code": e.Error(), "message": "update command failed"},
+	})
+}
+
+// Update operations never load PgBase settings or contact PostgreSQL.
 func runUpdate(ctx context.Context, args []string, _ environment, streams IO) error {
 	if len(args) == 0 {
 		return configurationError{err: errors.New("invalid update usage"), message: updateUsage}
 	}
 	switch args[0] {
-	case "check":
-		return runUpdateCheck(ctx, args[1:], streams)
-	case "apply":
-		return runUpdateApply(ctx, args[1:], streams)
+	case "check", "apply":
+		return runUpdateCandidate(ctx, args[0], args[1:], streams)
 	case "status":
 		return runUpdateStatus(args[1:], streams)
 	case "rollback":
@@ -67,8 +70,7 @@ type updateInput struct {
 }
 
 func parseUpdateInput(operation string, args []string) (updateInput, error) {
-	flags := flag.NewFlagSet("update "+operation, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("update " + operation)
 	input := updateInput{}
 	flags.StringVar(&input.source, "source", "", "")
 	flags.StringVar(&input.manifest, "manifest", "", "")
@@ -82,7 +84,7 @@ func parseUpdateInput(operation string, args []string) (updateInput, error) {
 	maxDownload := flags.String("max-download", "512MiB", "")
 	flags.BoolVar(&input.allowDowngrade, "allow-downgrade", false, "")
 	flags.BoolVar(&input.allowInsecureLoopback, "allow-insecure-loopback", false, "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, args) {
 		return updateInput{}, configurationError{err: errors.New("invalid update usage"), message: updateUsage}
 	}
 	if (input.source == "") == (input.manifest == "") || input.trustKey == "" || input.timeout <= 0 {
@@ -102,8 +104,8 @@ func parseUpdateInput(operation string, args []string) (updateInput, error) {
 	return input, nil
 }
 
-func runUpdateCheck(ctx context.Context, args []string, streams IO) error {
-	input, err := parseUpdateInput("check", args)
+func runUpdateCandidate(ctx context.Context, operation string, args []string, streams IO) error {
+	input, err := parseUpdateInput(operation, args)
 	if err != nil {
 		return err
 	}
@@ -111,42 +113,24 @@ func runUpdateCheck(ctx context.Context, args []string, streams IO) error {
 	if err != nil {
 		return updateFailure(err)
 	}
-	if status, statusErr := selfupdate.ReadStatus(target, state); statusErr != nil {
-		return updateFailure(statusErr)
-	} else if unresolvedUpdate(status) {
-		return updateFailure(selfupdate.ErrRecoveryRequired)
-	}
-	reportUpdateProgress(streams, "checking signed update manifest")
-	fetched, err := fetchUpdate(ctx, input)
-	if errors.Is(err, selfupdate.ErrNoUpdate) {
-		return json.NewEncoder(streams.stdout()).Encode(map[string]any{"schemaVersion": updateJSONSchemaVersion, "status": "no_update", "compatibility": "schema_unknown"})
-	}
-	if err != nil {
-		return updateFailure(err)
-	}
-	return json.NewEncoder(streams.stdout()).Encode(map[string]any{
-		"schemaVersion": updateJSONSchemaVersion, "status": "available", "version": fetched.Candidate.Release.Version,
-		"commit": fetched.Candidate.Release.Commit, "goos": fetched.Candidate.Artifact.GOOS,
-		"goarch": fetched.Candidate.Artifact.GOARCH, "size": fetched.Candidate.Artifact.Size, "compatibility": candidateCompatibility(currentBuild(), fetched.Candidate),
-	})
-}
 
-func runUpdateApply(ctx context.Context, args []string, streams IO) error {
-	input, err := parseUpdateInput("apply", args)
-	if err != nil {
-		return err
+	// Checking an update must never repair or create installation state.
+	var status selfupdate.Status
+	if operation == "check" {
+		status, err = selfupdate.ReadStatus(target, state)
+	} else {
+		status, err = selfupdate.Recover(ctx, target, state, nil)
 	}
-	target, state, err := updateTarget(input.stateDir)
 	if err != nil {
 		return updateFailure(err)
 	}
-	if status, statusErr := selfupdate.Recover(ctx, target, state, nil); statusErr != nil {
-		return updateFailure(statusErr)
-	} else if unresolvedUpdate(status) {
+	if status.NeedsRecovery() {
 		return updateFailure(selfupdate.ErrRecoveryRequired)
-	} else if status.Recovered {
-		return json.NewEncoder(streams.stdout()).Encode(map[string]any{"schemaVersion": updateJSONSchemaVersion, "status": status})
 	}
+	if operation == "apply" && status.Recovered {
+		return writeUpdateStatus(streams, status)
+	}
+
 	reportUpdateProgress(streams, "checking signed update manifest")
 	fetched, err := fetchUpdate(ctx, input)
 	if errors.Is(err, selfupdate.ErrNoUpdate) {
@@ -155,7 +139,17 @@ func runUpdateApply(ctx context.Context, args []string, streams IO) error {
 	if err != nil {
 		return updateFailure(err)
 	}
-	if compatibility := candidateCompatibility(currentBuild(), fetched.Candidate); compatibility != "compatible" {
+
+	compatibility := candidateCompatibility(currentBuild(), fetched.Candidate)
+	if operation == "check" {
+		return json.NewEncoder(streams.stdout()).Encode(map[string]any{
+			"schemaVersion": updateJSONSchemaVersion, "status": "available",
+			"version": fetched.Candidate.Release.Version, "commit": fetched.Candidate.Release.Commit,
+			"goos": fetched.Candidate.Artifact.GOOS, "goarch": fetched.Candidate.Artifact.GOARCH,
+			"size": fetched.Candidate.Artifact.Size, "compatibility": compatibility,
+		})
+	}
+	if compatibility != "compatible" {
 		return updateFailure(selfupdate.ErrMigrationRequired)
 	}
 	key, err := loadTrustKey(input.trustKey)
@@ -163,19 +157,22 @@ func runUpdateApply(ctx context.Context, args []string, streams IO) error {
 		return updateFailure(err)
 	}
 	reportUpdateProgress(streams, "downloading and verifying update")
-	status, err := selfupdate.Apply(ctx, selfupdate.ApplyOptions{Target: target, StateDir: state, Fetched: fetched, TrustKey: key, Current: currentBuild(), WindowsLaunch: selfupdate.LaunchWindowsHelper})
+	status, err = selfupdate.Apply(ctx, selfupdate.ApplyOptions{Target: target, StateDir: state, Fetched: fetched, TrustKey: key, Current: currentBuild(), WindowsLaunch: selfupdate.LaunchWindowsHelper})
 	if err != nil {
 		return updateFailure(err)
 	}
+	return writeUpdateStatus(streams, status)
+}
+
+func writeUpdateStatus(streams IO, status selfupdate.Status) error {
 	return json.NewEncoder(streams.stdout()).Encode(map[string]any{"schemaVersion": updateJSONSchemaVersion, "status": status})
 }
 
 func runUpdateStatus(args []string, streams IO) error {
-	flags := flag.NewFlagSet("update status", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("update status")
 	jsonOutput := flags.Bool("json", false, "")
 	stateDir := flags.String("state-dir", "", "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, args) {
 		return configurationError{err: errors.New("invalid update status usage"), message: "usage: pgbase update status [--json] [--state-dir DIR]"}
 	}
 	target, state, err := updateTarget(*stateDir)
@@ -187,17 +184,16 @@ func runUpdateStatus(args []string, streams IO) error {
 		return updateFailure(err)
 	}
 	if *jsonOutput {
-		return json.NewEncoder(streams.stdout()).Encode(map[string]any{"schemaVersion": updateJSONSchemaVersion, "status": status})
+		return writeUpdateStatus(streams, status)
 	}
 	_, err = fmt.Fprintf(streams.stdout(), "phase=%s current=%s candidate=%s\n", status.Phase, status.Current.Version, status.Candidate.Version)
 	return err
 }
 
 func runUpdateRollback(ctx context.Context, args []string, streams IO) error {
-	flags := flag.NewFlagSet("update rollback", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("update rollback")
 	stateDir := flags.String("state-dir", "", "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, args) {
 		return configurationError{err: errors.New("invalid update rollback usage"), message: "usage: pgbase update rollback [--state-dir DIR]"}
 	}
 	target, state, err := updateTarget(*stateDir)
@@ -223,11 +219,7 @@ func runUpdateRollback(ctx context.Context, args []string, streams IO) error {
 	if err != nil {
 		return updateFailure(err)
 	}
-	return json.NewEncoder(streams.stdout()).Encode(map[string]any{"schemaVersion": updateJSONSchemaVersion, "status": status})
-}
-
-func unresolvedUpdate(status selfupdate.Status) bool {
-	return status.Phase != "idle" && status.Phase != "aborted" && status.Phase != "rolled_back" && status.Phase != "committed"
+	return writeUpdateStatus(streams, status)
 }
 
 func reportUpdateProgress(streams IO, message string) { _, _ = fmt.Fprintln(streams.stderr(), message) }

@@ -17,17 +17,23 @@ type Store struct {
 
 func NewStore(db database.DBTX) *Store { return &Store{db: db} }
 
-func (s *Store) AdministratorByID(ctx context.Context, id uuid.UUID) (Administrator, error) {
-	var administrator Administrator
-	err := s.db.QueryRow(ctx, `select id,email,active,created_at,updated_at from pgbase_meta.admins where id=$1 and active`, id).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt)
+// The caller's SQL determines whether inactive accounts are eligible.
+// Every account query has the same five public columns before any credentials.
+func scanAdministrator(row pgx.Row, operation string, trailing ...any) (Administrator, error) {
+	var a Administrator
+	err := row.Scan(append([]any{&a.ID, &a.Email, &a.Active, &a.CreatedAt, &a.UpdatedAt}, trailing...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Administrator{}, ErrInvalidCredentials
 	}
 	if err != nil {
-		return Administrator{}, fmt.Errorf("read administrator: %w", err)
+		return Administrator{}, fmt.Errorf("%s: %w", operation, err)
 	}
-	return administratorUTC(administrator), nil
+	return administratorUTC(a), nil
+}
+
+func (s *Store) AdministratorByID(ctx context.Context, id uuid.UUID) (Administrator, error) {
+	row := s.db.QueryRow(ctx, `select id,email,active,created_at,updated_at from pgbase_meta.admins where id=$1 and active`, id)
+	return scanAdministrator(row, "read administrator")
 }
 
 func (s *Store) UpdateAdministratorEmail(ctx context.Context, id uuid.UUID, email string, now time.Time) (Administrator, error) {
@@ -35,19 +41,12 @@ func (s *Store) UpdateAdministratorEmail(ctx context.Context, id uuid.UUID, emai
 	if err != nil {
 		return Administrator{}, err
 	}
-	var administrator Administrator
-	err = s.db.QueryRow(ctx, `update pgbase_meta.admins set email=$2,updated_at=$3 where id=$1 and active returning id,email,active,created_at,updated_at`, id, normalized, now).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, ErrInvalidCredentials
-	}
+	row := s.db.QueryRow(ctx, `update pgbase_meta.admins set email=$2,updated_at=$3 where id=$1 and active returning id,email,active,created_at,updated_at`, id, normalized, now)
+	administrator, err := scanAdministrator(row, "update administrator email")
 	if database.Classify(err) == database.KindConflict {
 		return Administrator{}, ErrConflict
 	}
-	if err != nil {
-		return Administrator{}, fmt.Errorf("update administrator email: %w", err)
-	}
-	return administratorUTC(administrator), nil
+	return administrator, err
 }
 
 func (s *Store) ReplaceIPPrefixes(ctx context.Context, administratorID uuid.UUID, prefixes []string) error {
@@ -247,23 +246,14 @@ func (s *Store) ResetAdministratorPassword(ctx context.Context, email, passwordH
 		return Administrator{}, fmt.Errorf("lock administrator for password reset: %w", err)
 	}
 
-	var administrator Administrator
-	err = s.db.QueryRow(ctx, `
-		update pgbase_meta.admins
-		set password_hash = $2, updated_at = $3
-		where id = $1 and active
-		returning id, email, active, created_at, updated_at`, administratorID, passwordHash, now).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, ErrInvalidCredentials
-	}
+	administrator, err := s.setActivePassword(ctx, administratorID, passwordHash, now)
 	if err != nil {
-		return Administrator{}, fmt.Errorf("reset administrator password: %w", err)
+		return Administrator{}, err
 	}
 	if err := invalidateAccountCredentials(ctx, s.db, administratorID); err != nil {
 		return Administrator{}, fmt.Errorf("revoke administrator credentials after password reset: %w", err)
 	}
-	return administratorUTC(administrator), nil
+	return administrator, nil
 }
 
 func (s *Store) CreatePasswordReset(ctx context.Context, tokenHash []byte, administratorID uuid.UUID, expiresAt time.Time) error {
@@ -292,22 +282,23 @@ func (s *Store) ConsumePasswordReset(ctx context.Context, tokenHash []byte, now 
 }
 
 func (s *Store) ResetAdministratorPasswordByID(ctx context.Context, administratorID uuid.UUID, passwordHash string, now time.Time) (Administrator, error) {
-	var administrator Administrator
-	err := s.db.QueryRow(ctx, `update pgbase_meta.admins
-		set password_hash=$2, updated_at=$3
-		where id=$1 and active
-		returning id,email,active,created_at,updated_at`, administratorID, passwordHash, now).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, ErrInvalidCredentials
-	}
+	administrator, err := s.setActivePassword(ctx, administratorID, passwordHash, now)
 	if err != nil {
-		return Administrator{}, fmt.Errorf("reset administrator password: %w", err)
+		return Administrator{}, err
 	}
 	if err := invalidateAccountCredentials(ctx, s.db, administratorID); err != nil {
 		return Administrator{}, err
 	}
-	return administratorUTC(administrator), nil
+	return administrator, nil
+}
+
+func (s *Store) setActivePassword(ctx context.Context, administratorID uuid.UUID, passwordHash string, now time.Time) (Administrator, error) {
+	row := s.db.QueryRow(ctx, `
+		update pgbase_meta.admins
+		set password_hash = $2, updated_at = $3
+		where id = $1 and active
+		returning id, email, active, created_at, updated_at`, administratorID, passwordHash, now)
+	return scanAdministrator(row, "reset administrator password")
 }
 
 func (s *Store) ReplaceEmailOTP(ctx context.Context, id, administratorID uuid.UUID, codeHash []byte, expiresAt, now time.Time) error {
@@ -321,19 +312,16 @@ func (s *Store) ReplaceEmailOTP(ctx context.Context, id, administratorID uuid.UU
 }
 
 func (s *Store) ConsumeEmailOTP(ctx context.Context, id uuid.UUID, now time.Time) (Administrator, []byte, error) {
-	var administrator Administrator
 	var codeHash []byte
-	err := s.db.QueryRow(ctx, `select a.id,a.email,a.active,a.created_at,a.updated_at,o.code_hash
+	row := s.db.QueryRow(ctx, `select a.id,a.email,a.active,a.created_at,a.updated_at,o.code_hash
 		from pgbase_meta.admin_email_otps o join pgbase_meta.admins a on a.id=o.admin_id
 		where o.id=$1 and o.consumed_at is null and o.expires_at>$2 and a.active
-		for update of o,a`, id, now).Scan(&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt, &codeHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, nil, ErrInvalidCredentials
-	}
+		for update of o,a`, id, now)
+	administrator, err := scanAdministrator(row, "read administrator email OTP", &codeHash)
 	if err != nil {
-		return Administrator{}, nil, fmt.Errorf("read administrator email OTP: %w", err)
+		return Administrator{}, nil, err
 	}
-	return administratorUTC(administrator), codeHash, nil
+	return administrator, codeHash, nil
 }
 
 func (s *Store) MarkEmailOTPConsumed(ctx context.Context, id uuid.UUID, now time.Time) error {
@@ -351,79 +339,52 @@ func (s *Store) MarkEmailOTPConsumed(ctx context.Context, id uuid.UUID, now time
 // replaces its password, and removes sessions and pending email credentials. TOTP and IP
 // policy rows remain associated with the administrator's stable ID.
 func (s *Store) UpsertAdministratorPassword(ctx context.Context, administratorID uuid.UUID, passwordHash string, now time.Time) (Administrator, error) {
-	var administrator Administrator
-	err := s.db.QueryRow(ctx, `
+	row := s.db.QueryRow(ctx, `
 		update pgbase_meta.admins
 		set password_hash = $2, active = true, updated_at = $3
 		where id = $1
-		returning id, email, active, created_at, updated_at`, administratorID, passwordHash, now).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active, &administrator.CreatedAt, &administrator.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, ErrInvalidCredentials
-	}
+		returning id, email, active, created_at, updated_at`, administratorID, passwordHash, now)
+	administrator, err := scanAdministrator(row, "upsert administrator password")
 	if err != nil {
-		return Administrator{}, fmt.Errorf("upsert administrator password: %w", err)
+		return Administrator{}, err
 	}
 	if err := invalidateAccountCredentials(ctx, s.db, administratorID); err != nil {
 		return Administrator{}, err
 	}
-	return administratorUTC(administrator), nil
+	return administrator, nil
 }
+
+const administratorForEmail = `
+	select id, email, active, created_at, updated_at, password_hash
+	from pgbase_meta.admins
+	where email = $1`
 
 // AdministratorByEmail reads an active administrator and its password hash
 // without retaining a database resource across password verification.
 func (s *Store) AdministratorByEmail(ctx context.Context, email string) (Administrator, string, error) {
-	return s.administratorByEmail(ctx, email, false)
+	return scanAdministratorLogin(s.db.QueryRow(ctx, administratorForEmail+" and active", email))
 }
 
 // AdministratorByEmailForUpdate fences session issuance against password and
 // active-state changes after a password was verified outside the transaction.
 func (s *Store) AdministratorByEmailForUpdate(ctx context.Context, email string) (Administrator, string, error) {
-	return s.administratorByEmail(ctx, email, true)
+	return scanAdministratorLogin(s.db.QueryRow(ctx, administratorForEmail+" and active for update", email))
 }
 
 // AdministratorByEmailAnyForUpdate locks an administrator regardless of its
 // active state. It is reserved for lifecycle operations that may reactivate an
 // existing administrator and must not mistake that row for an absent email.
 func (s *Store) AdministratorByEmailAnyForUpdate(ctx context.Context, email string) (Administrator, string, error) {
-	var administrator Administrator
-	var passwordHash string
-	err := s.db.QueryRow(ctx, `
-		select id, email, active, created_at, updated_at, password_hash
-		from pgbase_meta.admins
-		where email = $1
-		for update`, email).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active,
-		&administrator.CreatedAt, &administrator.UpdatedAt, &passwordHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, "", ErrInvalidCredentials
-	}
-	if err != nil {
-		return Administrator{}, "", fmt.Errorf("read administrator: %w", err)
-	}
-	return administratorUTC(administrator), passwordHash, nil
+	return scanAdministratorLogin(s.db.QueryRow(ctx, administratorForEmail+" for update", email))
 }
 
-func (s *Store) administratorByEmail(ctx context.Context, email string, forUpdate bool) (Administrator, string, error) {
-	var administrator Administrator
+func scanAdministratorLogin(row pgx.Row) (Administrator, string, error) {
 	var passwordHash string
-	query := `
-		select id, email, active, created_at, updated_at, password_hash
-		from pgbase_meta.admins
-		where email = $1 and active`
-	if forUpdate {
-		query += " for update"
-	}
-	err := s.db.QueryRow(ctx, query, email).Scan(
-		&administrator.ID, &administrator.Email, &administrator.Active,
-		&administrator.CreatedAt, &administrator.UpdatedAt, &passwordHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Administrator{}, "", ErrInvalidCredentials
-	}
+	administrator, err := scanAdministrator(row, "read administrator", &passwordHash)
 	if err != nil {
-		return Administrator{}, "", fmt.Errorf("read administrator: %w", err)
+		return Administrator{}, "", err
 	}
-	return administratorUTC(administrator), passwordHash, nil
+	return administrator, passwordHash, nil
 }
 
 // RateLimitFailures returns the current-window signal without interpreting it

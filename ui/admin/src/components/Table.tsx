@@ -20,9 +20,9 @@ export function TableScroll({ className, ...rest }: ComponentProps<"div">) {
   return <div {...rest} className={join("grid-scroll", className)} />;
 }
 
-/** A `.grid` table; `label` names it for assistive technology. */
+/** A native table, kept distinct from Stratum’s grid layout utility. */
 export function Table({ label, className, ...rest }: Omit<ComponentProps<"table">, "aria-label"> & { label?: string }) {
-  return <table {...rest} className={join("grid", className)} aria-label={label} />;
+  return <table {...rest} className={join("pg-table", className)} aria-label={label} />;
 }
 
 // Clicks on these inside a row do their own thing (a link opens, a checkbox toggles) and never open the row.

@@ -75,19 +75,10 @@ func writeTypeScriptCollection(out *bytes.Buffer, s shape) {
 	}
 	out.WriteString(" */\n")
 	fmt.Fprintf(out, "export type %s = {\n", s.recordType)
-	idNote := "UUID record ID."
-	if s.textID {
-		idNote = "Text record ID."
-	}
-	fmt.Fprintf(out, "  /** %s */\n  id: string;\n", idNote)
+	fmt.Fprintf(out, "  /** %s */\n  id: string;\n", s.idNote())
 	out.WriteString("  /** RFC 3339 timestamp. */\n  created_at: string;\n")
 	out.WriteString("  /** RFC 3339 timestamp. */\n  updated_at: string;\n")
-	for _, m := range s.members {
-		if !m.inRecord {
-			continue
-		}
-		writeTypeScriptMember(out, m, false, m.recordOptional, m.recordNullable)
-	}
+	writeTypeScriptMembers(out, s, false)
 	if !s.hasField("expand") {
 		out.WriteString("  /** Related records, present only when the request asks for `expand`. */\n  expand?: { [relation: string]: unknown };\n")
 	}
@@ -103,34 +94,19 @@ func writeTypeScriptCollection(out *bytes.Buffer, s shape) {
 	} else if s.textID {
 		body.WriteString("  /** Text record ID; omit it to let the server generate one. */\n  id?: string;\n")
 	}
-	for _, m := range s.members {
-		if !m.inInput {
-			continue
-		}
-		writeTypeScriptMember(&body, m, false, m.inputOptional, m.inputNullable)
-	}
+	writeTypeScriptMembers(&body, s, true)
 	writeTypeScriptObject(out, s.inputType, body.Bytes())
 }
 
 func writeTypeScriptRealm(out *bytes.Buffer, s shape) {
 	fmt.Fprintf(out, "\n/** Profile attributes of auth realm `%s`, as `realm(%s).profile()` returns them. */\n", commentText(s.name), typeScriptString(s.name))
 	var body bytes.Buffer
-	for _, m := range s.members {
-		if !m.inRecord {
-			continue
-		}
-		writeTypeScriptMember(&body, m, true, m.recordOptional, m.recordNullable)
-	}
+	writeTypeScriptMembers(&body, s, false)
 	writeTypeScriptObject(out, s.recordType, body.Bytes())
 
 	fmt.Fprintf(out, "\n/** Profile input of auth realm `%s`: signup `profile` and `updateProfile` bodies. */\n", commentText(s.name))
 	body.Reset()
-	for _, m := range s.members {
-		if !m.inInput {
-			continue
-		}
-		writeTypeScriptMember(&body, m, true, m.inputOptional, false)
-	}
+	writeTypeScriptMembers(&body, s, true)
 	writeTypeScriptObject(out, s.inputType, body.Bytes())
 }
 
@@ -144,6 +120,18 @@ func writeTypeScriptObject(out *bytes.Buffer, name string, body []byte) {
 	fmt.Fprintf(out, "export type %s = {\n", name)
 	out.Write(body)
 	out.WriteString("};\n")
+}
+
+func writeTypeScriptMembers(out *bytes.Buffer, s shape, input bool) {
+	for _, m := range s.members {
+		present, optional, nullable := m.inRecord, m.recordOptional, m.recordNullable
+		if input {
+			present, optional, nullable = m.inInput, m.inputOptional, m.inputNullable
+		}
+		if present {
+			writeTypeScriptMember(out, m, s.kind == shapeRealm, optional, nullable)
+		}
+	}
 }
 
 func writeTypeScriptMember(out *bytes.Buffer, m member, profile, optional, nullable bool) {

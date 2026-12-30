@@ -16,7 +16,7 @@ func TestTrustedProxiesFollowPublicationsAndStayCallerOwned(t *testing.T) {
 	}
 	settings := Default()
 	settings.Proxy.TrustedProxyCIDRs = []string{"10.0.0.0/8", "not-a-prefix", "2001:db8::/32"}
-	controller.publish(settings)
+	controller.publish(settings, nil)
 	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8::/32")}
 	first := controller.TrustedProxies()
 	if !reflect.DeepEqual(first, want) {
@@ -28,7 +28,7 @@ func TestTrustedProxiesFollowPublicationsAndStayCallerOwned(t *testing.T) {
 	}
 
 	settings.Proxy.TrustedProxyCIDRs = nil
-	controller.publish(settings)
+	controller.publish(settings, nil)
 	if got := controller.TrustedProxies(); got == nil || len(got) != 0 {
 		t.Fatalf("republished proxies = %#v, want empty non-nil", got)
 	}

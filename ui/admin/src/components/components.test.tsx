@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { Field } from "./Field";
@@ -45,14 +45,14 @@ describe("ConfirmDialog", () => {
     expect(onCancel).toHaveBeenCalledOnce();
   });
 
-  it("comes back when the browser closes it natively while busy, and keeps hosting toasts", () => {
+  it("comes back when the browser closes it natively while busy, and keeps hosting toasts", async () => {
     const onCancel = vi.fn();
     render(<><ToastHost /><ConfirmDialog open busy title="Deleting" onConfirm={() => {}} onCancel={onCancel} /></>);
     const dialog = screen.getByRole("dialog", { name: "Deleting" }) as HTMLDialogElement;
     // Chrome's repeated Escape: closed without a cancelable cancel; the busy parent ignores onCancel.
     act(() => dialog.close());
     expect(onCancel).toHaveBeenCalledOnce();
-    expect(dialog.open).toBe(true);
+    await waitFor(() => expect(dialog.open).toBe(true));
     act(() => toast("Still working"));
     expect(dialog).toContainElement(screen.getByText("Still working"));
   });
@@ -86,7 +86,7 @@ describe("Toast", () => {
     try {
       const { rerender } = render(<><ToastHost /><TaskDialog open={false} title="Task" onClose={() => {}}>body</TaskDialog></>);
       act(() => toast("Hovered"));
-      fireEvent.mouseEnter(screen.getByText("Hovered").closest(".toast")!);
+      fireEvent.mouseEnter(screen.getByText("Hovered").closest(".pg-toast")!);
       // The toast moves into the dialog; the remounted element never gets the mouseleave.
       rerender(<><ToastHost /><TaskDialog open title="Task" onClose={() => {}}>body</TaskDialog></>);
       act(() => vi.advanceTimersByTime(5_000));
@@ -123,13 +123,13 @@ describe("Toast", () => {
       render(<ToastHost />);
       act(() => toast("Saved."));
       const region = screen.getByRole("status", { name: "Notifications" });
-      expect(screen.getByText("Saved.").closest(".toast")).toHaveClass("toast-success");
+      expect(screen.getByText("Saved.").closest(".pg-toast")).toHaveClass("pg-toast-success");
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       act(() => toast("Could not copy.", "danger"));
       expect(region).toContainElement(screen.getByRole("alert"));
-      expect(screen.getByRole("alert")).toHaveClass("toast-danger");
+      expect(screen.getByRole("alert")).toHaveClass("pg-toast-danger");
       act(() => toast("Run requested.", "info"));
-      expect(screen.getByText("Run requested.").closest(".toast")).toHaveClass("toast-info");
+      expect(screen.getByText("Run requested.").closest(".pg-toast")).toHaveClass("pg-toast-info");
       // The note, then the error waiting under it, run out, so no toast is left for the next test.
       act(() => vi.advanceTimersByTime(5_000));
       act(() => vi.advanceTimersByTime(5_000));

@@ -9,7 +9,7 @@ import { ApiError, parseJson, stringifyJson } from "../api/http";
 import { setLanguage } from "../i18n";
 import { SchemaExport } from "./SchemaExport";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); setLanguage("en"); vi.restoreAllMocks(); });
 
 const document: api.SchemaDocument = { format: "pgbase.schema/v1", collections: [{ name: "posts", userAccess: false, rules: null }] };
 
@@ -103,6 +103,5 @@ it("labels the type downloads in Korean", { timeout: 15000 }, async () => {
   const client = renderExport();
   expect(await screen.findByRole("button", { name: "TypeScript 타입" }, { timeout: 5000 })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Dart 타입" })).toBeInTheDocument();
-  setLanguage("en");
   client.clear();
 });

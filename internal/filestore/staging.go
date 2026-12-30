@@ -75,33 +75,47 @@ func (s *Service) Stage(ctx context.Context, principal identity.Subject, input U
 	if err != nil {
 		return StagedFile{}, err
 	}
-	event := &lifecycle.Event{Kind: "file.upload", Data: &FileEvent{File: File{Filename: input.Filename, ContentType: input.ContentType, Size: input.Size, SHA256: input.SHA256}, Principal: principal, Staged: true}}
+	event := &lifecycle.Event{Kind: "file.upload", Data: &FileEvent{File: input.metadata(), Principal: principal, Staged: true}}
 	finish, err := s.options.Hooks.Begin(ctx, event)
-	if err != nil {
+	// The handle takes ownership only after the object and event are ready.
+	// Until then, a rejected hook, failed write or panic must release admission.
+	var staged StagedFile
+	transferred := false
+	defer func() {
+		if transferred {
+			return
+		}
+		staged.ownership.release()
 		release()
+		if err == nil {
+			err = errStagedRollback
+		}
 		finish(err)
+	}()
+	if err != nil {
 		return StagedFile{}, err
 	}
-	staged, err := s.stage(ctx, principal, input)
+	staged, err = s.stage(ctx, principal, input)
 	if err != nil {
-		release()
-		finish(err)
 		return StagedFile{}, err
 	}
 	event.Data.(*FileEvent).File = staged.file
 	staged.completion = &stagedCompletion{finish: finish, release: release}
 	staged.storageLease, _ = ctx.Value(storageLeaseContextKey{}).(storageLease)
+	transferred = true
 	return staged, nil
 }
 
 func (s *Service) stage(ctx context.Context, principal identity.Subject, input Upload) (StagedFile, error) {
-	if !principal.Valid() || !validFilename(input.Filename) || input.Body == nil || input.Size < 0 || input.Size > s.options.MaximumBytes {
+	if !principal.Valid() {
 		return StagedFile{}, ErrInvalid
 	}
-	if _, ok := s.allowed[input.ContentType]; !ok {
+	file, err := s.prepareUpload(input)
+	if err != nil {
+		// Staging reports invalid metadata uniformly, including oversize declarations.
 		return StagedFile{}, ErrInvalid
 	}
-	file := File{ID: uuid.New(), OwnerID: principal.ID, Filename: input.Filename, ContentType: input.ContentType, Size: input.Size, SHA256: input.SHA256, ObjectKey: "objects/" + uuid.NewString(), CreatedAt: s.options.Now().UTC()}
+	file.OwnerID = principal.ID
 	ownership, err := s.reserveStagedObject(ctx, file.ObjectKey)
 	if err != nil {
 		return StagedFile{}, err
@@ -158,24 +172,8 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, principal identity.Subj
 	if tx == nil || !principal.Valid() {
 		return nil, ErrInvalid
 	}
-	publicationCtx := ctx
-	hasAddition := false
-	for _, change := range changes {
-		for _, staged := range change.Additions {
-			hasAddition = true
-			if staged.storageLease.store == nil {
-				continue
-			}
-			if existing, ok := publicationCtx.Value(storageLeaseContextKey{}).(storageLease); ok && existing.revision != staged.storageLease.revision {
-				return nil, ErrStorageConflict
-			}
-			publicationCtx = context.WithValue(publicationCtx, storageLeaseContextKey{}, staged.storageLease)
-		}
-	}
-	if hasAddition {
-		if err := s.guardStoragePublication(publicationCtx, tx); err != nil {
-			return nil, err
-		}
+	if err := s.guardStagedPublication(ctx, tx, changes); err != nil {
+		return nil, err
 	}
 	result := make([]File, 0)
 	for _, change := range changes {
@@ -189,97 +187,146 @@ func (s *Service) Commit(ctx context.Context, tx pgx.Tx, principal identity.Subj
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended($1,0))`, change.CollectionID.String()+"/"+change.RecordID.String()+"/"+change.Field); err != nil {
+		if err := lockFileField(ctx, tx, change.CollectionID, change.RecordID, change.Field); err != nil {
 			return nil, err
 		}
-		for _, id := range change.DeleteIDs {
-			var object, thumbnail string
-			err := tx.QueryRow(ctx, `update pgbase_meta.record_files set status='deleted',deleted_at=current_timestamp where id=$1 and collection_id=$2 and record_id=$3 and field_name=$4 and status='ready' returning object_key,coalesce(thumbnail_object_key,'')`, id, change.CollectionID, change.RecordID, change.Field).Scan(&object, &thumbnail)
-			if errors.Is(err, pgx.ErrNoRows) {
-				var status string
-				if lookupErr := tx.QueryRow(ctx, `select status from pgbase_meta.record_files where id=$1 and collection_id=$2 and record_id=$3 and field_name=$4`, id, change.CollectionID, change.RecordID, change.Field).Scan(&status); lookupErr != nil || status != "deleted" {
-					return nil, ErrNotFound
-				}
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if err := enqueueFileObjects(ctx, tx, File{ID: id, ObjectKey: object, ThumbnailKey: thumbnail}); err != nil {
-				return nil, err
-			}
-		}
-		var count int
-		if err := tx.QueryRow(ctx, `select count(*) from pgbase_meta.record_files where collection_id=$1 and record_id=$2 and field_name=$3 and status='ready'`, change.CollectionID, change.RecordID, change.Field).Scan(&count); err != nil {
+		if err := change.removeFiles(ctx, tx); err != nil {
 			return nil, err
 		}
-		newCount := 0
-		for _, staged := range change.Additions {
-			if err := lockObjectReference(ctx, tx, staged.file.ObjectKey); err != nil {
-				return nil, err
-			}
-			var object, status string
-			err := tx.QueryRow(ctx, `select object_key,status from pgbase_meta.record_files where id=$1`, staged.file.ID).Scan(&object, &status)
-			if errors.Is(err, pgx.ErrNoRows) {
-				// The reference lock blocks GC for the rest of this transaction.
-				// The staging lock stays held until CompleteStaged, so a rollback
-				// leaves the object fenced from GC and a retry still owns it.
-				if staged.ownership == nil {
-					return nil, ErrStorageConflict
-				}
-				var owned bool
-				if err := tx.QueryRow(ctx, `select exists(select 1 from pg_locks where locktype='advisory' and pid=$1 and database=(select oid from pg_database where datname=current_database()) and classid=((hashtextextended($2,0) >> 32) & 4294967295)::oid and objid=(hashtextextended($2,0) & 4294967295)::oid and objsubid=1 and mode='ExclusiveLock' and granted)`, int32(staged.ownership.conn.PgConn().PID()), stagedObjectLockName(staged.file.ObjectKey)).Scan(&owned); err != nil {
-					return nil, err
-				}
-				if !owned {
-					return nil, ErrStorageConflict
-				}
-				newCount++
-				continue
-			}
-			if err != nil || object != staged.file.ObjectKey || status != "ready" {
-				return nil, ErrInvalid
-			}
-		}
-		if count+newCount > policy.MaximumCount {
-			return nil, ErrTooMany
-		}
-		if policy.Required && count+newCount == 0 {
-			return nil, ErrRequired
+		if err := change.checkCapacity(ctx, tx, policy); err != nil {
+			return nil, err
 		}
 		for _, staged := range change.Additions {
-			file := staged.file
-			if file.ID == uuid.Nil || file.ObjectKey == "" || file.Size > policy.MaximumBytes {
-				return nil, ErrTooLarge
-			}
-			if !mimeAllowed(file.ContentType, policy.MimeTypes) {
-				return nil, ErrInvalid
-			}
-			file.CollectionID, file.RecordID, file.Field, file.ReadyAt = change.CollectionID, change.RecordID, change.Field, s.options.Now().UTC()
-			if principal.Kind != identity.User {
-				file.OwnerID = uuid.Nil
-			}
-			tag, err := tx.Exec(ctx, `insert into pgbase_meta.record_files(id,collection_id,record_id,owner_id,field_name,filename,content_type,size_bytes,sha256,object_key,status,created_at,ready_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ready',$11,$12) on conflict(id) do nothing`, file.ID, file.CollectionID, file.RecordID, nullableUUID(file.OwnerID), file.Field, file.Filename, file.ContentType, file.Size, file.SHA256[:], file.ObjectKey, file.CreatedAt, file.ReadyAt)
+			file, err := s.attachStaged(ctx, tx, principal, change, policy, staged)
 			if err != nil {
-				return nil, err
-			}
-			if tag.RowsAffected() == 0 {
-				var existing File
-				if err := scanFile(tx.QueryRow(ctx, `select id,coalesce(collection_id,auth_collection_id),coalesce(record_id,auth_user_id),coalesce(owner_id,'00000000-0000-0000-0000-000000000000'),field_name,filename,content_type,size_bytes,sha256,object_key,coalesce(thumbnail_object_key,''),created_at,ready_at from pgbase_meta.record_files where id=$1 and status='ready'`, file.ID), &existing); err != nil {
-					return nil, err
-				}
-				if existing.ObjectKey != file.ObjectKey || existing.CollectionID != file.CollectionID || existing.RecordID != file.RecordID || existing.Field != file.Field {
-					return nil, ErrInvalid
-				}
-				file = existing
-			}
-			if _, err := tx.Exec(ctx, `delete from pgbase_meta.file_object_deletions where object_key=$1`, file.ObjectKey); err != nil {
 				return nil, err
 			}
 			result = append(result, file)
 		}
 	}
 	return result, nil
+}
+
+// All additions must belong to the same storage revision. A deletion-only
+// transaction has no newly written object to guard.
+func (s *Service) guardStagedPublication(ctx context.Context, tx pgx.Tx, changes []AttachmentChange) error {
+	publicationCtx := ctx
+	hasAddition := false
+	for _, change := range changes {
+		for _, staged := range change.Additions {
+			hasAddition = true
+			if staged.storageLease.store == nil {
+				continue
+			}
+			if existing, ok := publicationCtx.Value(storageLeaseContextKey{}).(storageLease); ok && existing.revision != staged.storageLease.revision {
+				return ErrStorageConflict
+			}
+			publicationCtx = context.WithValue(publicationCtx, storageLeaseContextKey{}, staged.storageLease)
+		}
+	}
+	if !hasAddition {
+		return nil
+	}
+	return s.guardStoragePublication(publicationCtx, tx)
+}
+
+// Repeating a committed deletion is safe only for the same record and field.
+func (change AttachmentChange) removeFiles(ctx context.Context, tx pgx.Tx) error {
+	for _, id := range change.DeleteIDs {
+		var object, thumbnail string
+		err := tx.QueryRow(ctx, `update pgbase_meta.record_files set status='deleted',deleted_at=current_timestamp where id=$1 and collection_id=$2 and record_id=$3 and field_name=$4 and status='ready' returning object_key,coalesce(thumbnail_object_key,'')`, id, change.CollectionID, change.RecordID, change.Field).Scan(&object, &thumbnail)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var status string
+			if lookupErr := tx.QueryRow(ctx, `select status from pgbase_meta.record_files where id=$1 and collection_id=$2 and record_id=$3 and field_name=$4`, id, change.CollectionID, change.RecordID, change.Field).Scan(&status); lookupErr != nil || status != "deleted" {
+				return ErrNotFound
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := enqueueFileObjects(ctx, tx, File{ID: id, ObjectKey: object, ThumbnailKey: thumbnail}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Check every staged reference before inserting any rows. A replay of a
+// committed handle already contributes to the ready count.
+func (change AttachmentChange) checkCapacity(ctx context.Context, tx pgx.Tx, policy FieldPolicy) error {
+	var count int
+	if err := tx.QueryRow(ctx, `select count(*) from pgbase_meta.record_files where collection_id=$1 and record_id=$2 and field_name=$3 and status='ready'`, change.CollectionID, change.RecordID, change.Field).Scan(&count); err != nil {
+		return err
+	}
+	newCount := 0
+	for _, staged := range change.Additions {
+		if err := lockObjectReference(ctx, tx, staged.file.ObjectKey); err != nil {
+			return err
+		}
+		var object, status string
+		err := tx.QueryRow(ctx, `select object_key,status from pgbase_meta.record_files where id=$1`, staged.file.ID).Scan(&object, &status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The reference lock blocks GC for the rest of this transaction.
+			// The staging lock stays held until CompleteStaged, so a rollback
+			// leaves the object fenced from GC and a retry still owns it.
+			if staged.ownership == nil {
+				return ErrStorageConflict
+			}
+			var owned bool
+			if err := tx.QueryRow(ctx, `select exists(select 1 from pg_locks where locktype='advisory' and pid=$1 and database=(select oid from pg_database where datname=current_database()) and classid=((hashtextextended($2,0) >> 32) & 4294967295)::oid and objid=(hashtextextended($2,0) & 4294967295)::oid and objsubid=1 and mode='ExclusiveLock' and granted)`, int32(staged.ownership.conn.PgConn().PID()), stagedObjectLockName(staged.file.ObjectKey)).Scan(&owned); err != nil {
+				return err
+			}
+			if !owned {
+				return ErrStorageConflict
+			}
+			newCount++
+			continue
+		}
+		if err != nil || object != staged.file.ObjectKey || status != "ready" {
+			return ErrInvalid
+		}
+	}
+	if count+newCount > policy.MaximumCount {
+		return ErrTooMany
+	}
+	if policy.Required && count+newCount == 0 {
+		return ErrRequired
+	}
+	return nil
+}
+
+func (s *Service) attachStaged(ctx context.Context, tx pgx.Tx, principal identity.Subject, change AttachmentChange, policy FieldPolicy, staged StagedFile) (File, error) {
+	file := staged.file
+	if file.ID == uuid.Nil || file.ObjectKey == "" {
+		return File{}, ErrTooLarge
+	}
+	if err := policy.validateFile(file); err != nil {
+		return File{}, err
+	}
+	file.CollectionID, file.RecordID, file.Field, file.ReadyAt = change.CollectionID, change.RecordID, change.Field, s.options.Now().UTC()
+	if principal.Kind != identity.User {
+		file.OwnerID = uuid.Nil
+	}
+	tag, err := tx.Exec(ctx, `insert into pgbase_meta.record_files(id,collection_id,record_id,owner_id,field_name,filename,content_type,size_bytes,sha256,object_key,status,created_at,ready_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ready',$11,$12) on conflict(id) do nothing`, file.ID, file.CollectionID, file.RecordID, nullableUUID(file.OwnerID), file.Field, file.Filename, file.ContentType, file.Size, file.SHA256[:], file.ObjectKey, file.CreatedAt, file.ReadyAt)
+	if err != nil {
+		return File{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		existing, err := readReadyFile(ctx, tx, file.ID, false)
+		if err != nil {
+			return File{}, err
+		}
+		if existing.ObjectKey != file.ObjectKey || existing.CollectionID != file.CollectionID || existing.RecordID != file.RecordID || existing.Field != file.Field {
+			return File{}, ErrInvalid
+		}
+		file = existing
+	}
+	if _, err := tx.Exec(ctx, `delete from pgbase_meta.file_object_deletions where object_key=$1`, file.ObjectKey); err != nil {
+		return File{}, err
+	}
+
+	return file, nil
 }
 
 // Cleanup only queues objects that have no metadata reference. The worker

@@ -1,3 +1,4 @@
+import { collectionURL } from "../app/collectionRoutes";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router";
 import { outside } from "../components/UnsavedGuard";
@@ -185,7 +186,7 @@ export function useSchemaEditor({ collection, type, catalog, scaffolds, basePath
       // Cached records carry the old fields; a long list would otherwise skip its refetch on mount.
       await queryClient.resetQueries({ queryKey: ["records", name] });
       toast(t("schema.applied"));
-      await navigate(`/collections/${encodeURIComponent(name)}/schema`, { replace: !creating });
+      await navigate(collectionURL(name, "schema"), { replace: !creating });
       dropDraft(key);
     },
     onSettled: () => { applying.current = false; },

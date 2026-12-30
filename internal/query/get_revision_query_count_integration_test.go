@@ -78,8 +78,8 @@ func TestGetReadsRevisionWithTheRecordRow(t *testing.T) {
 			t.Fatalf("cached schema digest = %x, %v; want %x", cached, err, digest)
 		}
 	}
-	if found, ok := catalogCollectionByID(catalog, collection.ID); !ok || found.Name != collection.Name {
-		t.Fatalf("catalogCollectionByID = %#v, %t", found, ok)
+	if found, ok := catalog.CollectionByID(collection.ID); !ok || found.Name != collection.Name {
+		t.Fatalf("CollectionByID = %#v, %t", found, ok)
 	}
 	wantRevisedETag := recordartifact.RevisionETag(collection.ID, revised, digest, validator)
 	if _, err := pool.Exec(ctx, `INSERT INTO pgbase_meta.record_audit_events

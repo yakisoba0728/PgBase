@@ -293,10 +293,11 @@ func readReplayDirect(t *testing.T, s *Service, request ReadRequest, alwaysJoin 
 		if err := tx.QueryRow(ctx, `SELECT floor_sequence,GREATEST(floor_sequence,COALESCE((SELECT max(sequence) FROM pgbase_meta.realtime_events),0)) FROM pgbase_meta.realtime_retention WHERE singleton`).Scan(&snapshot.floor, &snapshot.head); err != nil {
 			return err
 		}
-		statement, _, err = snapshot.eventQuery(ctx, request, catalog.Collections[request.Collection], *request.After)
+		plan, err := snapshot.prepareEventQuery(ctx, request, catalog.Collections[request.Collection])
 		if err != nil {
 			return err
 		}
+		statement, _ = plan.statement(*request.After)
 		events, cursor, err = snapshot.read(ctx, request)
 		return err
 	})

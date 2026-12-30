@@ -18,6 +18,7 @@ type rootStub struct {
 	id           uuid.UUID
 	cursorValues []json.RawMessage
 }
+
 type rootHydrator struct {
 	querier     relation.RowsQuerier
 	bindings    *relation.Bindings
@@ -37,6 +38,7 @@ func newRootHydrator(querier relation.RowsQuerier, catalog schema.Catalog, colle
 	}
 	return &rootHydrator{querier: querier, bindings: bindings, collection: collection, bindErr: err, catalog: catalog, principal: principal}
 }
+
 func compactRootCandidate(candidate pageCandidate) (rootStub, error) {
 	if candidate.id == uuid.Nil || candidate.root == nil {
 		return rootStub{}, relationHydrationFailure(relation.ErrInvalidStoredValue)
@@ -47,6 +49,7 @@ func compactRootCandidate(candidate pageCandidate) (rootStub, error) {
 	}
 	return rootStub{id: id, cursorValues: cloneCursorValues(candidate.cursorValues)}, nil
 }
+
 func (h *rootHydrator) replaySequential(ctx context.Context, stubs []rootStub, visit func(pageCandidate) (bool, error)) (int, error) {
 	if h == nil || len(stubs) == 0 {
 		return 0, nil
@@ -61,72 +64,55 @@ func (h *rootHydrator) replaySequential(ctx context.Context, stubs []rootStub, v
 	for index, stub := range stubs {
 		ids[index] = stub.id
 	}
-	// Administrators need no target visibility rewrite. Keep the replay callback
-	// streaming so the assembler can stop at its one lookahead without
-	// materializing or validating later speculative relation rows in the batch.
-	if h.principal.Kind == identity.Administrator {
-		index := 0
-		var callbackErr error
-		visited, replayErr := h.bindings.ReplayHydratedSequential(ctx, h.querier, ids,
-			func(row pgx.Row) (uuid.UUID, map[string]any, error) {
-				record, decodeErr := EncodeRecord(h.collection, row)
-				if decodeErr != nil {
-					return uuid.Nil, nil, decodeErr
-				}
-				id, decodeErr := canonicalRecordID(record)
-				return id, record, decodeErr
-			},
-			func(id uuid.UUID, record map[string]any) bool {
-				if h.project != nil {
-					record = h.project(record)
-				}
-				candidate := pageCandidate{id: id, root: record, wire: record, cursorValues: cloneCursorValues(stubs[index].cursorValues), hydrated: true}
-				index++
-				keep, visitErr := visit(candidate)
-				callbackErr = visitErr
-				return visitErr == nil && keep
-			})
-		if callbackErr != nil {
-			return visited, callbackErr
+	// ReplayHydratedSequential verifies IDs and ordinals against the stubs.
+	// Project only after any target visibility filtering, keeping cursor keys
+	// independent of the fields requested for the response.
+	emit := func(index int, record map[string]any) (bool, error) {
+		if h.project != nil {
+			record = h.project(record)
 		}
-		return visited, relationHydrationFailure(replayErr)
+		stub := stubs[index]
+		return visit(pageCandidate{
+			id: stub.id, root: record, wire: record, hydrated: true,
+			cursorValues: cloneCursorValues(stub.cursorValues),
+		})
+	}
+
+	// Administrators can stop at the first lookahead. Other callers need the
+	// entire batch for the visibility query, after the replay rows are closed.
+	stream := h.principal.Kind == identity.Administrator
+	var records []map[string]any
+	if !stream {
+		records = make([]map[string]any, 0, len(stubs))
 	}
 	index := 0
-	collected := make([]pageCandidate, 0, len(stubs))
-	visited, err := h.bindings.ReplayHydratedSequential(ctx, h.querier, ids,
-		func(row pgx.Row) (uuid.UUID, map[string]any, error) {
-			record, decodeErr := EncodeRecord(h.collection, row)
-			if decodeErr != nil {
-				return uuid.Nil, nil, decodeErr
+	var callbackErr error
+	visited, err := h.bindings.ReplayHydratedSequential(ctx, h.querier, ids, h.decodeRow,
+		func(_ uuid.UUID, record map[string]any) bool {
+			if !stream {
+				records = append(records, record)
+				return true
 			}
-			id, decodeErr := canonicalRecordID(record)
-			return id, record, decodeErr
-		},
-		func(id uuid.UUID, record map[string]any) bool {
-			collected = append(collected, pageCandidate{id: id, root: record, wire: record, cursorValues: cloneCursorValues(stubs[index].cursorValues), hydrated: true})
+			keep, err := emit(index, record)
 			index++
-			return true
+			callbackErr = err
+			return err == nil && keep
 		})
-	if err != nil {
+	if callbackErr != nil {
+		return visited, callbackErr
+	}
+	if err != nil || stream {
 		return visited, relationHydrationFailure(err)
 	}
 	tx, ok := h.querier.(pgx.Tx)
 	if !ok {
 		return 0, relationHydrationFailure(relation.ErrInvalidBinding)
 	}
-	records := make([]map[string]any, len(collected))
-	for i := range collected {
-		records[i] = collected[i].root
-	}
 	if err := filterRelationValues(ctx, tx, h.catalog, h.collection, records, h.principal, h.ruleContext); err != nil {
 		return 0, err
 	}
-	for i := range collected {
-		if h.project != nil {
-			collected[i].root = h.project(collected[i].root)
-			collected[i].wire = collected[i].root
-		}
-		keep, err := visit(collected[i])
+	for i, record := range records {
+		keep, err := emit(i, record)
 		if err != nil {
 			return i, err
 		}
@@ -134,8 +120,18 @@ func (h *rootHydrator) replaySequential(ctx context.Context, stubs []rootStub, v
 			return i + 1, nil
 		}
 	}
-	return len(collected), nil
+	return len(records), nil
 }
+
+func (h *rootHydrator) decodeRow(row pgx.Row) (uuid.UUID, map[string]any, error) {
+	record, err := EncodeRecord(h.collection, row)
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	id, err := canonicalRecordID(record)
+	return id, record, err
+}
+
 func (h *rootHydrator) release(candidate *pageCandidate) {
 	if h == nil || candidate == nil || !candidate.hydrated {
 		return
@@ -144,6 +140,7 @@ func (h *rootHydrator) release(candidate *pageCandidate) {
 	candidate.wire = nil
 	candidate.hydrated = false
 }
+
 func (h *rootHydrator) ensurePrefix(ctx context.Context, candidates []pageCandidate, keep int) (int, error) {
 	if keep < 0 || keep > len(candidates) {
 		return 0, relationHydrationFailure(relation.ErrInvalidStoredValue)

@@ -1,3 +1,5 @@
+import { Table } from "./Table";
+
 export interface GridCell {
   /** Exact text; null renders as NULL. */
   text: string | null;
@@ -23,7 +25,7 @@ function Spacer({ height, span }: { height: number; span: number }) {
 /** A read-only result table; cells are monospace and never parsed, the parent bounds its scroll area. */
 export function DataGrid({ label, columns, rows, virtual, widths }: DataGridProps) {
   return (
-    <table className="grid data-grid" aria-label={label} aria-rowcount={virtual && virtual.total + 1}>
+    <Table className="data-grid" label={label} aria-rowcount={virtual && virtual.total + 1}>
       <thead>
         <tr aria-rowindex={virtual && 1}>
           {columns.map((column, position) => (
@@ -50,7 +52,7 @@ export function DataGrid({ label, columns, rows, virtual, widths }: DataGridProp
         ))}
         {virtual && <Spacer height={virtual.after} span={columns.length} />}
       </tbody>
-    </table>
+    </Table>
   );
 }
 

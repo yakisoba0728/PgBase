@@ -2,7 +2,6 @@ package mailer
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -10,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/yakisoba0728/PgBase/internal/validation"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -23,6 +21,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/yakisoba0728/PgBase/internal/validation"
 )
 
 type SMTPConfig struct {
@@ -136,6 +136,12 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 	if err != nil {
 		return err
 	}
+	return s.deliver(ctx, to.Address, body)
+}
+
+// Only transport errors are replaced by cancellation. A malformed message
+// still fails validation before dialing, even if its caller already stopped.
+func (s *SMTP) deliver(ctx context.Context, recipient, body string) (err error) {
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = ctx.Err()
@@ -151,12 +157,17 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 		return fmt.Errorf("connect SMTP server: %w", err)
 	}
 	defer func() { _ = connection.Close() }()
-	transport := connection
-	stopCancellation := context.AfterFunc(ctx, func() { _ = transport.Close() })
+	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopCancellation()
 	if err := connection.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set SMTP deadline: %w", err)
 	}
+	return s.exchange(connection, recipient, body)
+}
+
+// The caller owns the raw socket and can interrupt the greeting, TLS
+// handshake or DATA phase by closing it. Protocol wrappers stay local here.
+func (s *SMTP) exchange(connection net.Conn, recipient, body string) error {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: s.config.ServerName}
 	if s.config.AllowInsecure {
 		tlsConfig.InsecureSkipVerify = true // Explicit local-test/development policy.
@@ -190,27 +201,36 @@ func (s *SMTP) Send(ctx context.Context, message Message) (err error) {
 	if err := client.Mail(s.from.Address); err != nil {
 		return fmt.Errorf("set SMTP sender: %w", err)
 	}
-	if err := client.Rcpt(to.Address); err != nil {
+	if err := client.Rcpt(recipient); err != nil {
 		return fmt.Errorf("set SMTP recipient: %w", err)
 	}
 	w, err := client.Data()
 	if err != nil {
 		return fmt.Errorf("start SMTP message: %w", err)
 	}
-	writer := bufio.NewWriter(w)
-	if _, err := writer.WriteString(body); err != nil {
-		_ = w.Close()
-		return fmt.Errorf("write SMTP message: %w", err)
-	}
-	if err := writer.Flush(); err != nil {
-		_ = w.Close()
-		return fmt.Errorf("flush SMTP message: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("finish SMTP message: %w", err)
+	if err := writeSMTPData(w, body); err != nil {
+		return err
 	}
 	if err := client.Quit(); err != nil {
 		return fmt.Errorf("quit SMTP client: %w", err)
+	}
+	return nil
+}
+
+// Closing DATA reads the server's final response. Always close exactly
+// once, keeping an earlier write or flush failure as the primary error.
+func writeSMTPData(w io.WriteCloser, body string) (err error) {
+	defer func() {
+		if closeErr := w.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("finish SMTP message: %w", closeErr)
+		}
+	}()
+	writer := bufio.NewWriter(w)
+	if _, err := writer.WriteString(body); err != nil {
+		return fmt.Errorf("write SMTP message: %w", err)
+	}
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("flush SMTP message: %w", err)
 	}
 	return nil
 }
@@ -247,12 +267,13 @@ func encodeMessage(from, to *mail.Address, date time.Time, messageID string, mes
 		}
 		return headers + "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: " + encoding + "\r\n\r\n" + text, nil
 	}
-	var body bytes.Buffer
+	var body strings.Builder
 	writer := multipart.NewWriter(&body)
 	subtype := "multipart/mixed"
 	if len(message.Attachments) == 0 {
 		subtype = "multipart/alternative"
 	}
+	body.WriteString(headers + "Content-Type: " + subtype + "; boundary=\"" + writer.Boundary() + "\"\r\n\r\n")
 	if err := writeMailPart(writer, "text/plain; charset=UTF-8", "", []byte(message.Text), false); err != nil {
 		return "", err
 	}
@@ -281,7 +302,7 @@ func encodeMessage(from, to *mail.Address, date time.Time, messageID string, mes
 	if err := writer.Close(); err != nil {
 		return "", err
 	}
-	return headers + "Content-Type: " + subtype + "; boundary=\"" + writer.Boundary() + "\"\r\n\r\n" + body.String(), nil
+	return body.String(), nil
 }
 
 // encodeTextBody sends plain ASCII with short lines unchanged as 7bit. Any
@@ -339,8 +360,7 @@ func writeMailPart(writer *multipart.Writer, contentType, filename string, data 
 		}
 		header.Set("Content-Transfer-Encoding", encoding)
 		data = []byte(text)
-	}
-	if encoded {
+	} else {
 		header.Set("Content-Transfer-Encoding", "base64")
 		header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 	}
@@ -352,13 +372,25 @@ func writeMailPart(writer *multipart.Writer, contentType, filename string, data 
 		_, err = part.Write(data)
 		return err
 	}
-	encodedData := base64.StdEncoding.EncodeToString(data)
-	for len(encodedData) > 0 {
-		size := min(76, len(encodedData))
-		if _, err := io.WriteString(part, encodedData[:size]+"\r\n"); err != nil {
+	return writeBase64Lines(part, data)
+}
+
+// 57 input bytes produce one complete 76-character MIME line. Only the
+// final chunk can need padding. Reuse one line instead of allocating a
+// second full-size copy of an attachment while building the message.
+func writeBase64Lines(w io.Writer, data []byte) error {
+	const lineLength = 76
+	const chunkSize = lineLength / 4 * 3
+	var line [lineLength + 2]byte
+	for len(data) > 0 {
+		n := min(chunkSize, len(data))
+		base64.StdEncoding.Encode(line[:], data[:n])
+		size := base64.StdEncoding.EncodedLen(n)
+		line[size], line[size+1] = '\r', '\n'
+		if _, err := w.Write(line[:size+2]); err != nil {
 			return err
 		}
-		encodedData = encodedData[size:]
+		data = data[n:]
 	}
 	return nil
 }

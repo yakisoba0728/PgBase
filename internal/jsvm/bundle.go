@@ -324,41 +324,64 @@ func readRegularFile(filename string, maximum int64) (contents []byte, err error
 	return contents, nil
 }
 
+type manifestHandler struct {
+	ref    HandlerRef
+	format string
+}
+
+// Bundle validation and runtime compilation must see the same ordered set
+// of exports, including the runtime format frozen with each migration.
+func (m Manifest) handlers() []manifestHandler {
+	handlers := make([]manifestHandler, 0, len(m.Routes)+len(m.Hooks)*2+len(m.Jobs)+len(m.Migrations)*2)
+	for _, route := range m.Routes {
+		handlers = append(handlers, manifestHandler{route.Handler, m.Format})
+	}
+	for _, hook := range m.Hooks {
+		for _, ref := range []*HandlerRef{hook.Before, hook.After} {
+			if ref != nil {
+				handlers = append(handlers, manifestHandler{*ref, m.Format})
+			}
+		}
+	}
+	for _, job := range m.Jobs {
+		handlers = append(handlers, manifestHandler{job.Handler, m.Format})
+	}
+	for _, migration := range m.Migrations {
+		format := migration.RuntimeFormat
+		if format == "" {
+			format = m.Format
+		}
+		up := HandlerRef{Module: migration.Module, Export: migration.Up}
+		handlers = append(handlers, manifestHandler{up, format})
+		if migration.Down != "" {
+			down := HandlerRef{Module: migration.Module, Export: migration.Down}
+			handlers = append(handlers, manifestHandler{down, format})
+		}
+	}
+	return handlers
+}
+
 func (b *Bundle) validateReferences() error {
 	if b.manifest.Bootstrap != "" {
 		if _, err := b.canonicalModule(b.manifest.Bootstrap); err != nil {
 			return fmt.Errorf("JavaScript bootstrap module: %w", err)
 		}
 	}
-	refs := make([]HandlerRef, 0, len(b.manifest.Routes)+len(b.manifest.Jobs)+len(b.manifest.Hooks)*2)
-	for _, route := range b.manifest.Routes {
-		refs = append(refs, route.Handler)
-	}
 	for _, hook := range b.manifest.Hooks {
-		if hook.Before != nil {
-			refs = append(refs, *hook.Before)
-		}
-		if hook.After != nil {
-			refs = append(refs, *hook.After)
-		}
 		if hook.Before == nil && hook.After == nil {
 			return fmt.Errorf("JavaScript hook %q has no before or after handler", hook.Event)
 		}
 	}
 	for _, job := range b.manifest.Jobs {
-		if job.TimeoutMs < 0 || time.Duration(job.TimeoutMs)*time.Millisecond > MaximumJobTimeout {
+		if job.TimeoutMs < 0 || job.TimeoutMs > MaximumJobTimeout.Milliseconds() {
 			return fmt.Errorf("JavaScript job %q timeoutMs must be between 1 and %d", job.Name, MaximumJobTimeout.Milliseconds())
 		}
-		refs = append(refs, job.Handler)
 	}
 	for _, migration := range b.manifest.Migrations {
 		if migration.RuntimeFormat != "" && migration.RuntimeFormat != ManifestFormat && migration.RuntimeFormat != LegacyManifestFormat {
 			return fmt.Errorf("JavaScript migration %q runtimeFormat must be %q or %q", migration.ID, ManifestFormat, LegacyManifestFormat)
 		}
-		refs = append(refs, HandlerRef{Module: migration.Module, Export: migration.Up})
-		if migration.Down != "" {
-			refs = append(refs, HandlerRef{Module: migration.Module, Export: migration.Down})
-		} else if migration.IrreversibleReason == "" {
+		if migration.Down == "" && migration.IrreversibleReason == "" {
 			return fmt.Errorf("JavaScript migration %q needs down or irreversibleReason", migration.ID)
 		}
 		for _, dependency := range migration.Dependencies {
@@ -370,7 +393,8 @@ func (b *Bundle) validateReferences() error {
 			return err
 		}
 	}
-	for _, ref := range refs {
+	for _, handler := range b.manifest.handlers() {
+		ref := handler.ref
 		if ref.Export == "" || len(ref.Export) > 128 || strings.ContainsAny(ref.Export, "\x00\r\n") {
 			return errors.New("JavaScript handler export is invalid")
 		}

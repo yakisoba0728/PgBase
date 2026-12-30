@@ -180,10 +180,7 @@ export interface PlannedRelation extends Omit<RelationSpec, "targetCollectionId"
   targetCollectionId?: string;
 }
 
-/** A field as sent in plan/apply and schema documents. Send `id` to keep a field's
- * identity across renames. */
-export interface FieldInput {
-  id?: string;
+interface FieldAttributes {
   name: string;
   type: FieldType;
   required: boolean;
@@ -191,62 +188,50 @@ export interface FieldInput {
   indexed: boolean;
   /** JSON default literal for the field type. */
   default?: unknown;
+  options?: FieldOptions;
+  help?: string;
+  system?: boolean;
+}
+
+/** Send the field id in plan/apply and schema documents to preserve it across renames. */
+export interface FieldInput extends FieldAttributes {
+  id?: string;
   /** Required when type is "relation". */
   relation?: RelationInput;
-  options?: FieldOptions;
   hidden?: boolean;
   presentable?: boolean;
-  help?: string;
-  system?: boolean;
 }
 
-/** A field as stored in the catalog. */
-export interface CollectionField {
+interface ResolvedField extends FieldAttributes {
+  ordinal: number;
+  hidden: boolean;
+  presentable: boolean;
+}
+
+export interface CollectionField extends ResolvedField {
   id: string;
-  name: string;
   columnName: string;
-  type: FieldType;
-  required: boolean;
-  unique: boolean;
-  indexed: boolean;
-  default?: unknown;
   relation?: RelationSpec;
-  options?: FieldOptions;
-  ordinal: number;
-  hidden: boolean;
-  presentable: boolean;
-  help?: string;
-  system?: boolean;
 }
 
-/** A field in a plan definition: no column name, relation carries the symbolic target. */
-export interface PlannedField {
-  /** Absent for a field that does not exist yet. */
+/** Plans use symbolic relation targets. Newly planned fields have no id yet. */
+export interface PlannedField extends ResolvedField {
   id?: string;
-  name: string;
-  type: FieldType;
-  required: boolean;
-  unique: boolean;
-  indexed: boolean;
-  default?: unknown;
   relation?: PlannedRelation;
-  options?: FieldOptions;
-  ordinal: number;
-  hidden: boolean;
-  presentable: boolean;
-  help?: string;
-  system?: boolean;
 }
 
-export interface Collection {
-  id: string;
-  name: string;
+interface CollectionAttributes {
   compatibilityName?: string;
   type?: CollectionType;
   system?: boolean;
   validationMode?: ValidationMode;
-  /** Present only for text record ids; absent means uuid ids. */
+  /** Absent for UUID record ids. */
   recordId?: RecordIdPolicy;
+}
+
+export interface Collection extends CollectionAttributes {
+  id: string;
+  name: string;
   tableName: string;
   fields: CollectionField[];
   indexes?: CollectionIndex[];
@@ -254,13 +239,10 @@ export interface Collection {
   createdAt: string;
 }
 
-export interface PlannedCollection {
+export interface PlannedCollection extends CollectionAttributes {
   name: string;
-  compatibilityName?: string;
   type: CollectionType;
-  system?: boolean;
   validationMode: ValidationMode;
-  recordId?: RecordIdPolicy;
   tableName: string;
   fields: PlannedField[];
   indexes?: PlannedIndex[];
@@ -291,39 +273,31 @@ export function getCollectionScaffolds(signal?: AbortSignal): Promise<Collection
 // Plan -> apply
 // ---------------------------------------------------------------------------
 
-interface CollectionAttributes {
-  compatibilityName?: string;
-  type?: CollectionType;
-  system?: boolean;
-  validationMode?: ValidationMode;
-  recordId?: RecordIdPolicy;
-}
-
-/** `view` (declarative or { sql }) and `viewQuery` (SQL shorthand) are mutually exclusive. */
+/** Structured views and the SQL shorthand are mutually exclusive. */
 type ViewSource =
-  | { view?: ViewInput; viewQuery?: never }
+  | { view: ViewInput; viewQuery?: never }
   | { viewQuery: string; view?: never };
+type WithoutView = { view?: never; viewQuery?: never };
 
-export type CreateCollectionChange = CollectionAttributes &
-  ViewSource & {
-    operation: "create";
-    name: string;
-    fields?: FieldInput[];
-    indexes?: IndexInput[];
-  };
+export type CreateCollectionChange = CollectionAttributes & (ViewSource | WithoutView) & {
+  operation: "create";
+  name: string;
+  fields?: FieldInput[];
+  indexes?: IndexInput[];
+};
 
-/** `fields` is the complete desired field list (omitted fields are dropped). It is
- * required unless `collectionId` is sent. `collectionId` selects the collection so
- * `name` can rename it. */
-export type UpdateCollectionChange = CollectionAttributes & {
+/** A supplied field list replaces the whole list. Only id-based changes (such
+ * as renames) can omit it. Views infer their fields and indexes from the query. */
+type TableUpdate = WithoutView & { indexes?: IndexInput[] } & (
+  | { fields: FieldInput[]; collectionId?: string }
+  | { fields?: never; collectionId: string }
+);
+type ViewUpdate = ViewSource & { fields?: never; indexes?: never; collectionId?: string };
+
+export type UpdateCollectionChange = CollectionAttributes & (TableUpdate | ViewUpdate) & {
   operation: "update";
   name: string;
-  collectionId?: string;
-} & (
-    | { fields?: FieldInput[]; indexes?: IndexInput[]; view?: never; viewQuery?: never }
-    /** View update: fields and indexes are inferred and must be omitted. */
-    | ({ fields?: never; indexes?: never } & ({ view: ViewInput; viewQuery?: never } | { viewQuery: string; view?: never }))
-  );
+};
 
 export interface DeleteCollectionChange {
   operation: "delete";

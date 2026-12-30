@@ -352,3 +352,69 @@ func TestIdempotencyCleanupFailureIsDiagnosable(t *testing.T) {
 		t.Fatalf("cleanup failure did not record its cause: %q", logs.String())
 	}
 }
+
+func TestCreateReceiptPreservesV1RequestParts(t *testing.T) {
+	id := uuid.MustParse("019551d0-e9c0-7000-8000-000000000002")
+	collection, canonical, extra := []byte("posts"), []byte(`{"count":2}`), []byte("context")
+	const domain = "pgbase-create-request-v1"
+	for _, test := range []struct {
+		id      uuid.UUID
+		context []byte
+		want    [32]byte
+	}{
+		{uuid.Nil, nil, recordartifact.Digest(domain, collection, canonical)},
+		{id, nil, recordartifact.Digest(domain, collection, canonical, id[:])},
+		{uuid.Nil, extra, recordartifact.Digest(domain, collection, canonical, extra)},
+		{id, extra, recordartifact.Digest(domain, collection, canonical, id[:], extra)},
+	} {
+		request := CreateRequest{
+			Principal:  Principal{Kind: PrincipalAdministrator, ID: uuid.MustParse(testAdministratorID)},
+			Collection: string(collection), Input: map[string]json.RawMessage{"count": json.RawMessage(" 2 ")},
+			ID: test.id, IdempotencyContext: test.context,
+		}
+		unkeyed, err := prepareCreateReceipt(request)
+		if err != nil || unkeyed.requestHash != test.want || unkeyed.lock != nil ||
+			unkeyed.keyHash != nil || unkeyed.compatibility != CompatibilityMissingIdempotencyKey {
+			t.Fatalf("invalid unkeyed receipt: %+v, %v", unkeyed, err)
+		}
+		request.IdempotencyKey = "create-receipt-key"
+		keyed, err := prepareCreateReceipt(request)
+		key := recordartifact.Digest("pgbase-idempotency-key-v1", []byte(request.IdempotencyKey))
+		if err != nil || keyed.requestHash != test.want || keyed.compatibility != CompatibilityNone ||
+			!bytes.Equal(keyed.keyHash, key[:]) || keyed.lock == nil || *keyed.lock != advisoryLockKey(request.Principal, collection, key[:]) {
+			t.Fatalf("invalid keyed receipt: %+v, %v", keyed, err)
+		}
+	}
+}
+
+func TestSortedInputFieldsMergesSidecarsWithoutMutatingInput(t *testing.T) {
+	sidecars := []string{"cover", "title", "cover"}
+	input := map[string]json.RawMessage{"title": nil, "author": nil}
+	fields := sortedInputFields(input, sidecars...)
+	if strings.Join(fields, ",") != "author,cover,title" || strings.Join(sidecars, ",") != "cover,title,cover" {
+		t.Fatalf("fields=%v sidecars=%v", fields, sidecars)
+	}
+}
+
+func TestBatchOperationRequiresExactlyOneMutation(t *testing.T) {
+	create := &CreateRequest{Collection: "authors"}
+	update := &UpdateRequest{Collection: "posts"}
+	remove := &DeleteRequest{Collection: "comments"}
+	upsert := &UpdateRequest{Collection: "drafts"}
+	for _, tc := range []struct {
+		operation BatchOperation
+		name      string
+	}{
+		{BatchOperation{Create: create}, "authors"},
+		{BatchOperation{Update: update}, "posts"},
+		{BatchOperation{Delete: remove}, "comments"},
+		{BatchOperation{Upsert: upsert}, "drafts"},
+		{BatchOperation{}, ""},
+		{BatchOperation{Update: update, Upsert: upsert}, ""},
+		{BatchOperation{Create: create, Delete: remove}, ""},
+	} {
+		if tc.operation.valid() != (tc.name != "") || tc.name != "" && tc.operation.CollectionName() != tc.name {
+			t.Errorf("unexpected dispatch for %+v, want %q", tc.operation, tc.name)
+		}
+	}
+}

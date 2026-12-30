@@ -160,3 +160,65 @@ func TestEveryScheduleValidatesItsTimezone(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryReleasesReservationWhenPreparationPanics(t *testing.T) {
+	registry := NewRegistry()
+	handler := func(context.Context, Job) error { return nil }
+	func() {
+		defer func() {
+			if recover() != "preparation failed" {
+				t.Fatal("registration did not propagate the preparation panic")
+			}
+		}()
+		_ = registry.registerAfter("cleanup", handler, func() error { panic("preparation failed") })
+	}()
+	if _, ok := registry.handler("cleanup"); ok {
+		t.Fatal("failed handler was published")
+	}
+	if err := registry.Register("cleanup", handler); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHeartbeatStopsBeforeCompletionAndPreservesLeaseLoss(t *testing.T) {
+	t.Run("renewal in progress at completion", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		err := invokeWithHeartbeat(ctx, func(runCtx context.Context, _ Job) error {
+			select {
+			case <-started:
+				return nil
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+		}, Job{}, time.Millisecond, func(renewCtx context.Context) error {
+			close(started)
+			<-renewCtx.Done()
+			close(finished)
+			return renewCtx.Err()
+		})
+		if err != nil {
+			t.Fatalf("heartbeat stop changed the result: %v", err)
+		}
+		select {
+		case <-finished:
+		default:
+			t.Fatal("claim completed while renewal was running")
+		}
+	})
+	t.Run("handler and renewal fail", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		lost := errors.New("lease lost")
+		failed := errors.New("handler stopped")
+		err := invokeWithHeartbeat(ctx, func(runCtx context.Context, _ Job) error {
+			<-runCtx.Done()
+			return failed
+		}, Job{}, time.Millisecond, func(context.Context) error { return lost })
+		if !errors.Is(err, lost) || !errors.Is(err, failed) {
+			t.Fatalf("lost cause: %v", err)
+		}
+	})
+}

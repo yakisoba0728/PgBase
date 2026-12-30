@@ -111,3 +111,46 @@ func TestRecordDocumentRequestLimitIsAnExplicitException(t *testing.T) {
 		t.Fatalf("record body routes=%d, want 8", count)
 	}
 }
+
+func TestRecordRoutesKeepScopeAdmissionAndBudgets(t *testing.T) {
+	declared := map[string]route{}
+	for _, entry := range declareRoutes(allOptionalRouteDependencies(), true) {
+		declared[entry.muxPattern()] = entry
+	}
+	for _, scope := range []struct {
+		prefix      string
+		read, write accessPolicy
+	}{
+		{"/api/v1/collections/", accessAdminSameOriginRead, accessAdminSession},
+		{"/api/v1/user/collections/", accessUserSession, accessUserSession},
+		{"/api/v1/service/collections/", accessServiceSession, accessServiceSession},
+		{"/api/v1/public/collections/", accessAnonymous, accessAnonymous},
+	} {
+		for _, endpoint := range []struct {
+			method, path string
+			access       accessPolicy
+			body         int64
+		}{
+			{"GET", "{collection}/records", scope.read, 0},
+			{"POST", "{collection}/records", scope.write, maximumRecordRequestBytes},
+			{"GET", "{collection}/records/{id}", scope.read, 0},
+			{"PATCH", "{collection}/records/{id}", scope.write, maximumRecordRequestBytes},
+			{"DELETE", "{collection}/records/{id}", scope.write, 0},
+			{"POST", "batch", scope.write, maximumMultipartBatchRequestBytes},
+		} {
+			key := endpoint.method + " " + scope.prefix + endpoint.path
+			got, ok := declared[key]
+			if !ok || got.access != endpoint.access || got.maximumRequestBytes != endpoint.body {
+				t.Errorf("%s: found=%t access=%s request limit=%d", key, ok, got.access, got.maximumRequestBytes)
+			}
+			batch := endpoint.path == "batch"
+			deadline, limit := deadlineDefault, maximumRecordPageResponseBytes
+			if batch {
+				deadline, limit = deadlineTransfer, maximumBatchResponseBytes
+			}
+			if got.streamedUpload != batch || got.deadline != deadline || got.response != atomicJSON(limit) || got.recordDocument != (endpoint.body == maximumRecordRequestBytes) {
+				t.Errorf("%s: unexpected transfer or buffering policy", key)
+			}
+		}
+	}
+}

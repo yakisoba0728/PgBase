@@ -8,27 +8,18 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/yakisoba0728/PgBase/internal/database"
-	"github.com/yakisoba0728/PgBase/internal/jobs"
-	"github.com/yakisoba0728/PgBase/internal/validation"
 )
 
 var ErrConflict = errors.New("runtime settings changed")
 var ErrInvalid = errors.New("invalid runtime settings")
-
-// invalidSetting stays ErrInvalid while naming the rejected settings path.
-func invalidSetting(path string) error {
-	return errors.Join(ErrInvalid, &validation.Error{Details: []validation.Detail{{Field: path, Code: "invalid"}}})
-}
 
 type Batch struct {
 	Enabled      bool  `json:"enabled"`
@@ -36,32 +27,38 @@ type Batch struct {
 	MaxBodyBytes int64 `json:"maxBodyBytes"`
 	TimeoutMS    int   `json:"timeoutMs"`
 }
+
 type Logs struct {
 	RetentionDays int    `json:"retentionDays"`
 	Level         string `json:"level"`
 	IncludeIP     bool   `json:"includeIP"`
 	IncludeAuth   bool   `json:"includeAuth"`
 }
+
 type Proxy struct {
 	TrustedProxyCIDRs []string `json:"trustedProxyCIDRs"`
 }
+
 type Backups struct {
 	Schedule string `json:"schedule"`
 	Timezone string `json:"timezone"`
 	Enabled  bool   `json:"enabled"`
 	Keep     int    `json:"keep"`
 }
+
 type Application struct {
 	Theme    string `json:"theme"`
 	Accent   string `json:"accent"`
 	Branding string `json:"branding"`
 }
+
 type AuthRatePolicy struct {
 	AccountMaxFailures int `json:"accountMaxFailures"`
 	NetworkMaxFailures int `json:"networkMaxFailures"`
 	WindowSeconds      int `json:"windowSeconds"`
 	BlockSeconds       int `json:"blockSeconds"`
 }
+
 type UserRatePolicy struct {
 	AccountMaxFailures             int `json:"accountMaxFailures"`
 	NetworkMaxFailures             int `json:"networkMaxFailures"`
@@ -69,6 +66,7 @@ type UserRatePolicy struct {
 	WindowSeconds                  int `json:"windowSeconds"`
 	BlockSeconds                   int `json:"blockSeconds"`
 }
+
 type RateLimits struct {
 	Admin       AuthRatePolicy `json:"admin"`
 	User        UserRatePolicy `json:"user"`
@@ -89,6 +87,7 @@ type APIRateRule struct {
 	Duration    int64  `json:"duration"`
 	MaxRequests int    `json:"maxRequests"`
 }
+
 type Settings struct {
 	Batch       Batch       `json:"batch"`
 	Logs        Logs        `json:"logs"`
@@ -104,75 +103,45 @@ type Settings struct {
 const MaximumBatchBodyBytes int64 = 148<<20 + 4<<10
 
 func Default() Settings {
-	return Settings{Batch: Batch{Enabled: true, MaxRequests: 50, MaxBodyBytes: MaximumBatchBodyBytes, TimeoutMS: 30000}, Logs: Logs{RetentionDays: 7, Level: "info"}, Backups: Backups{Schedule: "@every 24h", Timezone: "UTC"}, Application: Application{Theme: "system"}, RateLimits: RateLimits{Admin: AuthRatePolicy{AccountMaxFailures: 5, NetworkMaxFailures: 20, WindowSeconds: 900, BlockSeconds: 900}, User: UserRatePolicy{AccountMaxFailures: 5, NetworkMaxFailures: 20, RegistrationNetworkMaxFailures: 5, WindowSeconds: 900, BlockSeconds: 900}}}
-}
-
-func validate(v Settings) error {
-	if err := validateStored(v); err != nil {
-		return err
+	const (
+		accountFailures = 5
+		networkFailures = 20
+		windowSeconds   = 15 * 60
+		blockSeconds    = 15 * 60
+	)
+	return Settings{
+		Batch:       Batch{Enabled: true, MaxRequests: 50, MaxBodyBytes: MaximumBatchBodyBytes, TimeoutMS: 30000},
+		Logs:        Logs{RetentionDays: 7, Level: "info"},
+		Backups:     Backups{Schedule: "@every 24h", Timezone: "UTC"},
+		Application: Application{Theme: "system"},
+		RateLimits: RateLimits{
+			Admin: AuthRatePolicy{
+				AccountMaxFailures: accountFailures,
+				NetworkMaxFailures: networkFailures,
+				WindowSeconds:      windowSeconds,
+				BlockSeconds:       blockSeconds,
+			},
+			User: UserRatePolicy{
+				AccountMaxFailures:             accountFailures,
+				NetworkMaxFailures:             networkFailures,
+				RegistrationNetworkMaxFailures: 5,
+				WindowSeconds:                  windowSeconds,
+				BlockSeconds:                   blockSeconds,
+			},
+		},
 	}
-	if _, err := jobs.ParseScheduleInLocation(v.Backups.Schedule, v.Backups.Timezone); err != nil {
-		return invalidSetting("backups")
-	}
-	for _, rule := range v.RateLimits.Rules {
-		if !validAPIRateLabel(rule.Label) {
-			return invalidSetting("rateLimits.rules")
-		}
-	}
-	return nil
-}
-
-// Preserve reload compatibility with previously accepted labels. New writes
-// must repair them, but upgrading must leave settings readable to operators.
-func validateStored(v Settings) error {
-	if v.Batch.MaxRequests < 1 || v.Batch.MaxRequests > 100 || v.Batch.MaxBodyBytes < 1024 || v.Batch.MaxBodyBytes > MaximumBatchBodyBytes || v.Batch.TimeoutMS < 100 || v.Batch.TimeoutMS > 300000 {
-		return invalidSetting("batch")
-	}
-	if v.Logs.RetentionDays < 1 || v.Logs.RetentionDays > 3650 || (v.Logs.Level != "debug" && v.Logs.Level != "info" && v.Logs.Level != "warn" && v.Logs.Level != "error") {
-		return invalidSetting("logs")
-	}
-	if v.Backups.Keep < 0 || v.Backups.Keep > 10000 || strings.TrimSpace(v.Backups.Timezone) == "" || strings.TrimSpace(v.Backups.Schedule) == "" {
-		return invalidSetting("backups")
-	}
-	if v.Application.Theme != "system" && v.Application.Theme != "light" && v.Application.Theme != "dark" {
-		return invalidSetting("application.theme")
-	}
-	if v.RateLimits.Admin.AccountMaxFailures < 1 || v.RateLimits.Admin.AccountMaxFailures > 10000 || v.RateLimits.Admin.NetworkMaxFailures < 1 || v.RateLimits.Admin.NetworkMaxFailures > 10000 || v.RateLimits.Admin.WindowSeconds < 1 || v.RateLimits.Admin.WindowSeconds > 86400 || v.RateLimits.Admin.BlockSeconds < 1 || v.RateLimits.Admin.BlockSeconds > 604800 || v.RateLimits.User.AccountMaxFailures < 1 || v.RateLimits.User.AccountMaxFailures > 10000 || v.RateLimits.User.NetworkMaxFailures < 1 || v.RateLimits.User.NetworkMaxFailures > 10000 || v.RateLimits.User.RegistrationNetworkMaxFailures < 1 || v.RateLimits.User.RegistrationNetworkMaxFailures > 10000 || v.RateLimits.User.WindowSeconds < 1 || v.RateLimits.User.WindowSeconds > 86400 || v.RateLimits.User.BlockSeconds < 1 || v.RateLimits.User.BlockSeconds > 604800 {
-		return invalidSetting("rateLimits")
-	}
-	if len(v.RateLimits.Rules) > 100 || len(v.RateLimits.ExcludedIPs) > 100 {
-		return invalidSetting("rateLimits")
-	}
-	seen := make(map[string]bool, len(v.RateLimits.Rules))
-	for _, rule := range v.RateLimits.Rules {
-		if len(rule.Label) == 0 || len(rule.Label) > 256 || (rule.Audience != "" && rule.Audience != "@guest" && rule.Audience != "@auth") || rule.Duration < 1 || rule.Duration > 86400 || rule.MaxRequests < 1 || rule.MaxRequests > 100000 || seen[rule.Label+"\x00"+rule.Audience] {
-			return invalidSetting("rateLimits.rules")
-		}
-		seen[rule.Label+"\x00"+rule.Audience] = true
-	}
-	for _, raw := range v.RateLimits.ExcludedIPs {
-		if _, err := netip.ParsePrefix(raw); err != nil {
-			if _, err := netip.ParseAddr(raw); err != nil {
-				return invalidSetting("rateLimits.excludedIPs")
-			}
-		}
-	}
-	for _, raw := range v.Proxy.TrustedProxyCIDRs {
-		p, err := netip.ParsePrefix(raw)
-		if err != nil || p != p.Masked() || p.Bits() == 0 {
-			return invalidSetting("proxy.trustedProxyCIDRs")
-		}
-	}
-	return nil
 }
 
 type Controller struct {
-	pool       *database.Pool
-	key        [32]byte
-	ciphertext []byte // ciphertext for the locally published snapshot
+	pool *database.Pool
+	// Serialize durable changes and the ensuing notifications. No database
+	// call or listener runs while the snapshot lock mu is held.
+	notifyMu sync.Mutex
+	key      [32]byte
+
 	mu         sync.RWMutex
-	notifyMu   sync.Mutex
 	value      Settings
+	ciphertext []byte
 	// trustedProxies is value.Proxy.TrustedProxyCIDRs parsed once when value is
 	// published, so per-request address resolution neither clones the settings
 	// nor reparses CIDRs. It changes only together with value, under mu.
@@ -199,11 +168,7 @@ func NewWithTrustedProxies(ctx context.Context, pool *database.Pool, encryptionK
 		}
 		v.Proxy.TrustedProxyCIDRs = append(v.Proxy.TrustedProxyCIDRs, prefix.String())
 	}
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	ciphertext, err := encryptDocument(c.key, raw)
+	ciphertext, err := encodeSettings(c.key, v)
 	if err != nil {
 		return nil, err
 	}
@@ -215,11 +180,11 @@ func NewWithTrustedProxies(ctx context.Context, pool *database.Pool, encryptionK
 	}
 	return c, nil
 }
+
 func (c *Controller) Get() Settings {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	v := c.value
-	return clone(v)
+	return clone(c.value)
 }
 
 // LogRetention returns the retention and its revision from the same snapshot.
@@ -271,100 +236,50 @@ func (c *Controller) reload(ctx context.Context, onlyNewer bool) error {
 			return nil
 		}
 	}
-	var ciphertext, legacy []byte
-	v := Default()
-	var revision int64
-	if err := c.pool.QueryRow(ctx, `select document_ciphertext,document,revision from pgbase_meta.runtime_settings where singleton`).Scan(&ciphertext, &legacy, &revision); err != nil {
-		return err
-	}
-	if len(ciphertext) == 0 {
-		if len(legacy) == 0 {
-			return ErrInvalid
-		}
-		// Not ciphertext: shadowing it left the re-read below unused, so the
-		// first start after the encryption migration failed to decrypt.
-		encrypted, err := encryptDocument(c.key, legacy)
-		if err != nil {
-			return err
-		}
-		_, err = c.pool.Exec(ctx, `update pgbase_meta.runtime_settings set document_ciphertext=$1,document=null where singleton and document_ciphertext is null and document=$2::jsonb and revision=$3`, encrypted, string(legacy), revision)
-		if err != nil {
-			return err
-		}
-		// A concurrent process may have completed the one-time conversion with a
-		// different ciphertext. Read the authoritative encrypted row below.
-		if err := c.pool.QueryRow(ctx, `select document_ciphertext,revision from pgbase_meta.runtime_settings where singleton`).Scan(&ciphertext, &revision); err != nil {
-			return err
-		}
-	}
-	raw, err := decryptDocument(c.key, ciphertext)
+	document, err := c.readDocument(ctx)
 	if err != nil {
-		return fmt.Errorf("decrypt runtime settings: %w", err)
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return fmt.Errorf("decode runtime settings: %w", err)
-	}
-	// The database revision is the concurrency authority.  A document copied
-	// from an older process must never overwrite it during JSON decoding.
-	v.Revision = revision
-	if err := validateStored(v); err != nil {
 		return err
 	}
-	c.mu.RLock()
-	stale := v.Revision < c.value.Revision
-	c.mu.RUnlock()
-	if stale {
-		return nil
+	value, err := document.decode(c.key)
+	if err != nil {
+		return err
 	}
-	c.mu.Lock()
-	c.ciphertext = append(c.ciphertext[:0], ciphertext...)
-	c.mu.Unlock()
-	c.publish(v)
+	c.publish(value, document.ciphertext)
 	return nil
 }
+
 func (c *Controller) Update(ctx context.Context, candidate Settings) (Settings, error) {
 	// Serialize local commits through listener publication. Without this, two
 	// successful PATCHes can commit in order but complete their asynchronous
 	// runtime reconfiguration callbacks in reverse order.
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
-	current := c.Get()
-	currentCiphertext := append([]byte(nil), c.ciphertext...)
-	if candidate.Revision != current.Revision {
+	// Only the concurrency token and prior backup configuration are needed
+	// here. notifyMu keeps the ciphertext stable until the update finishes.
+	c.mu.RLock()
+	revision, backups, previous := c.value.Revision, c.value.Backups, c.ciphertext
+	c.mu.RUnlock()
+	if candidate.Revision != revision {
 		return Settings{}, ErrConflict
 	}
-	if err := validate(candidate); err != nil {
+	if err := validateUpdate(candidate, backups); err != nil {
 		return Settings{}, err
 	}
-	if candidate.Backups.Schedule != current.Backups.Schedule || candidate.Backups.Timezone != current.Backups.Timezone {
-		if err := jobs.ValidateExplicitScheduleLocation(candidate.Backups.Schedule, candidate.Backups.Timezone); err != nil {
-			return Settings{}, invalidSetting("backups")
-		}
-	}
-	candidate.Revision = 0
-	raw, err := json.Marshal(candidate)
+	ciphertext, err := encodeSettings(c.key, candidate)
 	if err != nil {
 		return Settings{}, err
 	}
-	ciphertext, err := encryptDocument(c.key, raw)
+	err = c.pool.QueryRow(ctx, `update pgbase_meta.runtime_settings
+		set document_ciphertext=$1,document=null,revision=revision+1,updated_at=now()
+		where singleton and revision=$2 and document_ciphertext=$3 returning revision`,
+		ciphertext, revision, previous).Scan(&candidate.Revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Settings{}, ErrConflict
+	}
 	if err != nil {
 		return Settings{}, err
 	}
-	var next int64
-	err = c.pool.QueryRow(ctx, `update pgbase_meta.runtime_settings set document_ciphertext=$1,document=null,revision=revision+1,updated_at=now() where singleton and revision=$2 and document_ciphertext=$3 returning revision`, ciphertext, current.Revision, currentCiphertext).Scan(&next)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Settings{}, ErrConflict
-		}
-		return Settings{}, err
-	}
-	candidate.Revision = next
-	c.mu.Lock()
-	if candidate.Revision >= c.value.Revision {
-		c.ciphertext = append(c.ciphertext[:0], ciphertext...)
-	}
-	c.mu.Unlock()
-	return c.publish(candidate), nil
+	return c.publish(candidate, ciphertext), nil
 }
 
 // RotateKey re-encrypts the durable document without changing its revision or
@@ -398,7 +313,9 @@ func (c *Controller) RotateKey(ctx context.Context, encryptionKey []byte) error 
 	})
 	if err == nil {
 		c.key = nextKey
+		c.mu.Lock()
 		c.ciphertext = append(c.ciphertext[:0], reencrypted...)
+		c.mu.Unlock()
 	}
 	return err
 }
@@ -407,12 +324,16 @@ func deriveKey(secret []byte) [32]byte {
 	return sha256.Sum256(append(append([]byte(nil), secret...), []byte("\x00"+encryptionDomain)...))
 }
 
-func encryptDocument(key [32]byte, plaintext []byte) ([]byte, error) {
+func documentAEAD(key [32]byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	return cipher.NewGCM(block)
+}
+
+func encryptDocument(key [32]byte, plaintext []byte) ([]byte, error) {
+	aead, err := documentAEAD(key)
 	if err != nil {
 		return nil, err
 	}
@@ -424,11 +345,7 @@ func encryptDocument(key [32]byte, plaintext []byte) ([]byte, error) {
 }
 
 func decryptDocument(key [32]byte, ciphertext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := documentAEAD(key)
 	if err != nil {
 		return nil, err
 	}
@@ -449,16 +366,27 @@ func clone(v Settings) Settings {
 // publish installs an owned settings snapshot, then gives every listener and
 // caller its own copy. The caller must hold notifyMu so publications retain
 // their durable commit order.
-func (c *Controller) publish(v Settings) Settings {
+func (c *Controller) publish(v Settings, ciphertext []byte) Settings {
+	owned := clone(v)
+	proxies := parseTrustedProxies(owned.Proxy.TrustedProxyCIDRs)
 	c.mu.Lock()
-	c.value = clone(v)
-	c.trustedProxies = parseTrustedProxies(c.value.Proxy.TrustedProxyCIDRs)
+	if owned.Revision < c.value.Revision {
+		current := c.value
+		c.mu.Unlock()
+		return clone(current)
+	}
+	c.value = owned
+	c.trustedProxies = proxies
+	c.ciphertext = append(c.ciphertext[:0], ciphertext...)
 	listeners := append([]func(Settings){}, c.listeners...)
 	c.mu.Unlock()
+
+	// A listener can also hold the caller's original Settings. Always derive
+	// subsequent copies from the committed snapshot, even if that input changes.
 	for _, listener := range listeners {
-		listener(clone(v))
+		listener(clone(owned))
 	}
-	return clone(v)
+	return clone(owned)
 }
 
 // TrustedProxies returns the validated runtime snapshot in the representation

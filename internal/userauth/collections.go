@@ -499,7 +499,7 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 		if err := tx.QueryRow(ctx, `select auth_collection_id from pgbase_meta.users where id=$1 for share`, userID).Scan(&collectionID); err != nil {
 			return err
 		}
-		policy, err := authPolicyTx(ctx, tx, collectionID)
+		policy, err := readAuthPolicy(ctx, tx, collectionID)
 		if err != nil {
 			return err
 		}
@@ -525,9 +525,26 @@ func (s *Service) SetProfile(ctx context.Context, userID uuid.UUID, attributes m
 	return public, nil
 }
 
-func authPolicyTx(ctx context.Context, tx pgx.Tx, collectionID uuid.UUID) (AuthPolicy, error) {
+const (
+	authPolicyColumns = `password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,
+        mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts`
+	authPolicyWithETagQuery = `select ` + authPolicyColumns + `,` + policyETag + ` from pgbase_meta.auth_collection_policies p where auth_collection_id=$1`
+)
+
+func scanAuthPolicy(row pgx.Row, p *AuthPolicy, trailing ...any) error {
+	return row.Scan(append([]any{
+		&p.PasswordEnabled, &p.MinimumPasswordBytes, &p.MaximumPasswordBytes, &p.PasswordPattern, &p.IdentityFields,
+		&p.MFAEnabled, &p.MFADurationSeconds, &p.MFARule, &p.OTPEnabled, &p.OTPDurationSeconds, &p.OTPMaxAttempts,
+	}, trailing...)...)
+}
+
+func (s *Service) authPolicy(ctx context.Context, collectionID uuid.UUID) (AuthPolicy, error) {
+	return readAuthPolicy(ctx, s.pool, collectionID)
+}
+
+func readAuthPolicy(ctx context.Context, db database.DBTX, collectionID uuid.UUID) (AuthPolicy, error) {
 	var p AuthPolicy
-	err := tx.QueryRow(ctx, `select password_enabled,minimum_password_bytes,maximum_password_bytes,password_pattern,identity_fields,mfa_enabled,mfa_duration_seconds,mfa_rule,otp_enabled,otp_duration_seconds,otp_max_attempts from pgbase_meta.auth_collection_policies where auth_collection_id=$1`, collectionID).Scan(&p.PasswordEnabled, &p.MinimumPasswordBytes, &p.MaximumPasswordBytes, &p.PasswordPattern, &p.IdentityFields, &p.MFAEnabled, &p.MFADurationSeconds, &p.MFARule, &p.OTPEnabled, &p.OTPDurationSeconds, &p.OTPMaxAttempts)
+	err := scanAuthPolicy(db.QueryRow(ctx, `select `+authPolicyColumns+` from pgbase_meta.auth_collection_policies where auth_collection_id=$1`, collectionID), &p)
 	return p, err
 }
 
@@ -536,7 +553,7 @@ func lockedAuthPolicyTx(ctx context.Context, tx pgx.Tx, collectionID uuid.UUID) 
 	if _, err := tx.Exec(ctx, `select 1 from pgbase_meta.auth_collection_policies where auth_collection_id=$1 for share`, collectionID); err != nil {
 		return AuthPolicy{}, err
 	}
-	return authPolicyTx(ctx, tx, collectionID)
+	return readAuthPolicy(ctx, tx, collectionID)
 }
 
 func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (map[string]any, error) {

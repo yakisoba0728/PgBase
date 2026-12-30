@@ -94,13 +94,12 @@ func checkRelationTargets(ctx context.Context, tx pgx.Tx, catalog schema.Catalog
 		byCollection[field.target] = append(byCollection[field.target], field.ids...)
 	}
 	uniformDenial = uniformDenial && (principal.Kind == PrincipalUser || principal.Kind == identity.Anonymous)
-	collections := catalogCollectionsByID(catalog)
 	for _, collectionID := range order {
-		allowed, err := allowsRelationTargets(ctx, tx, catalog, collections, collectionID, principal, byCollection[collectionID], request)
+		allowed, err := allowsRelationTargets(ctx, tx, catalog, collectionID, principal, byCollection[collectionID], request)
 		// A closed target collection still refuses an empty link list as
 		// before; only a write that names targets could probe for them.
 		if uniformDenial && len(byCollection[collectionID]) != 0 && (errors.Is(err, recordaccess.ErrDenied) || (err == nil && !allowed)) {
-			if denied, err := firstUnviewableRelationField(ctx, tx, catalog, collections, principal, fields, "", request); err != nil || denied != "" {
+			if denied, err := firstUnviewableRelationField(ctx, tx, catalog, principal, fields, "", request); err != nil || denied != "" {
 				if err != nil {
 					return err
 				}
@@ -118,8 +117,8 @@ func checkRelationTargets(ctx context.Context, tx pgx.Tx, catalog schema.Catalog
 	return nil
 }
 
-func allowsRelationTargets(ctx context.Context, tx pgx.Tx, catalog schema.Catalog, collections map[uuid.UUID]schema.Collection, collectionID uuid.UUID, principal Principal, ids []uuid.UUID, request *accessrule.RequestContext) (bool, error) {
-	target, ok := collections[collectionID]
+func allowsRelationTargets(ctx context.Context, tx pgx.Tx, catalog schema.Catalog, collectionID uuid.UUID, principal Principal, ids []uuid.UUID, request *accessrule.RequestContext) (bool, error) {
+	target, ok := catalog.CollectionByID(collectionID)
 	if !ok {
 		return false, schema.ErrConflict
 	}
@@ -144,7 +143,7 @@ func allowsRelationTargets(ctx context.Context, tx pgx.Tx, catalog schema.Catalo
 // order and before the field named stop, that links a target the caller cannot
 // view. It runs only after a denial or a missing target, so its per-field
 // checks cost nothing on the success path.
-func firstUnviewableRelationField(ctx context.Context, tx pgx.Tx, catalog schema.Catalog, collections map[uuid.UUID]schema.Collection, principal Principal, fields []relationTargetField, stop string, request *accessrule.RequestContext) (string, error) {
+func firstUnviewableRelationField(ctx context.Context, tx pgx.Tx, catalog schema.Catalog, principal Principal, fields []relationTargetField, stop string, request *accessrule.RequestContext) (string, error) {
 	for _, field := range fields {
 		if field.name == stop {
 			break
@@ -152,7 +151,7 @@ func firstUnviewableRelationField(ctx context.Context, tx pgx.Tx, catalog schema
 		if len(field.ids) == 0 {
 			continue
 		}
-		allowed, err := allowsRelationTargets(ctx, tx, catalog, collections, field.target, principal, field.ids, request)
+		allowed, err := allowsRelationTargets(ctx, tx, catalog, field.target, principal, field.ids, request)
 		if err != nil && !errors.Is(err, recordaccess.ErrDenied) {
 			return "", err
 		}
@@ -184,7 +183,7 @@ func normalizeRelationLockError(ctx context.Context, tx pgx.Tx, catalog schema.C
 	if err != nil {
 		return err
 	}
-	denied, err := firstUnviewableRelationField(ctx, tx, catalog, catalogCollectionsByID(catalog), principal, fields, validation.Details[0].Field, request)
+	denied, err := firstUnviewableRelationField(ctx, tx, catalog, principal, fields, validation.Details[0].Field, request)
 	if err != nil {
 		return err
 	}

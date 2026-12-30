@@ -3,9 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -21,8 +19,7 @@ func runJavaScript(ctx context.Context, args []string, env environment, streams 
 	}
 	switch args[0] {
 	case "types":
-		flags := flag.NewFlagSet("js types", flag.ContinueOnError)
-		flags.SetOutput(io.Discard)
+		flags := commandFlags("js types")
 		legacy := flags.Bool("legacy", false, "")
 		if err := flags.Parse(args[1:]); err != nil || flags.NArg() > 1 {
 			return configurationError{err: errors.New("invalid JavaScript types usage"), message: javaScriptUsage}
@@ -42,10 +39,9 @@ func runJavaScript(ctx context.Context, args []string, env environment, streams 
 		_, err := fmt.Fprintln(streams.stdout(), filename)
 		return err
 	case "check":
-		flags := flag.NewFlagSet("js check", flag.ContinueOnError)
-		flags.SetOutput(io.Discard)
+		flags := commandFlags("js check")
 		directory := flags.String("dir", "", "")
-		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+		if !parseFlagsOnly(flags, args[1:]) {
 			return configurationError{err: errors.New("invalid JavaScript check usage"), message: javaScriptUsage}
 		}
 		options, err := config.LoadJavaScriptEnv(javaScriptEnvironment(env, *directory))

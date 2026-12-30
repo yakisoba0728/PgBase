@@ -42,9 +42,11 @@ export function useCollection(name: string) {
 // The server's page maximum: fewer round trips when scrolling through large collections.
 const pageSize = 200;
 
+export const recordListKey = (collection: string) => ["records", collection, "list"] as const;
+
 export const recordsQuery = (collection: string, filter: string, sort: string, expand: string, { fields = "", fileFields = "" } = {}) =>
   infiniteQueryOptions({
-    queryKey: ["records", collection, "list", { filter, sort, expand, fields, fileFields }] as const,
+    queryKey: [...recordListKey(collection), { filter, sort, expand, fields, fileFields }] as const,
     queryFn: async ({ pageParam, signal, client }) => {
       const page = await listRecords(collection, {
         filter: filter || undefined, sort: sort || undefined, expand: expand || undefined, fields: fields || undefined,
@@ -90,7 +92,7 @@ type ListKey = ["records", string, "list", { filter: string; sort: string; field
  * created_at order) and its relation labels still hold; other lists that show it start over from the first page.
  */
 export function replaceInLists(queryClient: QueryClient, collection: string, record: RecordData) {
-  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["records", collection, "list"] })) {
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: recordListKey(collection) })) {
     const data = query.state.data as InfiniteData<RecordPage> | undefined;
     const row = data?.pages.flatMap((page) => page.items).find((item) => item.id === record.id);
     if (!data || !row) continue;
@@ -111,13 +113,13 @@ export function replaceInLists(queryClient: QueryClient, collection: string, rec
 }
 /** A new record's place depends on the server's order: lists start over from the first page. */
 export function addToLists(queryClient: QueryClient, collection: string, _record: RecordData) {
-  void queryClient.resetQueries({ queryKey: ["records", collection, "list"] });
+  void queryClient.resetQueries({ queryKey: recordListKey(collection) });
 }
 
 /** Drops deleted records from the loaded pages in place (no refetch of every loaded page); an exact total shrinks with them, so "N matching" stays true. */
 export function removeFromLists(queryClient: QueryClient, collection: string, ids: string[]) {
   const gone = new Set(ids);
-  queryClient.setQueriesData<InfiniteData<RecordPage>>({ queryKey: ["records", collection, "list"] }, (data) => {
+  queryClient.setQueriesData<InfiniteData<RecordPage>>({ queryKey: recordListKey(collection) }, (data) => {
     if (!data) return data;
     let removed = 0;
     const pages = data.pages.map((page) => {

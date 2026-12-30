@@ -7,13 +7,29 @@ const routes = new Map([
 ]);
 // Keep a closed allowlist: only the browser SDK's built runtime modules are
 // exposed. server.test.mjs traverses imports to detect missing dependencies.
-for (const module of ["admin", "auth-cookie", "auth-store", "index", "realtime", "response", "sse", "state-storage", "types"])
-  routes.set(`/sdk/${module}.js`, [new URL(`../../sdk/typescript/dist/${module}.js`, import.meta.url), "text/javascript"]);
+const browserModules = [
+  "admin", "auth-cookie", "auth-protocol", "auth-scope", "auth-store",
+  "files", "index", "realtime", "records", "request-options", "response",
+  "session-rotation", "sse", "state-storage", "transport", "types",
+];
+for (const name of browserModules) {
+  const file = new URL(`../../sdk/typescript/dist/${name}.js`, import.meta.url);
+  routes.set(`/sdk/${name}.js`, [file, "text/javascript"]);
+}
 const server = createServer(async (request, response) => {
   const route = routes.get(request.url);
-  if (request.method !== "GET" || !route) { response.writeHead(404).end(); return; }
-  try { const content = await readFile(route[0]); response.writeHead(200, { "Content-Type": route[1], "Cache-Control": "no-store" }); response.end(content); }
-  catch { response.writeHead(503).end("Build the local SDK first."); }
+  if (request.method !== "GET" || !route) {
+    response.writeHead(404).end();
+    return;
+  }
+  const [file, type] = route;
+  try {
+    const content = await readFile(file);
+    response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" });
+    response.end(content);
+  } catch {
+    response.writeHead(503).end("Build the local SDK first.");
+  }
 });
 server.listen(port, "127.0.0.1", () => {
   const address = server.address();

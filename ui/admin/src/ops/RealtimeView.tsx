@@ -37,7 +37,7 @@ function Outbox({ data, delivered }: { data: RealtimeQueueStatus; delivered?: In
   const lag = data.oldestPending ? Math.max(0, Date.now() - new Date(data.oldestPending).getTime()) : null;
 
   return (
-    <div className="page-content ops-realtime">
+    <div className="page-content ops-realtime" role="region" aria-label={t("nav.realtime")} tabIndex={0}>
       <dl className="ops-tiles stagger">
         <div>
           <dt>{t("ops.realtime.pending")}</dt>

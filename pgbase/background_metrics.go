@@ -2,7 +2,6 @@ package pgbase
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
 	"github.com/yakisoba0728/PgBase/internal/backup"
@@ -20,31 +19,14 @@ func optionalRecorder(metrics *observability.Metrics) observability.Recorder {
 	return metrics
 }
 
-// backupFinishRelay forwards finished backup jobs to the metrics of the
-// application currently serving. RunManaged keeps one backup manager across
-// the applications it replaces on restore, so the manager cannot hold any one
-// application's registry.
-type backupFinishRelay struct {
-	recorder atomic.Pointer[observability.Recorder]
-}
-
-func (r *backupFinishRelay) set(recorder observability.Recorder) {
-	if r == nil {
-		return
-	}
-	if recorder == nil {
-		r.recorder.Store(nil)
-		return
-	}
-	r.recorder.Store(&recorder)
-}
-
-func (r *backupFinishRelay) finished(ctx context.Context, job backup.Job) {
-	if r == nil {
-		return
-	}
-	if recorder := r.recorder.Load(); recorder != nil {
-		recordBackupJob(ctx, *recorder, job)
+// Resolve the recorder at completion. A candidate built for restore may
+// never be activated, and until it is, the serving app still owns metrics.
+func (h *managedHost) recordBackupResult(ctx context.Context, job backup.Job) {
+	h.mu.Lock()
+	app := h.app
+	h.mu.Unlock()
+	if app != nil {
+		recordBackupJob(ctx, app.recorder, job)
 	}
 }
 

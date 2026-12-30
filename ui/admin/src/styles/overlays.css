@@ -1,72 +1,3 @@
-/* Confirm dialog, dropdown and toasts. */
-dialog {
-  color: var(--text);
-}
-
-dialog::backdrop {
-  background: var(--backdrop);
-}
-
-/* Modals open with a backdrop fade while the dialog grows from a little below and smaller on a spring, and close
-   quicker by fading and sinking back (the dialog stays mounted, so display/overlay transition discretely and the
-   exit is pure CSS). The backdrop only fades: no blur. */
-.modal,
-.modal::backdrop {
-  transition: opacity var(--dur-fast) var(--ease-in), scale var(--dur-fast) var(--ease-in), translate var(--dur-fast) var(--ease-in), display var(--dur-fast) allow-discrete, overlay var(--dur-fast) allow-discrete;
-}
-
-.modal:not([open]),
-.modal:not([open])::backdrop {
-  opacity: 0;
-}
-
-.modal:not([open]) {
-  scale: var(--scale-from);
-  translate: 0 calc(var(--drop) / 2);
-}
-
-/* A dialog whose content unmounts with `open` (TaskDialog) would fade an empty shell: it closes at once. */
-.modal:empty {
-  transition: none;
-}
-
-.modal[open],
-.modal[open]::backdrop {
-  transition-duration: var(--dur-slow);
-  transition-timing-function: var(--ease-out);
-}
-
-.modal[open] {
-  transition-property: opacity, scale, translate, display, overlay;
-  transition-duration: var(--dur), var(--dur-slow), var(--dur-slow), var(--dur-slow), var(--dur-slow);
-  transition-timing-function: var(--ease-out), var(--ease-spring), var(--ease-emph), linear, linear;
-}
-
-@starting-style {
-  .modal[open],
-  .modal[open]::backdrop {
-    opacity: 0;
-  }
-
-  .modal[open] {
-    scale: var(--scale-from);
-    translate: 0 var(--drop);
-  }
-}
-
-/* The one modal shell (useModal): confirmations, task dialogs, the command palette and file preview share the
-   surface, radius, shadow and the head/body/actions padding; each keeps its own width and content layout. */
-.modal {
-  width: min(100vw - 32px, var(--modal-w));
-  max-height: calc(100dvh - 48px);
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-lg);
-  background: var(--surface-raised);
-  color: var(--text);
-  box-shadow: var(--shadow-2);
-}
-
 .modal-head {
   display: flex;
   align-items: center;
@@ -80,22 +11,6 @@ dialog::backdrop {
   padding: var(--sp-24);
 }
 
-.modal-title {
-  margin-bottom: var(--sp-8);
-  font-size: var(--font-size-title);
-  line-height: var(--line-height-title);
-  font-weight: var(--weight-bold);
-}
-
-.modal-title ~ p {
-  color: var(--text-hint);
-}
-
-/* A field right after the message (the typed confirmation) keeps the form's gap from it. */
-.modal-body > p + .field-wrap {
-  margin-top: var(--space-sm);
-}
-
 .modal-actions {
   display: flex;
   justify-content: flex-end;
@@ -103,108 +18,33 @@ dialog::backdrop {
   margin-top: var(--sp-24);
 }
 
-.dropdown {
-  inset: auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  min-width: var(--menu-w);
-  margin: 0;
-  padding: var(--sp-4);
-  border: 0;
-  border-radius: var(--radius-lg);
-  background: var(--surface-raised);
-  color: var(--text);
-  box-shadow: var(--shadow-2);
-}
-
-/* Menus and popovers grow out of their anchor: a fade, a small shift from the anchor's side and a scale from the
-   corner nearest it (placeNear sets data-side and transform-origin), landing on a spring; out quicker, no spring. */
-:is(.dropdown, .popover) {
+/* Date pickers and grid previews open from the corner nearest their anchor. */
+.anchored-panel {
   --shift: calc(-1 * var(--rise));
   transition: opacity var(--dur-fast) var(--ease-in), translate var(--dur-fast) var(--ease-in), scale var(--dur-fast) var(--ease-in), display var(--dur-fast) allow-discrete, overlay var(--dur-fast) allow-discrete;
 }
 
-:is(.dropdown, .popover):popover-open {
+.anchored-panel:popover-open {
   transition-duration: var(--dur), var(--dur-slow), var(--dur-slow), var(--dur), var(--dur);
   transition-timing-function: var(--ease-out), var(--ease-spring), var(--ease-spring), linear, linear;
 }
 
-:is(.dropdown, .popover):not(:popover-open) {
+.anchored-panel:not(:popover-open) {
   opacity: 0;
   translate: 0 var(--shift);
   scale: var(--scale-from);
 }
 
-:is(.dropdown, .popover)[data-side="above"] {
+.anchored-panel[data-side="above"] {
   --shift: var(--rise);
 }
 
 @starting-style {
-  :is(.dropdown, .popover):popover-open {
+  .anchored-panel:popover-open {
     opacity: 0;
     translate: 0 var(--shift);
     scale: var(--scale-from);
   }
-}
-
-/* Menu rows follow the panel in, one step apart (capped), so a menu reads top to bottom as it opens. */
-.dropdown:popover-open > * {
-  animation: fade-in var(--dur) var(--ease-out) backwards;
-  animation-delay: calc(var(--stagger) / 2 * 6);
-}
-
-.dropdown:popover-open > :nth-child(1) { animation-delay: 0ms; }
-.dropdown:popover-open > :nth-child(2) { animation-delay: calc(var(--stagger) / 2); }
-.dropdown:popover-open > :nth-child(3) { animation-delay: var(--stagger); }
-.dropdown:popover-open > :nth-child(4) { animation-delay: calc(var(--stagger) / 2 * 3); }
-.dropdown:popover-open > :nth-child(5) { animation-delay: calc(var(--stagger) * 2); }
-.dropdown:popover-open > :nth-child(6) { animation-delay: calc(var(--stagger) / 2 * 5); }
-
-.dropdown-label {
-  padding: var(--sp-6) var(--sp-10) var(--sp-4);
-  color: var(--text-hint);
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-sm);
-}
-
-.dropdown-item {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-10);
-  width: 100%;
-  min-height: var(--control);
-  padding: 0 var(--sp-12);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--dur), color var(--dur);
-}
-
-.dropdown-item:active {
-  background: color-mix(in srgb, var(--text), transparent 90%);
-  transition-duration: var(--dur-fast);
-}
-
-.dropdown-item:hover,
-.dropdown-item:focus-visible {
-  background: var(--hover);
-  outline: 0;
-}
-
-.dropdown-item:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
-
-.dropdown-item svg {
-  color: var(--text-hint);
-}
-
-.dropdown-item .check {
-  margin-left: auto;
-  color: var(--accent);
-  animation: pop var(--dur-slow) var(--ease-spring);
 }
 
 /* Every toast, in the app, on guest screens and inside an open modal (Toast.tsx): fixed at the bottom centre of the
@@ -220,13 +60,13 @@ dialog::backdrop {
   transition: bottom var(--dur-slow) var(--ease-out);
 }
 
-#root:has(.split-pane .pane-footer) > .app ~ .toasts {
+#root:has(.splitview-pane .pane-footer) > .app ~ .toasts {
   bottom: calc(var(--control) + var(--space-sm) * 2 + var(--sp-8));
 }
 
 /* A raised card: a tone icon, the message wrapping up to three lines, then any action and the dismiss button. It rises
    in from below with a spring and leaves downward with a quicker fade (a view transition, Toast.tsx). */
-.toast {
+.pg-toast {
   --toast-tone: var(--accent);
   position: relative;
   display: flex;
@@ -245,17 +85,17 @@ dialog::backdrop {
   view-transition-name: toast;
 }
 
-.toast-success {
+.pg-toast-success {
   --toast-tone: var(--success);
 }
 
-.toast-danger {
+.pg-toast-danger {
   --toast-tone: var(--danger);
   background: color-mix(in srgb, var(--danger), var(--surface-raised) 92%);
 }
 
 /* Icon, text and action line up with the first line against the dismiss button's height. */
-.toast-icon {
+.pg-toast-icon {
   flex: none;
   width: var(--icon);
   height: var(--icon);
@@ -263,7 +103,7 @@ dialog::backdrop {
   color: var(--toast-tone);
 }
 
-.toast p {
+.pg-toast p {
   display: -webkit-box;
   flex: 1;
   min-width: 0;
@@ -275,7 +115,7 @@ dialog::backdrop {
   -webkit-line-clamp: 3;
 }
 
-.toast-action {
+.pg-toast-action {
   flex: none;
   padding-block: calc((var(--control-xs) - var(--line-height)) / 2);
   color: var(--accent);
@@ -283,14 +123,14 @@ dialog::backdrop {
   font-weight: var(--weight-bold);
 }
 
-.toast-action:hover {
+.pg-toast-action:hover {
   color: var(--accent-hover);
 }
 
 /* Time left before the toast leaves on its own (Toast.tsx sets --toast-life): a line in the tone draining along the
    bottom edge. Hover or focus holds the toast and its timer restarts in full on leave, so the line goes and
    comes back full with it. */
-.toast::after {
+.pg-toast::after {
   content: "";
   position: absolute;
   inset: auto 0 0;
@@ -301,7 +141,7 @@ dialog::backdrop {
   animation: drain var(--toast-life, 5s) linear forwards;
 }
 
-.toast:is(:hover, :focus-within)::after {
+.pg-toast:is(:hover, :focus-within)::after {
   opacity: 0;
   animation: none;
 }
@@ -330,8 +170,8 @@ dialog::backdrop {
   font-size: var(--font-size-sm);
 }
 
-/* Popover panels (column settings, filter help, value peek). */
-.popover {
+/* Manually anchored date picker and grid value preview. */
+.anchored-panel {
   inset: auto;
   overflow-y: auto;
   max-width: calc(100vw - 16px);

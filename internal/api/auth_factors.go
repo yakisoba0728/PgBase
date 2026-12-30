@@ -102,6 +102,29 @@ func (e userEndpoints) oauthAvatar(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(avatar.Content)
 }
 
+type factorInput struct {
+	CurrentPassword string          `json:"currentPassword"`
+	Code            string          `json:"code"`
+	ChallengeToken  string          `json:"challengeToken"`
+	Provider        string          `json:"provider"`
+	RedirectURI     string          `json:"redirectUri"`
+	State           string          `json:"state"`
+	Email           string          `json:"email"`
+	OTPID           string          `json:"otpId"`
+	Fields          json.RawMessage `json:"fields"`
+	// CodeVerifier is returned by oauth/start or oauth/link. Requesting
+	// verifier binding at start makes the verifier mandatory at completion.
+	CodeVerifier        *string `json:"codeVerifier"`
+	RequireCodeVerifier bool    `json:"requireCodeVerifier"`
+}
+
+func (input factorInput) validFor(action string) bool {
+	if (input.Fields != nil || input.CodeVerifier != nil) && action != "oauth/complete" {
+		return false
+	}
+	return !input.RequireCodeVerifier || action == "oauth/start" || action == "oauth/link"
+}
+
 func (e userEndpoints) factorAction(action string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -109,121 +132,115 @@ func (e userEndpoints) factorAction(action string) http.Handler {
 		if !ok {
 			return
 		}
-		var input struct {
-			CurrentPassword string          `json:"currentPassword"`
-			Code            string          `json:"code"`
-			ChallengeToken  string          `json:"challengeToken"`
-			Provider        string          `json:"provider"`
-			RedirectURI     string          `json:"redirectUri"`
-			State           string          `json:"state"`
-			Email           string          `json:"email"`
-			OTPID           string          `json:"otpId"`
-			Fields          json.RawMessage `json:"fields"`
-			// CodeVerifier is the codeVerifier returned by oauth/start or
-			// oauth/link; RequireCodeVerifier at start makes completion demand it.
-			CodeVerifier        *string `json:"codeVerifier"`
-			RequireCodeVerifier bool    `json:"requireCodeVerifier"`
-		}
-		if decodeStrictJSON(r, &input) != nil || action != "oauth/complete" && (input.Fields != nil || input.CodeVerifier != nil) || input.RequireCodeVerifier && action != "oauth/start" && action != "oauth/link" {
+		var input factorInput
+		if decodeStrictJSON(r, &input) != nil || !input.validFor(action) {
 			writeUserAuthError(w, r, userauth.ErrValidation)
 			return
-		}
-		requestContext := r.Context()
-		if input.RequireCodeVerifier {
-			requestContext = userauth.WithOAuthVerifierBinding(requestContext)
-		}
-		if input.CodeVerifier != nil {
-			requestContext = userauth.WithOAuthCodeVerifier(requestContext, *input.CodeVerifier)
 		}
 		current, _ := r.Context().Value(userPrincipalKey{}).(authenticatedUser)
 		if current.principal.Impersonated && (action == "totp/enroll" || action == "totp/confirm" || action == "totp/disable" || action == "oauth/link") {
 			writeUserAuthError(w, r, userauth.ErrInvalidCredentials)
 			return
 		}
-		service := e.dependencies.AuthFactors
-		var result any
-		var err error
-		switch action {
-		case "totp/enroll":
-			var value userauth.TOTPEnrollment
-			value, err = service.BeginTOTPEnrollment(r.Context(), current.principal.User.ID, input.CurrentPassword)
-			result = struct {
-				Secret     string `json:"secret"`
-				OTPAuthURL string `json:"otpAuthUrl"`
-			}{value.Secret, value.OTPAuthURL}
-		case "totp/confirm":
-			var value userauth.RecoveryCodes
-			value, err = service.ConfirmTOTPEnrollment(r.Context(), current.principal.User.ID, input.Code)
-			result = struct {
-				Codes []string `json:"codes"`
-			}{value.Codes}
-		case "totp/disable":
-			err = service.DisableTOTP(r.Context(), current.principal.User.ID, input.CurrentPassword, input.Code)
-		case "mfa/complete", "oauth/complete":
-			var value userauth.Session
-			address, _ := clientAddress(r, e.dependencies.trustedProxies())
-			originContext := userauth.WithAuthOrigin(requestContext, address)
-			if action == "mfa/complete" {
-				value, err = service.CompleteMFA(originContext, input.ChallengeToken, input.Code)
-			} else {
-				value, err = completeOAuthWithFields(originContext, service, input.Provider, input.State, input.Code, input.Fields)
-			}
-			result = userSessionResponse{Token: value.RawToken, User: publicUser(value.User), ExpiresAt: value.ExpiresAt}
-		case "otp/request":
-			address, ok := clientAddress(r, e.dependencies.trustedProxies())
-			if !ok {
-				err = userauth.ErrValidation
-				break
-			}
-			var value userauth.EmailOTPRequest
-			value, err = service.RequestEmailOTP(r.Context(), input.Email, address)
-			result = value
-		case "otp/complete":
-			var value userauth.Session
-			// Like mfa/complete and oauth/complete, the session's origin is
-			// recorded so a sign-in from a new address can send an alert.
-			address, _ := clientAddress(r, e.dependencies.trustedProxies())
-			value, err = service.CompleteEmailOTP(userauth.WithAuthOrigin(requestContext, address), input.OTPID, input.Code)
-			result = userSessionResponse{Token: value.RawToken, User: publicUser(value.User), ExpiresAt: value.ExpiresAt}
-		case "oauth/start", "oauth/link":
-			var value userauth.OAuthAuthorization
-			if action == "oauth/start" {
-				address, ok := clientAddress(r, e.dependencies.trustedProxies())
-				if !ok {
-					writeUserAuthError(w, r, userauth.ErrValidation)
-					return
-				}
-				if input.Provider == "apple" && e.dependencies.PublicURL != nil {
-					bridge := e.dependencies.PublicURL.ResolveReference(&url.URL{Path: "/api/v1/auth/oauth/apple/callback"}).String()
-					value, err = service.BeginOAuthWithProviderRedirect(requestContext, input.Provider, input.RedirectURI, bridge, address)
-				} else {
-					value, err = service.BeginOAuth(requestContext, input.Provider, input.RedirectURI, address)
-				}
-			} else {
-				if input.Provider == "apple" && e.dependencies.PublicURL != nil {
-					bridge := e.dependencies.PublicURL.ResolveReference(&url.URL{Path: "/api/v1/auth/oauth/apple/callback"}).String()
-					value, err = service.BeginOAuthLinkWithProviderRedirect(requestContext, current.principal.User.ID, input.CurrentPassword, input.Provider, input.RedirectURI, bridge)
-				} else {
-					value, err = service.BeginOAuthLink(requestContext, current.principal.User.ID, input.CurrentPassword, input.Provider, input.RedirectURI)
-				}
-			}
-			result = struct {
-				AuthorizationURL    string    `json:"authorizationUrl"`
-				ExpiresAt           time.Time `json:"expiresAt"`
-				State               string    `json:"state"`
-				CodeVerifier        string    `json:"codeVerifier"`
-				CodeChallenge       string    `json:"codeChallenge"`
-				CodeChallengeMethod string    `json:"codeChallengeMethod"`
-			}{value.AuthorizationURL, value.ExpiresAt, value.State, value.CodeVerifier, value.CodeChallenge, value.CodeChallengeMethod}
-		}
+		result, err := e.runFactorAction(r, action, current.principal.User.ID, input)
 		if err != nil {
 			writeUserAuthError(w, r, err)
 			return
 		}
 		if result == nil {
 			w.WriteHeader(http.StatusNoContent)
-		} else {
-			writeAuthProjectedJSON(w, http.StatusOK, projection, result)
+			return
 		}
+		writeAuthProjectedJSON(w, http.StatusOK, projection, result)
 	})
+}
+
+func (e userEndpoints) runFactorAction(r *http.Request, action string, userID uuid.UUID, input factorInput) (any, error) {
+	service := e.dependencies.AuthFactors
+	ctx := r.Context()
+	switch action {
+	case "totp/enroll":
+		value, err := service.BeginTOTPEnrollment(ctx, userID, input.CurrentPassword)
+		return struct {
+			Secret     string `json:"secret"`
+			OTPAuthURL string `json:"otpAuthUrl"`
+		}{value.Secret, value.OTPAuthURL}, err
+	case "totp/confirm":
+		value, err := service.ConfirmTOTPEnrollment(ctx, userID, input.Code)
+		return struct {
+			Codes []string `json:"codes"`
+		}{value.Codes}, err
+	case "totp/disable":
+		return nil, service.DisableTOTP(ctx, userID, input.CurrentPassword, input.Code)
+	case "otp/request":
+		address, ok := clientAddress(r, e.dependencies.trustedProxies())
+		if !ok {
+			return nil, userauth.ErrValidation
+		}
+		return service.RequestEmailOTP(ctx, input.Email, address)
+	case "otp/complete", "mfa/complete", "oauth/complete":
+		// Completing a factor records the sign-in origin for new-address alerts.
+		if input.CodeVerifier != nil {
+			ctx = userauth.WithOAuthCodeVerifier(ctx, *input.CodeVerifier)
+		}
+		address, _ := clientAddress(r, e.dependencies.trustedProxies())
+		ctx = userauth.WithAuthOrigin(ctx, address)
+		var session userauth.Session
+		var err error
+		switch action {
+		case "otp/complete":
+			session, err = service.CompleteEmailOTP(ctx, input.OTPID, input.Code)
+		case "mfa/complete":
+			session, err = service.CompleteMFA(ctx, input.ChallengeToken, input.Code)
+		case "oauth/complete":
+			session, err = completeOAuthWithFields(ctx, service, input.Provider, input.State, input.Code, input.Fields)
+		}
+		return signInSession(session), err
+	case "oauth/start", "oauth/link":
+		value, err := e.beginOAuth(r, action, userID, input)
+		return oauthResponse(value), err
+	default:
+		return nil, userauth.ErrValidation
+	}
+}
+
+func (e userEndpoints) beginOAuth(r *http.Request, action string, userID uuid.UUID, input factorInput) (userauth.OAuthAuthorization, error) {
+	ctx := r.Context()
+	if input.RequireCodeVerifier {
+		ctx = userauth.WithOAuthVerifierBinding(ctx)
+	}
+	service := e.dependencies.AuthFactors
+	bridge := e.dependencies.oauthBridge(input.Provider)
+	if action == "oauth/link" {
+		if bridge != "" {
+			return service.BeginOAuthLinkWithProviderRedirect(ctx, userID, input.CurrentPassword, input.Provider, input.RedirectURI, bridge)
+		}
+		return service.BeginOAuthLink(ctx, userID, input.CurrentPassword, input.Provider, input.RedirectURI)
+	}
+	address, ok := clientAddress(r, e.dependencies.trustedProxies())
+	if !ok {
+		return userauth.OAuthAuthorization{}, userauth.ErrValidation
+	}
+	if bridge != "" {
+		return service.BeginOAuthWithProviderRedirect(ctx, input.Provider, input.RedirectURI, bridge, address)
+	}
+	return service.BeginOAuth(ctx, input.Provider, input.RedirectURI, address)
+}
+
+func (d Dependencies) oauthBridge(provider string) string {
+	if provider != "apple" || d.PublicURL == nil {
+		return ""
+	}
+	return d.PublicURL.ResolveReference(&url.URL{Path: "/api/v1/auth/oauth/apple/callback"}).String()
+}
+
+func oauthResponse(value userauth.OAuthAuthorization) any {
+	return struct {
+		AuthorizationURL    string    `json:"authorizationUrl"`
+		ExpiresAt           time.Time `json:"expiresAt"`
+		State               string    `json:"state"`
+		CodeVerifier        string    `json:"codeVerifier"`
+		CodeChallenge       string    `json:"codeChallenge"`
+		CodeChallengeMethod string    `json:"codeChallengeMethod"`
+	}{value.AuthorizationURL, value.ExpiresAt, value.State, value.CodeVerifier, value.CodeChallenge, value.CodeChallengeMethod}
 }

@@ -1,3 +1,4 @@
+import { Progress } from "@yakihyuk0728/stratum-ui";
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RiCloseLine, RiDeleteBinLine, RiUploadLine } from "@remixicon/react";
@@ -148,7 +149,7 @@ export function FileField({ collection, recordId, field, readOnly, staged, onSta
           {uploads.map((item) => (
             <li key={`up:${item.name}`} className="file-uploading">
               <span className="file-name" title={item.name}>{item.name}</span>
-              <progress className="progress-bar" max={1} value={item.progress} aria-label={t("file.progress", { name: item.name })} />
+              <Progress className="file-progress" max={1} value={item.progress} aria-label={t("file.progress", { name: item.name })} />
             </li>
           ))}
           {recordId !== null && files.data?.length === 0 && !uploads.length && <li className="txt-hint">{t("records.noFiles")}</li>}

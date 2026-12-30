@@ -58,6 +58,28 @@ func validJournal(value journal) bool {
 	return value.Phase == "manifest_verified" || value.Phase == "aborted" && value.NewSHA256 == "" || validSHA256(value.NewSHA256)
 }
 
+// checkpoint makes a phase durable before the next operation (or a fault
+// injected between phases). A failed write never advances the caller.
+func (entry *journal) checkpoint(state, phase string, hook func(string) error) error {
+	next := *entry
+	next.Phase = phase
+	if err := writeJournal(state, next); err != nil {
+		return err
+	}
+	*entry = next
+	if hook != nil {
+		return hook(phase)
+	}
+	return nil
+}
+
+func (entry journal) finish(state, phase string) (Status, error) {
+	if err := entry.checkpoint(state, phase, nil); err != nil {
+		return Status{}, err
+	}
+	return statusFromJournal(entry), nil
+}
+
 func writeJournal(stateDir string, value journal) error {
 	encoded, err := json.Marshal(value)
 	if err != nil {

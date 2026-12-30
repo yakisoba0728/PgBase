@@ -289,13 +289,13 @@ func isRecordWriteRoute(declared route) bool {
 	var prefix string
 	switch declared.access {
 	case accessAdminSession:
-		prefix = "/api/v1/collections/"
+		prefix = adminCollectionsPath
 	case accessUserSession:
-		prefix = "/api/v1/user/collections/"
+		prefix = userCollectionsPath
 	case accessAnonymous:
-		prefix = "/api/v1/public/collections/"
+		prefix = publicCollectionsPath
 	case accessServiceSession:
-		prefix = "/api/v1/service/collections/"
+		prefix = serviceCollectionsPath
 	default:
 		return false
 	}

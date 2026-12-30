@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { RiEyeLine, RiTableLine, RiUser3Line } from "@remixicon/react";
+import { RiArrowRightSLine, RiEyeLine, RiTableLine, RiUser3Line } from "@remixicon/react";
 import { getCollectionScaffolds, type CollectionType } from "../api/collections";
 import { collectionsQuery } from "../collections/queries";
 import { QueryView } from "../components/QueryView";
@@ -24,10 +24,13 @@ export function NewCollectionChooser() {
       <ul className="schema-choices">
         {choices.map(({ type, icon: Icon }) => (
           <li key={type}>
-            <Link className="schema-choice" to={`/new-collection/${type}`}>
-              <Icon size={20} aria-hidden />
-              <strong>{t(`collections.type.${type}`)}</strong>
-              <span>{t(`schema.choice.${type}`)}</span>
+            <Link className="card card-interactive schema-choice" to={`/new-collection/${type}`}>
+              <span className="schema-choice-icon"><Icon size={20} aria-hidden /></span>
+              <span>
+                <strong className="card-title">{t(`collections.type.${type}`)}</strong>
+                <span className="card-description">{t(`schema.choice.${type}`)}</span>
+              </span>
+              <RiArrowRightSLine size={16} aria-hidden />
             </Link>
           </li>
         ))}

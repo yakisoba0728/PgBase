@@ -4,6 +4,7 @@ package recordartifact
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -55,64 +56,76 @@ func RevisionFromColumns(version *int64, validator []byte) (int64, []byte, bool,
 	return *version, validator, true, nil
 }
 
+// Field order and JSON keys below are part of the v1 validator format.
+// Only the logical relation contract contributes to the schema digest.
+type digestRelation struct {
+	TargetCollectionID uuid.UUID                   `json:"targetCollectionId"`
+	Cardinality        schema.RelationCardinality  `json:"cardinality"`
+	MinSelect          int                         `json:"minSelect"`
+	MaxSelect          int                         `json:"maxSelect"`
+	OnDelete           schema.RelationDeleteAction `json:"onDelete"`
+	ValueCodecVersion  int                         `json:"valueCodecVersion"`
+}
+
+type digestField struct {
+	ID       uuid.UUID        `json:"id"`
+	Name     string           `json:"name"`
+	Type     schema.FieldType `json:"type"`
+	Ordinal  int              `json:"ordinal"`
+	Required bool             `json:"required"`
+	Unique   bool             `json:"unique"`
+	Indexed  bool             `json:"indexed"`
+	Default  json.RawMessage  `json:"default,omitempty"`
+	Relation *digestRelation  `json:"relation,omitempty"`
+}
+
+func schemaDigestField(field *schema.Field) (digestField, error) {
+	if (field.Type == schema.TypeRelation) != (field.Relation != nil) {
+		return digestField{}, errors.New("encode schema digest: invalid relation")
+	}
+	result := digestField{
+		ID: field.ID, Name: field.Name, Type: field.Type, Ordinal: field.Ordinal,
+		Required: field.Required, Unique: field.Unique, Indexed: field.Indexed,
+	}
+	if relation := field.Relation; relation != nil {
+		result.Relation = &digestRelation{
+			TargetCollectionID: relation.TargetCollectionID,
+			Cardinality:        relation.Cardinality,
+			MinSelect:          relation.MinSelect,
+			MaxSelect:          relation.MaxSelect,
+			OnDelete:           relation.OnDelete,
+			ValueCodecVersion:  relation.ValueCodecVersion,
+		}
+	}
+	if len(field.Default) > 0 {
+		canonical, err := CanonicalJSON(field.Default)
+		if err != nil {
+			return digestField{}, errors.New("encode schema digest: invalid default")
+		}
+		result.Default = canonical
+	}
+	return result, nil
+}
+
 func SchemaDigest(collection schema.Collection) ([32]byte, error) {
-	type digestRelation struct {
-		TargetCollectionID uuid.UUID                   `json:"targetCollectionId"`
-		Cardinality        schema.RelationCardinality  `json:"cardinality"`
-		MinSelect          int                         `json:"minSelect"`
-		MaxSelect          int                         `json:"maxSelect"`
-		OnDelete           schema.RelationDeleteAction `json:"onDelete"`
-		ValueCodecVersion  int                         `json:"valueCodecVersion"`
+	// Order references rather than copying or reordering the catalog fields.
+	fields := make([]*schema.Field, len(collection.Fields))
+	for index := range collection.Fields {
+		fields[index] = &collection.Fields[index]
 	}
-	type digestField struct {
-		ID       uuid.UUID        `json:"id"`
-		Name     string           `json:"name"`
-		Type     schema.FieldType `json:"type"`
-		Ordinal  int              `json:"ordinal"`
-		Required bool             `json:"required"`
-		Unique   bool             `json:"unique"`
-		Indexed  bool             `json:"indexed"`
-		Default  json.RawMessage  `json:"default,omitempty"`
-		Relation *digestRelation  `json:"relation,omitempty"`
-	}
-	fields := append([]schema.Field(nil), collection.Fields...)
-	sort.Slice(fields, func(left, right int) bool {
-		if fields[left].Ordinal == fields[right].Ordinal {
-			return fields[left].ID.String() < fields[right].ID.String()
+	slices.SortFunc(fields, func(left, right *schema.Field) int {
+		if order := cmp.Compare(left.Ordinal, right.Ordinal); order != 0 {
+			return order
 		}
-		return fields[left].Ordinal < fields[right].Ordinal
+		return bytes.Compare(left.ID[:], right.ID[:])
 	})
-	encodedFields := make([]digestField, 0, len(fields))
-	for _, field := range fields {
-		var relation *digestRelation
-		if field.Type == schema.TypeRelation {
-			if field.Relation == nil {
-				return [32]byte{}, fmt.Errorf("encode schema digest: invalid relation")
-			}
-			relation = &digestRelation{
-				TargetCollectionID: field.Relation.TargetCollectionID,
-				Cardinality:        field.Relation.Cardinality,
-				MinSelect:          field.Relation.MinSelect,
-				MaxSelect:          field.Relation.MaxSelect,
-				OnDelete:           field.Relation.OnDelete,
-				ValueCodecVersion:  field.Relation.ValueCodecVersion,
-			}
-		} else if field.Relation != nil {
-			return [32]byte{}, fmt.Errorf("encode schema digest: invalid relation")
+	encodedFields := make([]digestField, len(fields))
+	for index, field := range fields {
+		encoded, err := schemaDigestField(field)
+		if err != nil {
+			return [32]byte{}, err
 		}
-		defaultValue := append(json.RawMessage(nil), field.Default...)
-		if len(defaultValue) > 0 {
-			canonical, err := CanonicalJSON(defaultValue)
-			if err != nil {
-				return [32]byte{}, fmt.Errorf("encode schema digest: invalid default")
-			}
-			defaultValue = canonical
-		}
-		encodedFields = append(encodedFields, digestField{
-			ID: field.ID, Name: field.Name, Type: field.Type, Ordinal: field.Ordinal,
-			Required: field.Required, Unique: field.Unique, Indexed: field.Indexed,
-			Default: defaultValue, Relation: relation,
-		})
+		encodedFields[index] = encoded
 	}
 	payload, err := json.Marshal(struct {
 		CodecVersion int           `json:"codecVersion"`

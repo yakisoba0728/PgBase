@@ -24,7 +24,7 @@ const store = createStore<ToastItem[]>([]);
 // so while one is open the toast is drawn inside it (fixed to the viewport's bottom centre) where it can be seen and dismissed.
 const layers = createStore<HTMLDialogElement[]>([]);
 
-/** Called by useModal when a modal dialog opens; the returned function is called when it closes. */
+/** Called by Modal when a modal dialog opens; the returned function is called when it closes. */
 export function raiseToasts(dialog: HTMLDialogElement): () => void {
   layers.set([...layers.get().filter((open) => open !== dialog), dialog]);
   return () => layers.set(layers.get().filter((open) => open !== dialog));
@@ -94,7 +94,7 @@ export function ToastHost() {
     return (
       <div
         key={item.id}
-        className={`toast toast-${item.tone}`}
+        className={`pg-toast pg-toast-${item.tone}`}
         // A failure interrupts; the host region announces the rest politely.
         role={item.tone === "danger" ? "alert" : undefined}
         // The draining line under the message (overlays.css) runs as long as the timer.
@@ -104,12 +104,12 @@ export function ToastHost() {
         onMouseLeave={(event) => !event.currentTarget.matches(":focus-within") && schedule(item)}
         onBlur={(event) => !event.currentTarget.matches(":hover") && schedule(item)}
       >
-        <Icon className="toast-icon" aria-hidden />
+        <Icon className="pg-toast-icon" aria-hidden />
         <p title={item.message}>{item.message}</p>
         {item.action && (
           <button
             type="button"
-            className="link toast-action"
+            className="link pg-toast-action"
             onClick={() => {
               dismiss(item.id);
               item.action?.run();

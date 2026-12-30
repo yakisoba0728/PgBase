@@ -1,3 +1,4 @@
+import { Badge } from "@yakihyuk0728/stratum-ui";
 import { useEffect, useId, useState, type ComponentProps } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DateTimeInput, parseDateTime } from "../components/DateTimeInput";
@@ -137,15 +138,15 @@ export function LogsView() {
                     return (
                       <Row key={id} current={entry === id} onOpen={() => update({ entry: id })}>
                         <td className="mono cell-time">{time(item.at)}</td>
-                        <td><span className="chip mono" data-tone={statusTone(item.status)}>{item.status}</span></td>
+                        <td><Badge className="mono" tone={statusTone(item.status)}>{item.status}</Badge></td>
                         <td className="ops-request" title={`${item.method} ${item.route}`}>
                           <span className="ops-method">{item.method}</span>
                           <span className="mono">{item.route}</span>
                         </td>
                         <td className="num ops-minor">{String(item.durationMs)} ms</td>
                         <td className="ops-minor">
-                          {item.clientIP && <span className="chip mono">{item.clientIP}</span>}
-                          {item.authKind && <span className="chip">{item.authKind}</span>}
+                          {item.clientIP && <Badge className="mono">{item.clientIP}</Badge>}
+                          {item.authKind && <Badge>{item.authKind}</Badge>}
                         </td>
                       </Row>
                     );

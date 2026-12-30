@@ -60,3 +60,7 @@ func movePath(name string) (*uint16, error) {
 
 // MkdirAll creates the destination directories before the write-through move.
 func MkdirAll(path string, mode os.FileMode) error { return os.MkdirAll(path, mode) }
+
+// SyncDirectory is a no-op on Windows. Rename and PublishExclusive use
+// write-through moves because a directory handle cannot be flushed.
+func SyncDirectory(string) error { return nil }

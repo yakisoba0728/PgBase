@@ -1,0 +1,1 @@
+import{t as e}from"./Page-CTsz7PPd.js";import{Pt as t}from"./queries-C9Mtck6g.js";import{n,t as r}from"./AdministratorsView-Cj-12vtG.js";import{g as i}from"./react-CpvGfBRR.js";var a=i();function o(){let i=t();return(0,a.jsx)(e,{title:i(`nav.administrators`),actions:(0,a.jsx)(r,{}),children:(0,a.jsx)(n,{})})}export{o as AdministratorsPage};

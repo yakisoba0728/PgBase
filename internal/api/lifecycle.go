@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,27 +38,63 @@ type BatchRequestEvent struct {
 	Results    []recordops.MutationResult
 }
 
-func cloneMutationResult(result recordops.MutationResult) *recordops.MutationResult {
+// SnapshotMutationResult isolates the hook payload from the client response.
+func SnapshotMutationResult(result recordops.MutationResult) *recordops.MutationResult {
 	cloned := result
 	if result.Record == nil {
 		return &cloned
 	}
 	record := *result.Record
-	raw, err := json.Marshal(result.Record.Data)
-	if err == nil {
-		var data map[string]any
-		if json.Unmarshal(raw, &data) == nil {
-			record.Data = data
-		}
-	}
+	record.Data = cloneMutationData(result.Record.Data)
 	cloned.Record = &record
 	return &cloned
 }
 
-func cloneMutationResults(results []recordops.MutationResult) []recordops.MutationResult {
+// Normalize to the JSON shape expected by HTTP hooks, without exposing any
+// live maps or slices. Decoding straight into float64 silently rounds large
+// integers and high-precision decimal fields even when decoding succeeds.
+func cloneMutationData(data map[string]any) map[string]any {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	var snapshot map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&snapshot) != nil {
+		return nil
+	}
+	normalizeHookNumbers(snapshot)
+	return snapshot
+}
+
+// Keep ordinary numbers as float64 for existing hooks. Preserve a json.Number
+// when converting it would change its JSON representation.
+func normalizeHookNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			v[key] = normalizeHookNumbers(child)
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = normalizeHookNumbers(child)
+		}
+	case json.Number:
+		if number, err := v.Float64(); err == nil {
+			if raw, err := json.Marshal(number); err == nil && string(raw) == v.String() {
+				return number
+			}
+		}
+	}
+	return value
+}
+
+// SnapshotMutationResults gives each batch result its own mutable record data.
+func SnapshotMutationResults(results []recordops.MutationResult) []recordops.MutationResult {
 	cloned := make([]recordops.MutationResult, len(results))
 	for index, result := range results {
-		cloned[index] = *cloneMutationResult(result)
+		cloned[index] = *SnapshotMutationResult(result)
 	}
 	return cloned
 }

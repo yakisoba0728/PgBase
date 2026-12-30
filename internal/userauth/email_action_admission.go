@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,16 +43,9 @@ func (s *Service) emailActionDeliveryBuckets(userID, collectionID uuid.UUID, pur
 // Failure rolls back every reservation; after commit, SMTP errors do not refund
 // a reservation because delivery may have succeeded before the transport failed.
 func (s *Service) reserveEmailActionDelivery(ctx context.Context, tx pgx.Tx, userID, collectionID uuid.UUID, purpose, recipient string) error {
-	buckets := s.emailActionDeliveryBuckets(userID, collectionID, purpose, recipient)
-	sort.Slice(buckets, func(i, j int) bool { return advisoryKey(buckets[i].hash) < advisoryKey(buckets[j].hash) })
-	for _, bucket := range buckets {
-		var acquired bool
-		if err := tx.QueryRow(ctx, `select pg_try_advisory_xact_lock($1)`, advisoryKey(bucket.hash)).Scan(&acquired); err != nil {
-			return err
-		}
-		if !acquired {
-			return ErrRateLimited
-		}
+	buckets := orderedRateBuckets(s.emailActionDeliveryBuckets(userID, collectionID, purpose, recipient))
+	if err := tryLockRateBuckets(ctx, tx, buckets); err != nil {
+		return err
 	}
 	for index, bucket := range buckets {
 		tag, err := tx.Exec(ctx, `
@@ -113,7 +105,7 @@ func (s *Service) preflightPasswordReset(ctx context.Context, rawToken, password
 		if err != nil {
 			return err
 		}
-		policy, err := authPolicyTx(ctx, tx, action.collectionID)
+		policy, err := readAuthPolicy(ctx, tx, action.collectionID)
 		if err != nil {
 			return err
 		}

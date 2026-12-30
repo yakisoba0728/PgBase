@@ -51,6 +51,7 @@ func validateChangedFieldOptions(ctx context.Context, tx pgx.Tx, before, after C
 			return err
 		}
 		valid := true
+		options := field.Options.ValueOptions()
 		for rows.Next() {
 			if field.Type == TypeTimestampTZ {
 				var parsed time.Time
@@ -81,7 +82,7 @@ func validateChangedFieldOptions(ctx context.Context, tx pgx.Tx, before, after C
 			} else if field.Type == TypeBoolean {
 				valid = true
 			} else if field.Type == TypeText {
-				valid = fieldvalue.ValidateText(value, fieldValueOptions(field.Options)) == ""
+				valid = fieldvalue.ValidateText(value, options) == ""
 			} else if field.Type == TypeEditor {
 				valid = int64(len(value)) <= editorMaximumSize(&field.Options)
 			} else if field.Type == TypeJSONB {
@@ -94,9 +95,9 @@ func validateChangedFieldOptions(ctx context.Context, tx pgx.Tx, before, after C
 					continue
 				}
 				var values []string
-				valid = json.Unmarshal([]byte(value), &values) == nil && values != nil && fieldvalue.ValidateSelection(values, fieldValueOptions(field.Options)) == ""
+				valid = json.Unmarshal([]byte(value), &values) == nil && values != nil && fieldvalue.ValidateSelection(values, options) == ""
 			} else {
-				valid = fieldvalue.ValidateNumeric(value, fieldValueOptions(field.Options)) == ""
+				valid = fieldvalue.ValidateNumeric(value, options) == ""
 			}
 			if !valid {
 				break

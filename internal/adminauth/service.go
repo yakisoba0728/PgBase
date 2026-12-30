@@ -308,46 +308,16 @@ func (s *Service) login(ctx context.Context, email, password, subject, otpCode s
 			operationErr = ErrInvalidCredentials
 			return nil
 		}
-		ciphertext, lastCounter, otpEnabled, otpErr := store.TOTPForUpdate(ctx, administrator.ID)
-		if otpErr != nil {
-			return otpErr
-		}
-		var otpCounter int64
-		if otpEnabled {
-			if otpCode == "" {
-				operationErr = ErrOTPRequired
-				return nil
-			}
-			secret, decryptErr := s.decryptTOTP(ciphertext)
-			minimum := int64(-1)
-			if lastCounter != nil {
-				minimum = *lastCounter
-			}
-			var valid bool
-			otpCounter, valid = matchTOTP(secret, otpCode, s.clock.Now(), minimum)
-			if decryptErr != nil || !valid {
-				operationErr = ErrInvalidCredentials
-				return nil
-			}
-		}
-		if ipErr := authorizeIP(ctx, store, administrator.ID, subject); ipErr != nil {
-			if errors.Is(ipErr, ErrIPRestricted) {
-				operationErr = ErrInvalidCredentials
-				return nil
-			}
-			return ipErr
-		}
-		if otpEnabled {
-			if err := store.ConsumeTOTP(ctx, administrator.ID, otpCounter); err != nil {
-				return err
-			}
-		}
-		rawToken, err := GenerateToken()
+		refusal, err := s.admitLogin(ctx, store, administrator.ID, subject, otpCode, s.clock.Now)
 		if err != nil {
 			return err
 		}
-		expiresAt := now.Add(s.sessionTTL)
-		if err := store.CreateSession(ctx, uuid.New(), administrator.ID, HashSessionToken(s.tokenSecret, rawToken), expiresAt, now); err != nil {
+		if refusal != nil {
+			operationErr = refusal
+			return nil
+		}
+		issued, err = s.issueLoginSession(ctx, store, administrator, now)
+		if err != nil {
 			return err
 		}
 		traceLogin(ctx, loginStageSessionInsert)
@@ -355,8 +325,6 @@ func (s *Service) login(ctx context.Context, email, password, subject, otpCode s
 			return err
 		}
 		traceLogin(ctx, loginStageLimiterCleanup)
-		issued = Session{Administrator: administrator, RawToken: rawToken, ExpiresAt: expiresAt,
-			CSRFToken: DeriveCSRFToken(s.tokenSecret, rawToken)}
 		return nil
 	})
 	if err != nil {
@@ -410,24 +378,7 @@ func (s *Service) checkPasswordAttempt(ctx context.Context, email string, emailE
 
 // Authenticate resolves a raw session token without persisting the raw material.
 func (s *Service) Authenticate(ctx context.Context, rawToken string) (Principal, error) {
-	if err := s.ready(); err != nil {
-		return Principal{}, err
-	}
-	releaseAdmission, err := acquireAdmission(s.sessionSlots)
-	if err != nil {
-		return Principal{}, err
-	}
-	defer releaseAdmission()
-	administrator, expiresAt, err := NewStore(s.pool).AuthenticateSession(
-		ctx, HashSessionToken(s.tokenSecret, rawToken), s.clock.Now())
-	if err != nil {
-		return Principal{}, err
-	}
-	return Principal{
-		Administrator: administrator,
-		ExpiresAt:     expiresAt,
-		CSRFToken:     DeriveCSRFToken(s.tokenSecret, rawToken),
-	}, nil
+	return s.authenticate(ctx, rawToken, nil)
 }
 
 // Logout revokes a raw session token. It is idempotent.

@@ -3,7 +3,7 @@ import type { Collection, CollectionField, FieldType } from "../api/collections"
 import { visibleRange } from "../components/virtualRows";
 import { ApiError, parseJson } from "../api/http";
 import type { RecordData } from "../api/records";
-import { collectAll, deleteAll, exportGroups, RecordExport, recordExportName } from "./bulk";
+import { collectAll, deleteAll, exportGroups, RecordExport, recordExportName, selectionAfterDelete } from "./bulk";
 import { moveColumn, orderedColumns, toggleColumn, visibleColumns } from "./columns";
 import { changedFields, keepDraft, clearDraft, readDraft, writeDraft } from "./recordDraft";
 import { expandFor, htmlText, labelField, recordLabel, relationSearchFilter } from "./relation";
@@ -129,6 +129,15 @@ describe("relations", () => {
 });
 
 describe("bulk helpers", () => {
+  it("keeps failed filtered ids out of direct retries without losing new selections", () => {
+    const ids = ["deleted", "failed", "uncertain"];
+    const selected = new Set([...ids, "chosen-later"]);
+    const outcome = { deleted: ["deleted"], failed: ["failed"], unconfirmed: ["uncertain"], stopped: false };
+    expect(selectionAfterDelete(selected, ids, true, outcome)).toEqual(new Set(["chosen-later"]));
+    expect(selectionAfterDelete(selected, ids, false, outcome)).toEqual(new Set(["failed", "chosen-later"]));
+    expect(selected).toEqual(new Set([...ids, "chosen-later"]));
+  });
+
   it("escapes only complete Windows device names in export filenames", () => {
     for (const name of ["con", "PRN", "aux", "nul", "com1", "lpt9"]) {
       expect(recordExportName(name, "all", false)).toBe(`_${name}.json`);

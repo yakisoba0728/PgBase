@@ -466,3 +466,81 @@ func TestRuntimeInvocationAdmissionTimeoutOverridesTheRouteWait(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeCloseSharesCompletionAcrossWaiters(t *testing.T) {
+	runtime, handler := nativeRuntime(t, `exports.run=()=>({ok:true})`)
+	host := &blockingCloseHost{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(host.release) })
+	defer release()
+	invoked := make(chan error, 1)
+	go func() {
+		_, err := runtime.Invoke(t.Context(), jsvm.Invocation{Handler: handler, Host: host})
+		invoked <- err
+	}()
+	select {
+	case <-host.entered:
+	case <-time.After(time.Second):
+		t.Fatal("host cleanup did not start")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 3 {
+		if err := runtime.Close(canceled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled shutdown: %v", err)
+		}
+	}
+	refused := &closingHost{}
+	_, err := runtime.Invoke(t.Context(), jsvm.Invocation{Handler: handler, Host: refused})
+	var runtimeErr *jsvm.Error
+	if !errors.As(err, &runtimeErr) || runtimeErr.Code != jsvm.CodeRuntimeClosed || refused.closed.Load() != 1 {
+		t.Fatalf("invocation while draining: err=%v closes=%d", err, refused.closed.Load())
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	done := make(chan error, 8)
+	for range cap(done) {
+		go func() { done <- runtime.Close(ctx) }()
+	}
+	release()
+	for range cap(done) {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent close: %v", err)
+		}
+	}
+	if err := <-invoked; err != nil || host.closed.Load() != 1 {
+		t.Fatalf("host cleanup: err=%v closes=%d", err, host.closed.Load())
+	}
+}
+
+func TestRuntimeHandlesThrowingHandlerMetadata(t *testing.T) {
+	runtime, handler := nativeRuntime(t, `
+        exports.run=()=>({ok:true});
+        Object.defineProperty(exports.run,"pgbaseBodyLimit",{get(){throw new Error("limit unavailable")}});
+        Object.defineProperty(exports.run,"pgbaseSkipSuccessActivityLog",{get(){throw new Error("logging unavailable")}});
+        Object.defineProperty(exports,"broken",{get(){throw new Error("export unavailable")}});
+        Object.defineProperty(exports,"recursive",{get(){return exports.recursive}});
+        exports.result=()=>({get value(){return this.value}});
+    `)
+	for _, tc := range []struct {
+		name       string
+		invocation jsvm.Invocation
+		code       jsvm.ErrorCode
+	}{
+		{"body limit", jsvm.Invocation{Handler: handler, Host: &preparedInputHost{input: json.RawMessage("{}")}}, jsvm.CodeInvalidResult},
+		{"activity", jsvm.Invocation{Handler: handler, OnSkipSuccessActivityLog: func() { t.Error("activity callback should not run") }}, jsvm.CodeInvalidResult},
+		{"export", jsvm.Invocation{Handler: jsvm.HandlerRef{Module: handler.Module, Export: "broken"}}, jsvm.CodeExecutionFailed},
+		{"recursive export", jsvm.Invocation{Handler: jsvm.HandlerRef{Module: handler.Module, Export: "recursive"}}, jsvm.CodeExecutionFailed},
+		{"recursive result", jsvm.Invocation{Handler: jsvm.HandlerRef{Module: handler.Module, Export: "result"}}, jsvm.CodeInvalidResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runtime.Invoke(t.Context(), tc.invocation)
+			var runtimeErr *jsvm.Error
+			if !errors.As(err, &runtimeErr) || runtimeErr.Code != tc.code {
+				t.Fatalf("error=%v, want %v", err, tc.code)
+			}
+		})
+	}
+	if _, err := runtime.Invoke(t.Context(), jsvm.Invocation{Handler: handler}); err != nil {
+		t.Fatalf("ordinary call read transport-only metadata: %v", err)
+	}
+}

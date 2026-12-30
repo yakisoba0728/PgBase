@@ -30,12 +30,11 @@ func runSchema(ctx context.Context, args []string, env environment, streams IO) 
 	if len(args) == 0 || args[0] != "types" {
 		return configurationError{err: errors.New("invalid schema usage"), message: schemaUsage}
 	}
-	flags := flag.NewFlagSet("schema types", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
+	flags := commandFlags("schema types")
 	languageName := flags.String("lang", "", "")
 	output := flags.String("out", "", "")
 	documentFile := flags.String("schema", "", "")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	if !parseFlagsOnly(flags, args[1:]) {
 		return configurationError{err: errors.New("invalid schema types usage"), message: schemaUsage}
 	}
 	// An empty shell variable passed as --schema must not silently switch

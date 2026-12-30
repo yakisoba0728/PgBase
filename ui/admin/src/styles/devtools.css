@@ -176,8 +176,8 @@
   outline: 0;
 }
 
-.dt-result .grid + .grid,
-.dt-result .dt-command + .grid,
+.dt-result .pg-table + .pg-table,
+.dt-result .dt-command + .pg-table,
 .dt-result > .dt-window:not(:first-child),
 .dt-result > .dt-window + * {
   margin-top: var(--space-sm);

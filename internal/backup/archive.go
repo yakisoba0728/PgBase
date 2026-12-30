@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yakisoba0728/PgBase/internal/durablefile"
 )
 
 const MaximumArchiveBytes int64 = 2 << 30
@@ -58,16 +60,8 @@ func packVerifiedArchive(ctx context.Context, directory string, destination io.W
 		if err = tw.WriteHeader(&tar.Header{Name: entry.Path, Mode: 0600, Size: entry.Size, Typeflag: tar.TypeReg}); err != nil {
 			return Manifest{}, err
 		}
-		file, err := os.Open(filepath.Join(directory, filepath.FromSlash(entry.Path)))
-		if err != nil {
+		if err := copyVerifiedArtifact(ctx, tw, directory, entry); err != nil {
 			return Manifest{}, err
-		}
-		actual, copyErr := copyChecksum(ctx, tw, file, entry.Path)
-		if err = errors.Join(copyErr, file.Close()); err != nil {
-			return Manifest{}, err
-		}
-		if actual != entry {
-			return Manifest{}, errors.New("backup artifact hash mismatch")
 		}
 	}
 	return manifest, nil
@@ -80,9 +74,16 @@ func Unpack(ctx context.Context, source io.Reader, directory string) error {
 	return unpackArchive(ctx, source, directory, maximumUnpackedBytes)
 }
 
-func unpackArchive(ctx context.Context, source io.Reader, directory string, maximumExpanded int64) (resultErr error) {
+func unpackArchive(ctx context.Context, source io.Reader, directory string, maximumExpanded int64) error {
+	_, err := unpackVerifiedArchive(ctx, source, directory, maximumExpanded)
+	return err
+}
+
+// Return the verified manifest with the extracted files. Recovery can issue
+// the missing receipt without rereading a second copy of the inventory.
+func unpackVerifiedArchive(ctx context.Context, source io.Reader, directory string, maximumExpanded int64) (_ Manifest, resultErr error) {
 	if err := os.Mkdir(directory, 0700); err != nil {
-		return err
+		return Manifest{}, err
 	}
 	complete := false
 	defer func() {
@@ -91,9 +92,21 @@ func unpackArchive(ctx context.Context, source io.Reader, directory string, maxi
 		}
 	}()
 	if err := os.Mkdir(filepath.Join(directory, "files"), 0700); err != nil {
-		return err
+		return Manifest{}, err
 	}
-	limited := &io.LimitedReader{R: contextReader{ctx, source}, N: MaximumArchiveBytes + 1}
+	if err := extractArchive(ctx, source, directory, maximumExpanded); err != nil {
+		return Manifest{}, err
+	}
+	manifest, err := VerifyContext(ctx, directory)
+	if err != nil {
+		return Manifest{}, err
+	}
+	complete = true
+	return manifest, nil
+}
+
+func extractArchive(ctx context.Context, source io.Reader, directory string, maximumExpanded int64) (resultErr error) {
+	limited := &io.LimitedReader{R: durablefile.ContextReader(ctx, source), N: MaximumArchiveBytes + 1}
 	gz, err := gzip.NewReader(limited)
 	if err != nil {
 		return err
@@ -103,8 +116,25 @@ func unpackArchive(ctx context.Context, source io.Reader, directory string, maxi
 	// returning a regular entry. Bound the entire expanded stream, not only
 	// payload sizes visible to the extraction loop. One sentinel byte makes an
 	// exhausted budget distinguishable from a genuine, checksum-validated EOF.
-	expanded := &io.LimitedReader{R: contextReader{ctx, gz}, N: maximumExpanded + 1}
-	tr := tar.NewReader(expanded)
+	expanded := &io.LimitedReader{R: durablefile.ContextReader(ctx, gz), N: maximumExpanded + 1}
+	if err := extractEntries(ctx, tar.NewReader(expanded), directory, maximumExpanded); err != nil {
+		return err
+	}
+	// With no extra uncompressed byte, reading to EOF validates the gzip CRC.
+	// One extra byte already makes this archive invalid: draining a trailing
+	// compressed member would inflate attacker-controlled junk outside the
+	// per-entry expanded-size budget.
+	n, err := io.Copy(io.Discard, io.LimitReader(expanded, 1))
+	if err != nil {
+		return err
+	}
+	if n != 0 || limited.N <= 0 || expanded.N <= 0 {
+		return errors.New("invalid or oversized backup archive")
+	}
+	return nil
+}
+
+func extractEntries(ctx context.Context, tr *tar.Reader, directory string, maximumExpanded int64) error {
 	var total int64
 	count := 0
 	for {
@@ -140,26 +170,11 @@ func unpackArchive(ctx context.Context, source io.Reader, directory string, maxi
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(file, contextReader{ctx, tr})
+		_, copyErr := io.Copy(file, durablefile.ContextReader(ctx, tr))
 		if err = errors.Join(copyErr, file.Close()); err != nil {
 			return err
 		}
 	}
-	// With no extra uncompressed byte, reading to EOF validates the gzip CRC.
-	// One extra byte already makes this archive invalid: draining a trailing
-	// compressed member would inflate attacker-controlled junk outside the
-	// per-entry expanded-size budget.
-	n, err := io.Copy(io.Discard, io.LimitReader(expanded, 1))
-	if err != nil {
-		return err
-	}
-	if n != 0 || limited.N <= 0 || expanded.N <= 0 {
-		return errors.New("invalid or oversized backup archive")
-	}
-	if _, err = VerifyContext(ctx, directory); err != nil {
-		return err
-	}
-	complete = true
 	return nil
 }
 

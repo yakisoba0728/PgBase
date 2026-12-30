@@ -1,0 +1,1 @@
+import{u as e}from"./stratum-CipqWMYh.js";import{g as t}from"./react-CpvGfBRR.js";var n=t();function r({title:t,hint:r,children:i}){return(0,n.jsx)(e,{title:t,description:r,children:i})}export{r as t};

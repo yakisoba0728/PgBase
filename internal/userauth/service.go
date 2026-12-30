@@ -6,14 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/mail"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -107,9 +105,7 @@ func (s *Service) RegisterInCollectionWithFields(ctx context.Context, collection
 		return Session{}, ErrConflict
 	}
 	if err == nil {
-		if added, _ := s.recordAuthOrigin(ctx, user.ID, clientAddress, now); added {
-			s.sendAuthAlert(ctx, user, "New sign-in origin: "+clientAddress)
-		}
+		s.trackAuthOrigin(ctx, user, clientAddress, now)
 	}
 	return issued, err
 }
@@ -182,16 +178,12 @@ func (s *Service) LoginInCollection(ctx context.Context, collectionID uuid.UUID,
 		return Session{}, err
 	}
 	shapeValid := emailErr == nil && passwordErr == nil && lookupErr == nil && user.passwordEnabled
-	verifyHash, verifyPassword := hash, password
-	if !shapeValid {
-		verifyHash, verifyPassword = dummyPasswordHash, dummyPassword
-	}
-	verifyErr := s.passwords.Verify(verifyHash, verifyPassword)
+	matches, err := s.verifyPasswordCandidate(hash, password, shapeValid)
 	releaseHash()
-	if verifyErr != nil && !isPasswordMismatch(verifyErr) {
-		return Session{}, verifyErr
+	if err != nil {
+		return Session{}, err
 	}
-	if !shapeValid || verifyErr != nil {
+	if !matches {
 		if err := reservation.fail(); err != nil {
 			return Session{}, err
 		}
@@ -202,9 +194,7 @@ func (s *Service) LoginInCollection(ctx context.Context, collectionID uuid.UUID,
 		_ = reservation.fail()
 	}
 	if err == nil {
-		if added, _ := s.recordAuthOrigin(ctx, user.ID, clientAddress, now); added {
-			s.sendAuthAlert(ctx, user, "New sign-in origin: "+clientAddress)
-		}
+		s.trackAuthOrigin(ctx, user, clientAddress, now)
 	}
 	return issued, err
 }
@@ -229,7 +219,7 @@ func userByIdentityDB(ctx context.Context, db database.DBTX, collectionID uuid.U
 		}
 		var u User
 		var hash string
-		err := db.QueryRow(ctx, `select u.id,u.auth_collection_id,u.email,u.email_visibility,u.verified,u.created_at,u.password_hash,u.password_enabled from pgbase_meta.users u join pgbase_meta.user_auth_profiles p on p.user_id=u.id where u.auth_collection_id=$1 and u.active and p.attributes ->> $2=$3`, collectionID, field, identity).Scan(&u.ID, &u.AuthCollectionID, &u.Email, &u.EmailVisibility, &u.Verified, &u.CreatedAt, &hash, &u.passwordEnabled)
+		err := scanSessionUser(db.QueryRow(ctx, `select `+sessionUserColumns+`,u.password_hash,u.password_enabled from pgbase_meta.users u join pgbase_meta.user_auth_profiles p on p.user_id=u.id where u.auth_collection_id=$1 and u.active and p.attributes ->> $2=$3`, collectionID, field, identity), &u, &hash, &u.passwordEnabled)
 		if err == nil {
 			u.CreatedAt = u.CreatedAt.UTC()
 			return u, hash, nil
@@ -358,8 +348,7 @@ func (s *Service) createUserAndSession(ctx context.Context, user User, passwordH
 }
 
 func (s *Service) issueCheckedSession(ctx context.Context, user User, expectedHash string, now time.Time, password string) (Session, error) {
-	var issued Session
-	var opErr error
+	var result signInResult
 	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		collectionID := user.AuthCollectionID
 		if collectionID == uuid.Nil {
@@ -378,31 +367,13 @@ func (s *Service) issueCheckedSession(ctx context.Context, user User, expectedHa
 			return err
 		}
 		if current.ID != user.ID || !current.passwordEnabled || !hmac.Equal([]byte(hash), []byte(expectedHash)) {
-			opErr = ErrInvalidCredentials
+			result.authErr = ErrInvalidCredentials
 			return nil
 		}
-		mfaActive, err := s.mfaRequiredTx(ctx, tx, current)
-		if err != nil {
-			return err
-		}
-		if mfaActive {
-			challenge, err := s.insertMFAChallenge(ctx, tx, current.ID, now)
-			if err != nil {
-				return err
-			}
-			opErr = challenge
-			return nil
-		}
-		issued, err = s.insertSession(ctx, tx, current, now)
+		result, err = s.issueSignInTx(ctx, tx, current, now)
 		return err
 	})
-	if err != nil {
-		return Session{}, err
-	}
-	if opErr != nil {
-		return Session{}, opErr
-	}
-	return issued, nil
+	return result.resolve(err)
 }
 
 func (s *Service) insertSession(ctx context.Context, db database.DBTX, user User, now time.Time) (Session, error) {
@@ -456,7 +427,7 @@ func userByEmailDB(ctx context.Context, db database.DBTX, collectionID uuid.UUID
 	}
 	var u User
 	var hash string
-	err := db.QueryRow(ctx, q, collectionID, email).Scan(&u.ID, &u.AuthCollectionID, &u.Email, &u.EmailVisibility, &u.Verified, &u.CreatedAt, &hash, &u.passwordEnabled)
+	err := scanSessionUser(db.QueryRow(ctx, q, collectionID, email), &u, &hash, &u.passwordEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, "", ErrInvalidCredentials
 	}
@@ -466,253 +437,6 @@ func userByEmailDB(ctx context.Context, db database.DBTX, collectionID uuid.UUID
 	u.CreatedAt = u.CreatedAt.UTC()
 	return u, hash, nil
 }
-
-func (s *Service) consumeRateLimit(ctx context.Context, hash []byte, limit int, now time.Time, durations ...time.Duration) error {
-	if err := s.ensureNotBlocked(ctx, hash, now); err != nil {
-		return err
-	}
-	return s.recordFailure(ctx, hash, limit, now, durations...)
-}
-
-type rateLimitBucket struct {
-	hash          []byte
-	limit         int
-	window, block time.Duration
-}
-
-func (s *Service) ensureBucketsNotBlocked(ctx context.Context, buckets []rateLimitBucket, now time.Time) error {
-	for _, bucket := range buckets {
-		if err := s.ensureNotBlocked(ctx, bucket.hash, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// recordFailures advances every applicable failure bucket in one transaction.
-// Stable non-blocking advisory locks serialize decisions across server
-// instances without allowing one contended subject to hold another lock while
-// waiting. Successful authentication deliberately does not clear account
-// history; signals decay when the configured window rolls over.
-func (s *Service) recordFailures(ctx context.Context, buckets []rateLimitBucket, now time.Time) error {
-	policy := s.currentRatePolicy()
-	ordered := append([]rateLimitBucket(nil), buckets...)
-	sort.Slice(ordered, func(i, j int) bool { return advisoryKey(ordered[i].hash) < advisoryKey(ordered[j].hash) })
-	var blocked bool
-	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		for _, bucket := range ordered {
-			var acquired bool
-			if err := tx.QueryRow(ctx, `select pg_try_advisory_xact_lock($1)`, advisoryKey(bucket.hash)).Scan(&acquired); err != nil {
-				return err
-			}
-			if !acquired {
-				return ErrRateLimited
-			}
-		}
-		for _, bucket := range buckets {
-			window, block := bucket.window, bucket.block
-			if window <= 0 {
-				window = policy.Window
-			}
-			if block <= 0 {
-				block = policy.Block
-			}
-			bucketBlocked, err := recordFailureInTx(ctx, tx, bucket.hash, bucket.limit, now, window, block)
-			if err != nil {
-				return err
-			}
-			blocked = blocked || bucketBlocked
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("record user rate limits: %w", err)
-	}
-	if blocked {
-		return ErrRateLimited
-	}
-	return nil
-}
-
-// failureReservation is one credential attempt's charge against its failure
-// buckets, taken before the credential is checked. Checking a budget first and
-// recording the failure afterwards lets every concurrent attempt that passed
-// the check be evaluated, so a burst of wrong guesses overshoots the limit;
-// charging first means no more than limit attempts can be in flight or failed
-// before the bucket blocks. The attempt then either keeps the charge (it
-// failed) or refunds it, which also lifts a block that only the charge itself
-// set.
-type failureReservation struct {
-	service *Service
-	now     time.Time
-	charges []failureCharge
-	blocked bool
-	settled bool
-}
-
-type failureCharge struct {
-	hash            []byte
-	windowStartedAt time.Time
-	// blockedUntil is the block this charge set, nil when it set none;
-	// previousBlock is the expired block it replaced.
-	blockedUntil, previousBlock *time.Time
-}
-
-// reserveFailures charges one failure to every bucket in one transaction, or
-// returns ErrRateLimited without charging any when a bucket is blocked. The
-// charge that reaches a bucket's limit blocks it at once, so concurrent
-// attempts are refused while it is in flight. Rows are locked in a stable
-// order, so attempts sharing buckets cannot deadlock.
-func (s *Service) reserveFailures(ctx context.Context, buckets []rateLimitBucket, now time.Time) (*failureReservation, error) {
-	policy := s.currentRatePolicy()
-	ordered := append([]rateLimitBucket(nil), buckets...)
-	sort.Slice(ordered, func(i, j int) bool { return advisoryKey(ordered[i].hash) < advisoryKey(ordered[j].hash) })
-	reservation := &failureReservation{service: s, now: now}
-	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		reservation.charges, reservation.blocked = nil, false
-		for _, bucket := range ordered {
-			window, block := bucket.window, bucket.block
-			if window <= 0 {
-				window = policy.Window
-			}
-			if block <= 0 {
-				block = policy.Block
-			}
-			if _, err := tx.Exec(ctx, `insert into pgbase_meta.user_auth_rate_limits(subject_hash,window_started_at,failures,blocked_until,updated_at) values($1,$2,0,null,$2) on conflict(subject_hash) do nothing`, bucket.hash, now); err != nil {
-				return err
-			}
-			var started time.Time
-			var failures int
-			var blockedUntil *time.Time
-			if err := tx.QueryRow(ctx, `select window_started_at,failures,blocked_until from pgbase_meta.user_auth_rate_limits where subject_hash=$1 for update`, bucket.hash).Scan(&started, &failures, &blockedUntil); err != nil {
-				return err
-			}
-			if blockedUntil != nil && blockedUntil.After(now) {
-				return ErrRateLimited
-			}
-			if !started.After(now.Add(-window)) {
-				started, failures = now, 0
-			}
-			failures++
-			charge := failureCharge{hash: bucket.hash, windowStartedAt: started.Truncate(time.Microsecond), previousBlock: blockedUntil}
-			next := blockedUntil
-			if failures >= bucket.limit {
-				until := now.Add(block).Truncate(time.Microsecond)
-				next, charge.blockedUntil = &until, &until
-				reservation.blocked = true
-			}
-			if _, err := tx.Exec(ctx, `update pgbase_meta.user_auth_rate_limits set window_started_at=$2,failures=$3,blocked_until=$4,updated_at=$5 where subject_hash=$1`, bucket.hash, charge.windowStartedAt, failures, next, now); err != nil {
-				return err
-			}
-			reservation.charges = append(reservation.charges, charge)
-		}
-		return nil
-	})
-	if errors.Is(err, ErrRateLimited) {
-		return nil, ErrRateLimited
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reserve user rate limits: %w", err)
-	}
-	return reservation, nil
-}
-
-// fail keeps the charge as a recorded failure. Like recordFailures it returns
-// ErrRateLimited when that failure reached a bucket's limit.
-func (r *failureReservation) fail() error {
-	if r == nil || r.settled {
-		return nil
-	}
-	r.settled = true
-	if r.blocked {
-		return ErrRateLimited
-	}
-	return nil
-}
-
-// refund withdraws the charge of an attempt that did not fail: a success, a
-// step change such as an MFA challenge, or an internal error. It is a no-op
-// after fail or a previous refund, so callers can defer it. A refund that
-// cannot be written leaves the charge counted, which only errs toward the
-// limit.
-func (r *failureReservation) refund(ctx context.Context) {
-	if r == nil || r.settled {
-		return
-	}
-	r.settled = true
-	refundCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	_ = r.service.pool.InTx(refundCtx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		for _, charge := range r.charges {
-			// A window that rolled over since the charge already forgot it.
-			if _, err := tx.Exec(refundCtx, `update pgbase_meta.user_auth_rate_limits set failures=greatest(failures-1,0),blocked_until=case when $3::timestamptz is not null and blocked_until=$3 then $4 else blocked_until end,updated_at=$5 where subject_hash=$1 and window_started_at=$2`, charge.hash, charge.windowStartedAt, charge.blockedUntil, charge.previousBlock, r.now); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (s *Service) ensureNotBlocked(ctx context.Context, hash []byte, now time.Time) error {
-	var blocked bool
-	err := s.pool.QueryRow(ctx, `select coalesce((select blocked_until>$2 from pgbase_meta.user_auth_rate_limits where subject_hash=$1),false)`, hash, now).Scan(&blocked)
-	if err != nil {
-		return fmt.Errorf("read user rate limit: %w", err)
-	}
-	if blocked {
-		return ErrRateLimited
-	}
-	return nil
-}
-func (s *Service) recordFailure(ctx context.Context, hash []byte, limit int, now time.Time, durations ...time.Duration) error {
-	policy := s.currentRatePolicy()
-	window, block := policy.Window, policy.Block
-	if len(durations) == 2 {
-		if durations[0] > 0 {
-			window = durations[0]
-		}
-		if durations[1] > 0 {
-			block = durations[1]
-		}
-	}
-	var blocked bool
-	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		var ok bool
-		if err := tx.QueryRow(ctx, `select pg_try_advisory_xact_lock($1)`, advisoryKey(hash)).Scan(&ok); err != nil {
-			return err
-		}
-		if !ok {
-			return ErrRateLimited
-		}
-		var err error
-		blocked, err = recordFailureInTx(ctx, tx, hash, limit, now, window, block)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("record user rate limit: %w", err)
-	}
-	if blocked {
-		return ErrRateLimited
-	}
-	return nil
-}
-
-func recordFailureInTx(ctx context.Context, tx pgx.Tx, hash []byte, limit int, now time.Time, durations ...time.Duration) (bool, error) {
-	window, block := 15*time.Minute, 15*time.Minute
-	if len(durations) == 2 {
-		if durations[0] > 0 {
-			window = durations[0]
-		}
-		if durations[1] > 0 {
-			block = durations[1]
-		}
-	}
-	var blocked bool
-	err := tx.QueryRow(ctx, `insert into pgbase_meta.user_auth_rate_limits as r(subject_hash,window_started_at,failures,blocked_until,updated_at) values($1,$2,1,null,$2) on conflict(subject_hash) do update set window_started_at=case when r.window_started_at<=$2-make_interval(secs=>$4) then $2 else r.window_started_at end,failures=case when r.window_started_at<=$2-make_interval(secs=>$4) then 1 else r.failures+1 end,blocked_until=case when (case when r.window_started_at<=$2-make_interval(secs=>$4) then 1 else r.failures+1 end)>=$3 then $2+make_interval(secs=>$5) else r.blocked_until end,updated_at=$2 returning coalesce(blocked_until>$2,false)`, hash, now, limit, int64(window.Seconds()), int64(block.Seconds())).Scan(&blocked)
-	return blocked, err
-}
-
-func advisoryKey(hash []byte) int64 { return int64(binary.BigEndian.Uint64(hash[:8])) }
 
 func (s *Service) ready() error {
 	if s == nil || s.pool == nil || s.passwords == nil || len(s.secret) < 32 || s.ttl <= 0 {
@@ -787,6 +511,19 @@ func validateToken(v string) error {
 		return ErrValidation
 	}
 	return nil
+}
+
+// The caller holds a password slot, sometimes across a subsequent hash.
+// Always run the verifier, but never accept a match on the dummy credential.
+func (s *Service) verifyPasswordCandidate(hash, password string, eligible bool) (bool, error) {
+	if !eligible {
+		hash, password = dummyPasswordHash, dummyPassword
+	}
+	err := s.passwords.Verify(hash, password)
+	if err != nil && !isPasswordMismatch(err) {
+		return false, err
+	}
+	return eligible && err == nil, nil
 }
 
 // Passwords intentionally matches adminauth.Passwords so its Argon2id

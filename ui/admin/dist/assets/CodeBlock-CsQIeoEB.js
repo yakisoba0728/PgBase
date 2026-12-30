@@ -1,0 +1,3 @@
+import{H as e}from"./index-THygK6a1.js";import{g as t}from"./react-CpvGfBRR.js";var n=t();function r({text:t,label:r,wrap:i}){return(0,n.jsxs)(`div`,{className:`code-block`,"data-wrap":i?``:void 0,children:[(0,n.jsx)(`pre`,{className:`code-block-pre`,tabIndex:0,role:`region`,"aria-label":r,children:(0,n.jsx)(`code`,{children:(typeof t==`string`?[{text:t}]:t).map((e,t)=>(0,n.jsx)(`span`,{className:`code-line`,"data-danger":e.danger?``:void 0,children:e.text},t))})}),(0,n.jsx)(e,{size:`xs`,className:`code-block-copy`,value:()=>typeof t==`string`?t:t.map(e=>e.text).join(`;
+
+`)})]})}export{r as t};

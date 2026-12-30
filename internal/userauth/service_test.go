@@ -81,3 +81,71 @@ func hmacEqual(a, b []byte) bool {
 	}
 	return x == 0
 }
+
+type candidatePasswords struct {
+	stubPasswords
+	hash, password string
+	err            error
+}
+
+func (p *candidatePasswords) Verify(hash, password string) error {
+	p.hash, p.password = hash, password
+	return p.err
+}
+
+func TestVerifyPasswordCandidate(t *testing.T) {
+	unexpected := errors.New("verifier unavailable")
+	for _, tc := range []struct {
+		name      string
+		eligible  bool
+		verifyErr error
+		wantMatch bool
+		wantErr   error
+	}{
+		{"real match", true, nil, true, nil},
+		{"dummy match", false, nil, false, nil},
+		{"real mismatch", true, ErrInvalidCredentials, false, nil},
+		{"dummy failure", false, unexpected, false, unexpected},
+		{"verifier failure", true, unexpected, false, unexpected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier := &candidatePasswords{err: tc.verifyErr}
+			s := Service{passwords: verifier}
+			matched, err := s.verifyPasswordCandidate("stored", "candidate", tc.eligible)
+			if matched != tc.wantMatch || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("match = %v, err = %v", matched, err)
+			}
+			wantHash, wantPassword := "stored", "candidate"
+			if !tc.eligible {
+				wantHash, wantPassword = dummyPasswordHash, dummyPassword
+			}
+			if verifier.hash != wantHash || verifier.password != wantPassword {
+				t.Fatal("incorrect credential pair sent to verifier")
+			}
+		})
+	}
+}
+
+func TestSignInResultRequiresCommittedTransaction(t *testing.T) {
+	commitFailure := errors.New("commit failed")
+	challenge := &MFARequiredError{ChallengeToken: "challenge"}
+	for _, tc := range []struct {
+		name                    string
+		txErr, authErr, wantErr error
+		wantToken               string
+	}{
+		{"successful sign-in", nil, nil, nil, "issued"},
+		{"uncommitted session", commitFailure, nil, commitFailure, ""},
+		{"committed challenge", nil, challenge, challenge, ""},
+		{"uncommitted challenge", commitFailure, challenge, commitFailure, ""},
+		{"committed refusal", nil, ErrInvalidCredentials, ErrInvalidCredentials, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := signInResult{session: Session{RawToken: "issued"}, authErr: tc.authErr}
+			got, err := result.resolve(tc.txErr)
+			if !errors.Is(err, tc.wantErr) || got.RawToken != tc.wantToken {
+				t.Fatalf("unexpected sign-in result, issued = %v, err = %v", got.RawToken != "", err)
+			}
+		})
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/yakisoba0728/PgBase/internal/database"
 	"github.com/yakisoba0728/PgBase/internal/schema"
@@ -43,13 +44,44 @@ func TestFailedConstructionReleasesOwnedDatabaseResources(t *testing.T) {
 			if err := acquired.Ping(ctx); err == nil {
 				t.Fatal("failed construction retained its pool")
 			}
-			gate, err := database.TryBackupGate(ctx, url, true, false)
-			if err != nil {
-				t.Fatalf("failed construction retained a writer gate or pooled connection: %v", err)
-			}
-			if err := gate.Close(ctx); err != nil {
+			assertDatabaseReleased(t, url)
+		})
+	}
+}
+
+func TestRunManagedReleasesDatabaseAfterStartupVeto(t *testing.T) {
+	for _, kind := range []string{HookAppBoot, HookAppServe} {
+		t.Run(kind, func(t *testing.T) {
+			veto := errors.New("startup veto")
+			hooks := &HookRegistry{}
+			if _, err := hooks.On(kind, Hook{Before: func(context.Context, *HookEvent) error {
+				return veto
+			}}); err != nil {
 				t.Fatal(err)
 			}
+			url := testutil.NewDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			err := RunManaged(ctx, Options{
+				DatabaseURL: url, TokenSecret: make([]byte, 32), AutoMigrate: true,
+				HTTPAddress: "127.0.0.1:0", Hooks: hooks,
+			})
+			if !errors.Is(err, veto) {
+				t.Fatalf("RunManaged() = %v, want startup veto", err)
+			}
+			assertDatabaseReleased(t, url)
 		})
+	}
+}
+
+func assertDatabaseReleased(t *testing.T, url string) {
+	t.Helper()
+	testutil.WaitForDatabaseSessionsToClose(t, url)
+	gate, err := database.TryBackupGate(t.Context(), url, true, false)
+	if err != nil {
+		t.Fatalf("offline backup is still blocked by a writer: %v", err)
+	}
+	if err := gate.Close(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

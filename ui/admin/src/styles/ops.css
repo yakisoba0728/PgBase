@@ -164,7 +164,7 @@
    sideways: time and status keep their width, and the request takes the rest, its route wrapping under the method
    (a zero-width cell would otherwise leave only an ellipsis). */
 @media (max-width: 599px) {
-  .grid.ops-grid {
+  .pg-table.ops-grid {
     width: 100%;
   }
 
@@ -214,7 +214,7 @@
 
 /* The last run's result ends in an ellipsis (the full text is its tooltip and in the pane) rather than widening the
    row; the cell itself is capped too, so the list never scrolls sideways for it. */
-.grid td.ops-jobs-last {
+.pg-table td.ops-jobs-last {
   max-width: 280px;
 }
 
@@ -235,7 +235,7 @@
   }
 
   /* The name takes the width left over and ends in an ellipsis; the last run's result goes under its time. */
-  .grid td.ops-jobs-name {
+  .pg-table td.ops-jobs-name {
     width: 100%;
     max-width: 0;
     min-width: 120px;

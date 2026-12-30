@@ -42,21 +42,20 @@ func (r *LocalRepository) publish(ctx context.Context, entry Entry, source io.Re
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
-	temporary, err := os.CreateTemp(r.directory, ".archive-")
-	if err != nil {
-		return false, err
-	}
-	name := temporary.Name()
-	defer func() { _ = os.Remove(name) }()
-	_, copyErr := io.Copy(temporary, contextReader{ctx: ctx, reader: source})
-	err = errors.Join(copyErr, temporary.Sync(), temporary.Close(), ctx.Err())
-	if err != nil {
-		return false, err
-	}
-	// Publish the archive before its receipt without requiring Windows volumes
-	// to support hard links or replacing another writer's archive.
-	err = durablefile.PublishExclusive(name, r.archive(entry.ID))
-	return !archiveLinkRejected(err), r.finishArchive(ctx, entry, name, err)
+	err = durablefile.WithSyncedTemp(r.directory, ".archive-", func(file *os.File) error {
+		_, err := io.Copy(file, durablefile.ContextReader(ctx, source))
+		return err
+	}, func(name string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Keep the temporary name until finishArchive has checked an ambiguous
+		// publication. A receipt must only describe this writer's archive.
+		publishErr := durablefile.PublishExclusive(name, r.archive(entry.ID))
+		attempted = !archiveLinkRejected(publishErr)
+		return r.finishArchive(ctx, entry, name, publishErr)
+	}, nil)
+	return attempted, err
 }
 
 // Only a direct rejection of the link itself rules out publication. A sync

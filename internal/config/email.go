@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/yakisoba0728/PgBase/pgbase"
 )
@@ -23,13 +24,9 @@ func loadEmail(lookup func(string) (string, bool), opts *pgbase.Options) error {
 		name   string
 		target *bool
 	}{{"IMPLICIT_TLS", &opts.SMTP.ImplicitTLS}, {"ALLOW_INSECURE", &opts.SMTP.AllowInsecure}} {
-		if raw, ok := value(lookup, "PGBASE_SMTP_"+item.name); ok && raw != "" {
-			parsed, err := strconv.ParseBool(raw)
-			if err != nil {
-				return fmt.Errorf("PGBASE_SMTP_%s: invalid boolean", item.name)
-			}
-			*item.target = parsed
+		if err := parseSetting(lookup, "PGBASE_SMTP_"+item.name, item.target, strconv.ParseBool); err != nil {
+			return fmt.Errorf("PGBASE_SMTP_%s: invalid boolean", item.name)
 		}
 	}
-	return parseDuration(lookup, "PGBASE_SMTP_TIMEOUT", &opts.SMTP.Timeout)
+	return parseSetting(lookup, "PGBASE_SMTP_TIMEOUT", &opts.SMTP.Timeout, time.ParseDuration)
 }

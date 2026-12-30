@@ -41,25 +41,19 @@ final class Records {
       requestKey: query.requestKey,
       autoCancel: query.autoCancel,
     );
-    if (result is! JsonObject || result['items'] is! JsonArray)
-      throw const PgBaseProtocolError('invalid_record_page');
-    final items = result['items']! as JsonArray;
-    if (items.values.any((item) => item is! JsonObject))
-      throw const PgBaseProtocolError('invalid_record_page');
-    final totalItems = result['totalItems'];
-    final totalCapped = result['totalCapped'];
-    if ((totalItems != null && totalItems is! JsonNumber) ||
-        (totalCapped != null && totalCapped is! JsonBool))
-      throw const PgBaseProtocolError('invalid_record_page');
-    final count = totalItems == null
-        ? null
-        : int.tryParse((totalItems as JsonNumber).source);
-    if (totalItems != null && count == null)
-      throw const PgBaseProtocolError('invalid_record_page');
+    const invalid = 'invalid_record_page';
+    final (root, items) = _pageItems(result, invalid);
+    final next = root['nextCursor'];
+    final totalItems = root['totalItems'];
+    final totalCapped = root['totalCapped'];
+    if ((next != null && next is! JsonString) ||
+        (totalCapped != null && totalCapped is! JsonBool)) {
+      throw const PgBaseProtocolError(invalid);
+    }
     return RecordPage(
-      items: items.values.cast<JsonObject>(),
-      nextCursor: (result['nextCursor'] as JsonString?)?.value,
-      totalItems: count,
+      items: items,
+      nextCursor: (next as JsonString?)?.value,
+      totalItems: totalItems == null ? null : _pageInteger(totalItems, invalid),
       totalCapped: (totalCapped as JsonBool?)?.value ?? false,
     );
   }
@@ -80,34 +74,14 @@ final class Records {
       requestKey: options.requestKey,
       autoCancel: options.autoCancel,
     );
-    if (result is! JsonObject || result['items'] is! JsonArray) {
-      throw const PgBaseProtocolError('invalid_pocketbase_record_page');
-    }
-    final items = result['items']! as JsonArray;
-    final resultPage = result['page'];
-    final resultPerPage = result['perPage'];
-    final totalItems = result['totalItems'];
-    final totalPages = result['totalPages'];
-    if (items.values.any((item) => item is! JsonObject) ||
-        resultPage is! JsonNumber ||
-        resultPerPage is! JsonNumber ||
-        totalItems is! JsonNumber ||
-        totalPages is! JsonNumber) {
-      throw const PgBaseProtocolError('invalid_pocketbase_record_page');
-    }
-    int integer(JsonNumber value) {
-      final parsed = int.tryParse(value.source);
-      if (parsed == null)
-        throw const PgBaseProtocolError('invalid_pocketbase_record_page');
-      return parsed;
-    }
-
+    const invalid = 'invalid_pocketbase_record_page';
+    final (root, items) = _pageItems(result, invalid);
     return PocketBaseRecordPage(
-      page: integer(resultPage),
-      perPage: integer(resultPerPage),
-      totalItems: integer(totalItems),
-      totalPages: integer(totalPages),
-      items: items.values.cast<JsonObject>(),
+      page: _pageInteger(root['page'], invalid),
+      perPage: _pageInteger(root['perPage'], invalid),
+      totalItems: _pageInteger(root['totalItems'], invalid),
+      totalPages: _pageInteger(root['totalPages'], invalid),
+      items: items,
     );
   }
 
@@ -280,6 +254,22 @@ final class Records {
         );
 
   String _path(String id) => '$_base/${Uri.encodeComponent(id)}';
+}
+
+// Validate the complete page before yielding any record to a caller.
+(JsonObject, List<JsonObject>) _pageItems(JsonValue value, String invalid) {
+  if (value is! JsonObject) throw PgBaseProtocolError(invalid);
+  final items = value['items'];
+  if (items is! JsonArray || items.values.any((item) => item is! JsonObject)) {
+    throw PgBaseProtocolError(invalid);
+  }
+  return (value, items.values.cast<JsonObject>());
+}
+
+int _pageInteger(JsonValue? value, String invalid) {
+  final parsed = value is JsonNumber ? int.tryParse(value.source) : null;
+  if (parsed == null) throw PgBaseProtocolError(invalid);
+  return parsed;
 }
 
 final class BatchOperation {

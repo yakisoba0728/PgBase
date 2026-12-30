@@ -5,7 +5,6 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/yakisoba0728/PgBase/internal/database"
 )
 
 // ActiveWriterFleet reports the unexpired record-writer leases in the exact
@@ -22,23 +21,15 @@ func (s *Service) ActiveWriterFleet(ctx context.Context) ([]FleetMember, error) 
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	var members []FleetMember
-	err := database.Retry(ctx, func() error {
-		return s.pool.InTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-			now, err := databaseTime(ctx, tx)
-			if err != nil {
-				return err
-			}
-			members, err = activeWriterFleet(ctx, tx, now)
-			if errors.Is(err, ErrWriterFleetTooOld) {
-				members = nil
-				return nil
-			}
-			return err
-		})
-	}, nil)
-	if err != nil {
-		return nil, err
-	}
-	return members, nil
+	return runCommitted(ctx, s.pool.InTx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) ([]FleetMember, error) {
+		now, err := databaseTime(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		members, err := activeWriterFleet(ctx, tx, now)
+		if errors.Is(err, ErrWriterFleetTooOld) {
+			return nil, nil
+		}
+		return members, err
+	})
 }

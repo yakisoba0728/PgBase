@@ -8,8 +8,15 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxPatternBytes       = 1024
+	maxGeneratedTextBytes = 2048
+	maxDecimalBytes       = 1000
 )
 
 type Options struct {
@@ -22,32 +29,31 @@ type Options struct {
 }
 
 func ValidateDefinition(kind string, o Options) error {
-	text := kind == "text"
-	jsonb := kind == "jsonb"
-	isNumeric := kind == "integer" || kind == "bigint" || kind == "numeric"
-	if (o.MinLength != nil || o.MaxLength != nil || o.Pattern != "" || o.Format != "" || len(o.AllowedDomains) > 0 || len(o.DeniedDomains) > 0 || o.AutogeneratePattern != "") && !text {
+	hasDomains := len(o.AllowedDomains) > 0 || len(o.DeniedDomains) > 0
+	hasTextOptions := o.MinLength != nil || o.MaxLength != nil || o.Pattern != "" ||
+		o.Format != "" || hasDomains || o.AutogeneratePattern != ""
+	hasSelectionBounds := o.MinSelect != nil || o.MaxSelect != nil
+	numericKind := kind == "integer" || kind == "bigint" || kind == "numeric"
+
+	// Preserve the first diagnostic for definitions with multiple errors.
+	switch {
+	case hasTextOptions && kind != "text":
 		return fmt.Errorf("text options require text type")
-	}
-	if len(o.AllowedValues) > 0 && !text && !jsonb {
+	case len(o.AllowedValues) > 0 && kind != "text" && kind != "jsonb":
 		return fmt.Errorf("allowed values require text or jsonb")
-	}
-	if (o.MinSelect != nil || o.MaxSelect != nil) && !jsonb {
+	case hasSelectionBounds && kind != "jsonb":
 		return fmt.Errorf("selection bounds require jsonb")
-	}
-	if jsonb && len(o.AllowedValues) == 0 && (o.MinSelect != nil || o.MaxSelect != nil) {
+	case hasSelectionBounds && len(o.AllowedValues) == 0:
 		return fmt.Errorf("selection bounds require allowed values")
-	}
-	if o.MinSelect != nil && *o.MinSelect < 0 || o.MaxSelect != nil && *o.MaxSelect < 0 || o.MinSelect != nil && o.MaxSelect != nil && *o.MinSelect > *o.MaxSelect {
+	case !validSizeBounds(o.MinSelect, o.MaxSelect):
 		return fmt.Errorf("invalid selection bounds")
-	}
-	if (o.Min != nil || o.Max != nil) && !isNumeric {
+	case (o.Min != nil || o.Max != nil) && !numericKind:
 		return fmt.Errorf("bounds require numeric type")
-	}
-	if o.MinLength != nil && *o.MinLength < 0 || o.MaxLength != nil && *o.MaxLength < 0 || o.MinLength != nil && o.MaxLength != nil && *o.MinLength > *o.MaxLength {
+	case !validSizeBounds(o.MinLength, o.MaxLength):
 		return fmt.Errorf("invalid length bounds")
 	}
 	if o.Pattern != "" {
-		if len(o.Pattern) > 1024 {
+		if len(o.Pattern) > maxPatternBytes {
 			return fmt.Errorf("pattern too long")
 		}
 		if _, err := regexp.Compile(o.Pattern); err != nil {
@@ -57,7 +63,7 @@ func ValidateDefinition(kind string, o Options) error {
 	if o.Format != "" && o.Format != "email" && o.Format != "url" {
 		return fmt.Errorf("invalid format")
 	}
-	if (len(o.AllowedDomains) > 0 || len(o.DeniedDomains) > 0) && o.Format != "email" && o.Format != "url" {
+	if hasDomains && o.Format == "" {
 		return fmt.Errorf("domains require format")
 	}
 	if _, err := NormalizeDomains(o.AllowedDomains); err != nil {
@@ -69,40 +75,48 @@ func ValidateDefinition(kind string, o Options) error {
 	if len(o.AllowedValues) > 1000 {
 		return fmt.Errorf("too many allowed values")
 	}
-	if duplicate(o.AllowedValues) {
+	if len(o.AllowedValues) > 1 && len(selectionSet(o.AllowedValues)) != len(o.AllowedValues) {
 		return fmt.Errorf("duplicate values")
 	}
 	if o.AutogeneratePattern != "" {
-		if err := ValidateRandomPattern(o.AutogeneratePattern, 2048); err != nil {
+		if err := ValidateRandomPattern(o.AutogeneratePattern, maxGeneratedTextBytes); err != nil {
 			return fmt.Errorf("invalid autogenerate pattern: %w", err)
 		}
 	}
-	if o.Min != nil {
-		if _, err := numeric(*o.Min); err != nil {
-			return err
-		}
+	low, err := parseOptionalDecimal(o.Min)
+	if err != nil {
+		return err
 	}
-	if o.Max != nil {
-		if _, err := numeric(*o.Max); err != nil {
-			return err
-		}
+	high, err := parseOptionalDecimal(o.Max)
+	if err != nil {
+		return err
 	}
-	if o.Min != nil && o.Max != nil {
-		a, _ := numeric(*o.Min)
-		b, _ := numeric(*o.Max)
-		if a.Cmp(b) > 0 {
-			return fmt.Errorf("invalid numeric bounds")
-		}
+	if low != nil && high != nil && low.Cmp(high) > 0 {
+		return fmt.Errorf("invalid numeric bounds")
 	}
 	return nil
 }
 
-func ValidateText(value string, o Options) string {
-	if o.MinLength != nil && len([]rune(value)) < *o.MinLength {
-		return "min_length"
+func validSizeBounds(low, high *int) bool {
+	return (low == nil || *low >= 0) && (high == nil || *high >= 0) &&
+		(low == nil || high == nil || *low <= *high)
+}
+
+func sizeViolation(size int, low, high *int, below, above string) string {
+	if low != nil && size < *low {
+		return below
 	}
-	if o.MaxLength != nil && len([]rune(value)) > *o.MaxLength {
-		return "max_length"
+	if high != nil && size > *high {
+		return above
+	}
+	return ""
+}
+
+func ValidateText(value string, o Options) string {
+	if o.MinLength != nil || o.MaxLength != nil {
+		if code := sizeViolation(utf8.RuneCountInString(value), o.MinLength, o.MaxLength, "min_length", "max_length"); code != "" {
+			return code
+		}
 	}
 	if o.Pattern != "" {
 		pattern, err := regexp.Compile(o.Pattern)
@@ -110,111 +124,124 @@ func ValidateText(value string, o Options) string {
 			return "pattern"
 		}
 	}
-	if len(o.AllowedValues) > 0 && !contains(o.AllowedValues, value) {
+	if len(o.AllowedValues) > 0 && !slices.Contains(o.AllowedValues, value) {
 		return "allowed_value"
 	}
 	var host string
 	switch o.Format {
 	case "email":
-		a, e := mail.ParseAddress(value)
-		if e != nil || a.Address != value || strings.Count(value, "@") != 1 {
+		address, err := mail.ParseAddress(value)
+		_, domain, found := strings.Cut(value, "@")
+		if err != nil || address.Address != value || !found || strings.Contains(domain, "@") {
 			return "email"
 		}
-		host = value[strings.LastIndexByte(value, '@')+1:]
+		host = domain
 	case "url":
-		u, e := url.ParseRequestURI(value)
-		if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		u, err := url.ParseRequestURI(value)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return "url"
 		}
 		host = u.Hostname()
+		if host == "" {
+			return "url"
+		}
 	}
-	if len(o.DeniedDomains) > 0 && domainMatches(host, o.DeniedDomains) {
-		return "domain"
-	}
-	if len(o.AllowedDomains) > 0 && !domainMatches(host, o.AllowedDomains) {
-		return "domain"
+	if len(o.AllowedDomains) > 0 || len(o.DeniedDomains) > 0 {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if domainMatches(host, o.DeniedDomains) || len(o.AllowedDomains) > 0 && !domainMatches(host, o.AllowedDomains) {
+			return "domain"
+		}
 	}
 	return ""
 }
 
 func ValidateSelection(values []string, o Options) string {
-	if o.MinSelect != nil && len(values) < *o.MinSelect {
-		return "min_select"
+	if code := sizeViolation(len(values), o.MinSelect, o.MaxSelect, "min_select", "max_select"); code != "" {
+		return code
 	}
-	if o.MaxSelect != nil && len(values) > *o.MaxSelect {
-		return "max_select"
-	}
-	seen := map[string]bool{}
-	for _, value := range values {
-		if seen[value] {
-			return "duplicate_value"
-		}
-		seen[value] = true
-		if !contains(o.AllowedValues, value) {
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		if !slices.Contains(o.AllowedValues, values[0]) {
 			return "allowed_value"
 		}
+		return ""
+	}
+
+	// Use one lookup per choice. Check in input order so a disallowed value
+	// and a duplicate still report whichever violation occurred first.
+	selected := selectionSet(o.AllowedValues)
+	for _, value := range values {
+		seen, allowed := selected[value]
+		if !allowed {
+			return "allowed_value"
+		}
+		if seen {
+			return "duplicate_value"
+		}
+		selected[value] = true
 	}
 	return ""
 }
 
+func selectionSet(allowed []string) map[string]bool {
+	selected := make(map[string]bool, len(allowed))
+	for _, value := range allowed {
+		selected[value] = false
+	}
+	return selected
+}
+
 func ValidateNumeric(value string, o Options) string {
-	v, err := numeric(value)
+	// The lexical check is sufficient for unconstrained fields. Only build
+	// exact rationals when a comparison is needed.
+	if o.Min == nil && o.Max == nil {
+		if !validDecimal(value) {
+			return "invalid"
+		}
+		return ""
+	}
+	number, err := parseOptionalDecimal(&value)
 	if err != nil {
 		return "invalid"
 	}
-	if o.Min != nil {
-		min, err := numeric(*o.Min)
-		if err != nil {
-			return "invalid"
-		}
-		if v.Cmp(min) < 0 {
-			return "min"
-		}
+	low, err := parseOptionalDecimal(o.Min)
+	if err != nil {
+		return "invalid"
 	}
-	if o.Max != nil {
-		max, err := numeric(*o.Max)
-		if err != nil {
-			return "invalid"
-		}
-		if v.Cmp(max) > 0 {
-			return "max"
-		}
+	if low != nil && number.Cmp(low) < 0 {
+		return "min"
+	}
+	high, err := parseOptionalDecimal(o.Max)
+	if err != nil {
+		return "invalid"
+	}
+	if high != nil && number.Cmp(high) > 0 {
+		return "max"
 	}
 	return ""
 }
 
 var decimal = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`)
 
-func numeric(s string) (*big.Rat, error) {
-	if len(s) > 1000 || !decimal.MatchString(s) {
-		return nil, fmt.Errorf("invalid numeric bound")
-	}
-	n, ok := new(big.Rat).SetString(s)
-	if !ok {
-		return nil, fmt.Errorf("invalid numeric bound")
-	}
-	return n, nil
+func validDecimal(value string) bool {
+	return len(value) <= maxDecimalBytes && decimal.MatchString(value)
 }
-func contains(v []string, s string) bool {
-	for _, x := range v {
-		if x == s {
-			return true
+
+func parseOptionalDecimal(value *string) (*big.Rat, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if validDecimal(*value) {
+		if number, ok := new(big.Rat).SetString(*value); ok {
+			return number, nil
 		}
 	}
-	return false
+	return nil, fmt.Errorf("invalid numeric bound")
 }
-func duplicate(v []string) bool {
-	m := map[string]bool{}
-	for _, x := range v {
-		if m[x] {
-			return true
-		}
-		m[x] = true
-	}
-	return false
-}
+
 func domainMatches(host string, domains []string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	for _, d := range domains {
 		d = strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))
 		if host == d || strings.HasSuffix(host, "."+d) {
@@ -247,7 +274,7 @@ func NormalizeDomains(values []string) ([]string, error) {
 		seen[value] = struct{}{}
 		result = append(result, value)
 	}
-	sort.Strings(result)
+	slices.Sort(result)
 	return result, nil
 }
 
@@ -272,13 +299,10 @@ func validDomain(value string) bool {
 // SplitFilterModifier separates the one adopted query modifier from a logical
 // field path. Unknown or repeated modifiers are rejected by the parser.
 func SplitFilterModifier(value string) (string, string, bool) {
-	if !strings.Contains(value, ":") {
+	name, modifier, found := strings.Cut(value, ":")
+	if !found {
 		return value, "", true
 	}
-	if strings.Count(value, ":") != 1 {
-		return "", "", false
-	}
-	name, modifier, _ := strings.Cut(value, ":")
 	switch modifier {
 	case "lower", "length", "each", "isset", "changed":
 		return name, modifier, name != ""

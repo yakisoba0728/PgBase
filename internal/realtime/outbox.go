@@ -12,19 +12,10 @@ import (
 var errLeaseLost = errors.New("outbox lease lost")
 
 const (
-	deliveryLock         int64 = 704712092
-	retentionBatchSize         = 1000
-	retentionPassTimeout       = time.Second
+	deliveryLock int64 = 704712092
 	// maximumImmediatePasses bounds how many full batches run back to back
 	// before the worker waits for its next poll.
 	maximumImmediatePasses = 20
-	// ReplayRetention is how long delivered events stay replayable by cursor.
-	ReplayRetention = 24 * time.Hour
-	// DefaultOutboxRetention is how long a delivered record_outbox row is kept
-	// when no retention is configured. It is never shorter than the replay
-	// window, because replay and deleted-ID resolution read these rows.
-	DefaultOutboxRetention = 7 * 24 * time.Hour
-	outboxPruneTimeout     = 2 * time.Second
 )
 
 // Both discovery and predecessor ordering are bounded by the pending delivery
@@ -133,19 +124,25 @@ func (s *Service) deliver(ctx context.Context) (int, error) {
 	}
 	var result error
 	for _, item := range claims {
-		if err := s.publish(ctx, item); err != nil && !errors.Is(err, errLeaseLost) {
-			if ctx.Err() != nil {
-				return len(claims), ctx.Err()
-			}
-			_, retryErr := s.pool.Exec(ctx, `UPDATE pgbase_meta.outbox_delivery SET
+		err := s.publish(ctx, item)
+		if err == nil || errors.Is(err, errLeaseLost) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return len(claims), ctx.Err()
+		}
+		result = errors.Join(result, err, s.deferClaim(ctx, item))
+	}
+	return len(claims), result
+}
+
+func (s *Service) deferClaim(ctx context.Context, item claim) error {
+	_, err := s.pool.Exec(ctx, `UPDATE pgbase_meta.outbox_delivery SET
     lease_token=NULL, lease_until=NULL,
     available_at=clock_timestamp()+make_interval(secs=>LEAST(300,power(2,LEAST(attempts,8))::integer)),
     dead_at=CASE WHEN attempts>=10 THEN clock_timestamp() ELSE NULL END
     WHERE event_id=$1 AND lease_token=$2 AND delivered_at IS NULL`, item.id, item.token)
-			result = errors.Join(result, err, retryErr)
-		}
-	}
-	return len(claims), result
+	return err
 }
 
 // claimTxOptions skips the WAL flush for a lease. Nothing leaves the database
@@ -175,6 +172,17 @@ func (s *Service) claim(ctx context.Context) ([]claim, error) {
 	return result, err
 }
 
+// Serialize publication and retention through commit so cursor order and
+// the replay floor always describe the same set of durable events.
+func (s *Service) withDeliveryLock(ctx context.Context, fn func(pgx.Tx) error) error {
+	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
 // publishBatch holds the same sequence lock through one durable commit for
 // a claim pass. A claim contains at most one version of any record.
 func (s *Service) publishBatch(ctx context.Context, claims []claim) error {
@@ -182,10 +190,7 @@ func (s *Service) publishBatch(ctx context.Context, claims []claim) error {
 	for i, item := range claims {
 		ids[i] = item.id
 	}
-	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
-			return err
-		}
+	return s.withDeliveryLock(ctx, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `WITH leased AS MATERIALIZED (
 		 SELECT d.event_id, claimed.position
 		 FROM unnest($1::uuid[]) WITH ORDINALITY AS claimed(event_id,position)
@@ -205,10 +210,7 @@ func (s *Service) publishBatch(ctx context.Context, claims []claim) error {
 }
 
 func (s *Service) publish(ctx context.Context, item claim) error {
-	return s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
-			return err
-		}
+	return s.withDeliveryLock(ctx, func(tx pgx.Tx) error {
 		var valid bool
 		err := tx.QueryRow(ctx, `SELECT lease_token=$2 AND lease_until>clock_timestamp() AND delivered_at IS NULL
    FROM pgbase_meta.outbox_delivery WHERE event_id=$1 FOR UPDATE`, item.id, item.token).Scan(&valid)
@@ -227,103 +229,4 @@ func (s *Service) publish(ctx context.Context, item claim) error {
 		_, err = tx.Exec(ctx, `UPDATE pgbase_meta.outbox_delivery SET delivered_at=clock_timestamp(),lease_token=NULL,lease_until=NULL WHERE event_id=$1`, item.id)
 		return err
 	})
-}
-
-// Prune removes a bounded committed prefix older than the retention window.
-func (s *Service) Prune(ctx context.Context, retention time.Duration) error {
-	_, err := s.pruneBatch(ctx, retention)
-	return err
-}
-
-func (s *Service) pruneBatch(ctx context.Context, retention time.Duration) (int64, error) {
-	if retention < time.Hour {
-		return 0, ErrCursorInvalid
-	}
-	ctx, cancel := context.WithTimeout(ctx, retentionPassTimeout)
-	defer cancel()
-	var count int64
-	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
-			return err
-		}
-		// Inspect only the leading bounded sequence window, even when every
-		// retained event is fresh. A clock correction can make timestamps
-		// non-monotonic; stop at the first unexpired sequence so the global
-		// replay floor never crosses a retained event.
-		return tx.QueryRow(ctx, `WITH candidates AS MATERIALIZED (
-   SELECT sequence,delivered_at>=statement_timestamp()-make_interval(secs=>$1) AS keep
-   FROM pgbase_meta.realtime_events ORDER BY sequence LIMIT $2
-  ), boundary AS (SELECT min(sequence) FILTER (WHERE keep) AS first_retained FROM candidates),
-  deleted AS (
-   DELETE FROM pgbase_meta.realtime_events events USING candidates,boundary
-   WHERE events.sequence=candidates.sequence AND NOT candidates.keep
-   AND (boundary.first_retained IS NULL OR candidates.sequence<boundary.first_retained)
-   RETURNING events.sequence
-  ) UPDATE pgbase_meta.realtime_retention
-  SET floor_sequence=GREATEST(floor_sequence,COALESCE((SELECT max(sequence) FROM deleted),0))
-  WHERE singleton RETURNING (SELECT count(*) FROM deleted)`, retention.Seconds(), retentionBatchSize).Scan(&count)
-	})
-	return count, err
-}
-
-// SetOutboxRetention sets how long a delivered record_outbox row is kept after
-// delivery. It must be at least the replay window: replay joins retained
-// events to their outbox rows, and a deleted text ID is resolved from them.
-// Call it before Run.
-func (s *Service) SetOutboxRetention(retention time.Duration) error {
-	if retention == 0 {
-		retention = DefaultOutboxRetention
-	}
-	if retention < ReplayRetention {
-		return ErrInvalidRetention
-	}
-	s.outboxRetention = retention
-	return nil
-}
-
-// OutboxRetention reports the configured delivered-outbox retention.
-func (s *Service) OutboxRetention() time.Duration {
-	if s.outboxRetention <= 0 {
-		return DefaultOutboxRetention
-	}
-	return s.outboxRetention
-}
-
-// PruneOutbox removes one bounded batch of delivered outbox rows older than
-// the outbox retention and reports how many it removed.
-func (s *Service) PruneOutbox(ctx context.Context) (int64, error) {
-	return s.pruneOutboxBatch(ctx)
-}
-
-// pruneOutboxBatch deletes the oldest delivered outbox rows that have left the
-// replay window. It takes the delivery lock, so no publication can insert a
-// realtime event for a row while it is deleted. Pending and dead deliveries
-// have no delivered_at and are never candidates; rows still referenced by a
-// retained realtime event are skipped until realtime retention removes that
-// event. Delivery markers are removed with their rows by cascade. Audit events
-// are append-only and are kept.
-func (s *Service) pruneOutboxBatch(ctx context.Context) (int64, error) {
-	retention := s.OutboxRetention()
-	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, outboxPruneTimeout)
-	defer cancel()
-	var count int64
-	err := s.pool.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, deliveryLock); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `WITH candidates AS MATERIALIZED (
-   SELECT d.event_id FROM pgbase_meta.outbox_delivery d
-   WHERE d.delivered_at IS NOT NULL AND d.delivered_at<statement_timestamp()-make_interval(secs=>$1)
-   AND NOT EXISTS (SELECT 1 FROM pgbase_meta.realtime_events e WHERE e.event_id=d.event_id)
-   ORDER BY d.delivered_at,d.event_id LIMIT $2
-  ) DELETE FROM pgbase_meta.record_outbox o USING candidates c WHERE o.event_id=c.event_id`, retention.Seconds(), retentionBatchSize)
-		if err != nil {
-			return err
-		}
-		count = tag.RowsAffected()
-		return nil
-	})
-	s.recordOutboxPrune(ctx, count, err, time.Since(started))
-	return count, err
 }

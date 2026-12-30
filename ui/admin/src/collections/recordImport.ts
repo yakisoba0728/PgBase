@@ -100,8 +100,9 @@ export function valueFits(field: CollectionField, value: unknown, mode?: Collect
   if (value === null) {
     if (field.type === "relation") return field.relation?.cardinality === "single" && field.relation.minSelect === 0;
     if (field.type === "editor" || field.type === "geoPoint") return false;
-    // A plain JSONB null is a stored JSON value in PostgreSQL validation mode.
-    if (field.type === "jsonb") return !field.options?.allowedValues?.length && !(mode === "pocketbase" && field.required);
+    // Plain JSONB stores JSON null in PostgreSQL mode. For an optional
+    // multi-select, null explicitly clears the selection on both POST and PUT.
+    if (field.type === "jsonb") return !field.required || (!field.options?.allowedValues?.length && mode !== "pocketbase");
     return !field.required;
   }
   switch (field.type) {

@@ -76,7 +76,7 @@ func TestManagedUploadUsesClientFilename(t *testing.T) {
 				request.Header.Set("Content-Type", writer.FormDataContentType())
 				files := &uploadFilenameFiles{}
 				if mode == "batch" {
-					_, _, err := (recordEndpoints{files: files}).decodeBatch(request, identity.Subject{Kind: identity.Administrator, ID: admin.ID})
+					_, err := (recordEndpoints{files: files}).decodeBatch(request, identity.Subject{Kind: identity.Administrator, ID: admin.ID}, namedStagedFiles{})
 					if (err != nil) != (test.want == "") {
 						t.Fatalf("decodeBatch error=%v", err)
 					}

@@ -1,3 +1,4 @@
+import { collectionURL } from "../app/collectionRoutes";
 import type { KeyboardEvent } from "react";
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -128,8 +129,8 @@ function Reference({ editor }: { editor: RulesEditor }) {
       <h3>{title}</h3>
       <div className="rules-tokens">
         {items.map((item) => (
-          <button key={item} type="button" className="chip mono rules-token" onMouseDown={(event) => event.preventDefault()} onClick={() => editor.insert(item)}>
-            {item}
+          <button key={item} type="button" className="badge mono rules-token" onMouseDown={(event) => event.preventDefault()} onClick={() => editor.insert(item)}>
+            <span className="badge-label">{item}</span>
           </button>
         ))}
       </div>
@@ -160,7 +161,7 @@ export function RulesView({ collection, basePath }: { collection: Collection; ba
         {() => (
           <div className="page-form">
             <div className="toolbar">
-              {source ? <p>{t("rules.inherited")} <Link to={`/collections/${encodeURIComponent(source)}/rules`}>{source}</Link></p> : <SaveBar dirty={editor.dirty} busy={editor.save.isPending || editor.review.isPending} saveDisabled={!editor.dirty || editor.needsReview} onDiscard={editor.discard} onSave={() => editor.save.mutate()} />}
+              {source ? <p>{t("rules.inherited")} <Link to={collectionURL(source, "rules")}>{source}</Link></p> : <SaveBar dirty={editor.dirty} busy={editor.save.isPending || editor.review.isPending} saveDisabled={!editor.dirty || editor.needsReview} onDiscard={editor.discard} onSave={() => editor.save.mutate()} />}
             </div>
             <fieldset className="page-content rules-layout" disabled={Boolean(source) || editor.save.isPending}>
               <div className="rules-main">

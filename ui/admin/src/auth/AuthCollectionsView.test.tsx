@@ -14,7 +14,15 @@ it("leaves the current tab alone on a Cmd/Ctrl+click of a collection link", asyn
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter([{ path: "*", element: <AuthCollectionsIndex /> }], { initialEntries: ["/auth/collections"] });
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
-  fireEvent.click(await screen.findByRole("link", { name: "members" }), { metaKey: true });
+  const link = await screen.findByRole("link", { name: "members" });
+  // Observe the browser's default action after React Router, then keep jsdom on this document.
+  let browserHandlesClick = false;
+  window.addEventListener("click", (event) => {
+    browserHandlesClick = !event.defaultPrevented;
+    event.preventDefault();
+  }, { once: true });
+  fireEvent.click(link, { metaKey: true });
+  expect(browserHandlesClick).toBe(true);
   expect(router.state.location.pathname).toBe("/auth/collections");
 });
 

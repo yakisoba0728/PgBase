@@ -547,11 +547,11 @@ func realmField(catalog Catalog, owner Collection, field Field) FieldInput {
 		if field.Relation.TargetCollectionID != owner.ID {
 			// An unknown target stays empty, which the realm's validation refuses.
 			target = ""
-			if collection, ok := collectionByID(catalog, field.Relation.TargetCollectionID); ok {
+			if collection, ok := catalog.CollectionByID(field.Relation.TargetCollectionID); ok {
 				target = collection.Name
 			}
 		}
-		value.Relation = &RelationInput{TargetCollection: target, Cardinality: field.Relation.Cardinality, MinSelect: intPointer(field.Relation.MinSelect), MaxSelect: intPointer(field.Relation.MaxSelect), OnDelete: field.Relation.OnDelete}
+		value.Relation = relationInput(field.Relation, target)
 	}
 	return value
 }

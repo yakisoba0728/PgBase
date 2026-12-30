@@ -1,3 +1,4 @@
+import { Badge, Spinner } from "@yakihyuk0728/stratum-ui";
 import { useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RiStopLine } from "@remixicon/react";
@@ -13,7 +14,7 @@ import { hasMessage, useT } from "../i18n";
 import { errorLocation, sqlActive } from "./model";
 import { refreshSqlHistory, sqlExecutionQuery, sqlHistoryKey } from "./queries";
 
-export const statusTone: Record<SqlExecution["status"], string | undefined> = {
+export const statusTone = {
   pending: "accent",
   running: "accent",
   succeeded: undefined,
@@ -21,7 +22,7 @@ export const statusTone: Record<SqlExecution["status"], string | undefined> = {
   canceled: "warning",
   timed_out: "warning",
   unknown: "warning",
-};
+} as const satisfies Record<SqlExecution["status"], string | undefined>;
 
 const numeric = new Set(["integer", "decimal"]);
 
@@ -102,12 +103,12 @@ function Outcome({ execution, sql, active, canceling, onCancel }: { execution: S
   return (
     <div className="dt-outcome">
       <div className="toolbar dt-figures">
-        <span className="chip" data-tone={statusTone[execution.status]}>
-          {active && <span className="loader" aria-hidden />}
+        <Badge tone={statusTone[execution.status]}>
+          {active && <Spinner size="sm" aria-hidden />}
           {t(`devtools.sql.status.${execution.status}`)}
-        </span>
-        <span className="chip" data-tone={execution.mode === "write" ? "warning" : undefined}>{t(`devtools.sql.mode.${execution.mode}`)}</span>
-        {execution.dryRun && <span className="chip">{t("devtools.sql.dryRun")}</span>}
+        </Badge>
+        <Badge tone={execution.mode === "write" ? "warning" : undefined}>{t(`devtools.sql.mode.${execution.mode}`)}</Badge>
+        {execution.dryRun && <Badge>{t("devtools.sql.dryRun")}</Badge>}
         {result && (
           <>
             <span>{t("devtools.sql.rows", { count: result.rows })}</span>

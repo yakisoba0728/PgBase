@@ -1,3 +1,4 @@
+import { collectionURL } from "./collectionRoutes";
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -21,7 +22,7 @@ import {
 import { listUsers } from "../api/users";
 import { collectionsQuery } from "../collections/queries";
 import { Button } from "../components/Button";
-import { TaskDialog, useModal } from "../components/Dialog";
+import { TaskDialog, Modal } from "../components/Dialog";
 import { languages, setLanguage, useT, type MessageKey } from "../i18n";
 import { keyLabel } from "./keys";
 import { general, gotoEntries } from "./shortcuts";
@@ -73,7 +74,7 @@ function useItems(): Item[] {
     { id: "screen:profile", group: "screens", label: t("account.profile"), keywords: "/profile", icon: RiUser3Line, run: go("/profile") },
     { id: "action:new-collection", group: "actions", label: t("palette.newCollection"), icon: RiAddLine, run: go("/new-collection") },
     ...(currentCollection && currentCollection.type !== "view"
-      ? [{ id: "action:new-record", group: "actions", label: t("palette.newRecord", { name: currentCollection.name }), icon: RiAddLine, run: go(`/collections/${encodeURIComponent(currentCollection.name)}?new=1`) } satisfies Item]
+      ? [{ id: "action:new-record", group: "actions", label: t("palette.newRecord", { name: currentCollection.name }), icon: RiAddLine, run: go(`${collectionURL(currentCollection.name)}?new=1`) } satisfies Item]
       : []),
     ...themeModes.map((mode): Item => ({ id: `action:theme:${mode}`, group: "actions", label: t("palette.theme", { mode: t(`theme.${mode}`) }), icon: themeIcons[mode], run: () => setTheme(mode) })),
     ...languages.map((language): Item => ({ id: `action:language:${language}`, group: "actions", label: t("palette.language", { name: languageNames[language] }), keywords: "language 언어", icon: RiTranslate2, run: () => setLanguage(language) })),
@@ -86,11 +87,10 @@ function useItems(): Item[] {
 function CommandPalette() {
   const open = usePalette();
   const close = () => setPalette(false);
-  const modal = useModal(open, close);
   return (
-    <dialog className="modal palette" {...modal} aria-labelledby="palette-title">
-      {open && <PaletteBody onClose={close} />}
-    </dialog>
+    <Modal className="palette" open={open} onClose={close} aria-labelledby="palette-title">
+      <PaletteBody onClose={close} />
+    </Modal>
   );
 }
 

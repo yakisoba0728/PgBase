@@ -1,86 +1,8 @@
-/* Tabs (underlined row), toolbar, record grid, cells and chips. */
-.tabs,
-.page-tabs {
-  position: relative;
-  display: flex;
-  gap: var(--sp-4);
-  box-shadow: inset 0 -1px 0 var(--line);
-}
-
-/* In-page tabs scroll sideways when narrow, like the page tabs, instead of widening what holds them. */
-.tabs {
-  min-width: 0;
-  padding-right: var(--space);
-  overflow-x: auto;
-  scrollbar-width: none;
-  mask: linear-gradient(#000 0 0) bottom / 100% 2px no-repeat, linear-gradient(to right, #000 calc(100% - var(--space)), transparent);
-}
-
-/* One underline that slides to the current tab (useTabIndicator measures it); tabs keep their own as the fallback. */
-:is(.tabs, .page-tabs)[data-indicator]::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  width: var(--tab-w);
-  height: 2px;
-  border-radius: var(--radius-xs) var(--radius-xs) 0 0;
-  background: var(--accent);
-  translate: var(--tab-x) 0;
-  transition: translate var(--dur-slow) var(--ease-spring), width var(--dur-slow) var(--ease-out);
-  pointer-events: none;
-}
-
-.tab,
-.page-tab {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  height: var(--tab);
-  padding: 0 var(--sp-12);
-  border: 0;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: transparent;
-  color: var(--text-hint);
-  font-size: var(--font-size);
-  font-weight: var(--weight-medium);
-  text-decoration: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background var(--dur), color var(--dur), box-shadow var(--dur);
-}
-
-.tab:hover,
-.page-tab:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.tab:focus-visible,
-.page-tab:focus-visible {
-  outline-offset: -2px;
-}
-
-.tab[aria-selected="true"],
-.page-tab[aria-current="page"] {
-  color: var(--text);
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-
-[data-indicator] > :is(.tab, .page-tab) {
-  box-shadow: none;
-}
-
-.tab:active,
-.page-tab:active {
-  background: color-mix(in srgb, var(--text), transparent 90%);
-  transition-duration: var(--dur-fast);
-}
-
+/* Toolbars, record tables, cells and badges. */
 .toolbar {
-  display: flex;
-  align-items: center;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
   gap: var(--space-xs);
   padding: var(--space-sm) var(--space) var(--space-xs);
   flex: none;
@@ -95,6 +17,17 @@
 .toolbar > .searchbar {
   flex: 1;
   max-width: 600px;
+}
+
+/* Move Discard and Save to the next row together when the status or other actions need space. */
+.toolbar:has(> .save-actions),
+.save-actions {
+  justify-content: flex-end;
+}
+
+.save-actions {
+  flex-wrap: wrap;
+  gap: inherit;
 }
 
 /* Editing state at the start of a toolbar: a quiet dot, amber while there are unsaved changes. */
@@ -160,14 +93,14 @@
   container-type: scroll-state;
 }
 
-.grid {
+.pg-table {
   width: max-content;
   min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
 }
 
-.grid th {
+.pg-table th {
   position: sticky;
   top: 0;
   z-index: var(--z-raised);
@@ -184,18 +117,18 @@
 }
 
 @container scroll-state(scrollable: top) {
-  .grid th {
+  .pg-table th {
     box-shadow: inset 0 -1px 0 var(--line), 0 6px 10px -8px var(--shadow-far);
   }
 }
 
-.grid tbody::before {
+.pg-table tbody::before {
   content: "";
   display: block;
   height: var(--sp-4);
 }
 
-.grid td {
+.pg-table td {
   max-width: 320px;
   height: var(--row);
   padding: 0 var(--sp-16);
@@ -205,66 +138,66 @@
   transition: background var(--dur) var(--ease-out), box-shadow var(--dur-slow) var(--ease-out);
 }
 
-.grid td:first-child {
+.pg-table td:first-child {
   border-radius: var(--radius) 0 0 var(--radius);
 }
 
-.grid td:last-child {
+.pg-table td:last-child {
   border-radius: 0 var(--radius) var(--radius) 0;
 }
 
-.grid .col-check {
+.pg-table .col-check {
   width: 1px;
   padding: 0 var(--sp-4) 0 var(--sp-16);
   line-height: 0;
 }
 
-.grid .num {
+.pg-table .num {
   font-family: var(--font-mono);
   font-size: var(--font-size-sm);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
-.grid th.num {
+.pg-table th.num {
   font-family: inherit;
 }
 
 /* Rows that open their item are focusable (Row, the records grid); only those take the pointer. */
-.grid tbody tr[tabindex] {
+.pg-table tbody tr[tabindex] {
   cursor: pointer;
 }
 
-.grid tbody tr:hover td {
+.pg-table tbody tr:hover td {
   background: var(--hover);
 }
 
-.grid tbody tr[data-checked] td {
+.pg-table tbody tr[data-checked] td {
   background: var(--accent-faint);
 }
 
-.grid tbody tr[aria-current="true"] td {
+.pg-table tbody tr[aria-current="true"] td {
   background: var(--accent-soft);
 }
 
 /* The open row also carries an accent edge, so it reads as current and not merely checked. */
-.grid tbody tr[aria-current="true"] td:first-child {
+.pg-table tbody tr[aria-current="true"] td:first-child {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.grid tbody tr:focus-visible {
+.pg-table tbody tr:focus-visible {
   outline: 0;
 }
 
-.grid tbody tr:focus-visible td {
+.pg-table tbody tr:focus-visible td {
   box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
 }
 
-.grid tbody tr:focus-visible td:first-child {
+.pg-table tbody tr:focus-visible td:first-child {
   box-shadow: inset 2px 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
 }
 
-.grid tbody tr:focus-visible td:last-child {
+.pg-table tbody tr:focus-visible td:last-child {
   box-shadow: inset -2px 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
 }
 
@@ -314,8 +247,8 @@
   transition: opacity var(--dur), translate var(--dur), background var(--dur), color var(--dur);
 }
 
-.grid tr:hover .id-cell .icon-btn,
-.grid tr:focus-within .id-cell .icon-btn,
+.pg-table tr:hover .id-cell .icon-btn,
+.pg-table tr:focus-within .id-cell .icon-btn,
 .id-cell:focus-within .icon-btn {
   opacity: 1;
   translate: 0 0;
@@ -335,29 +268,15 @@
   color: var(--text-hint);
 }
 
-.chip {
-  display: inline-block;
+/* Long record labels may occupy only part of a column. Stratum handles
+   ellipsis, contrast, forced colors and the size of the badge itself. */
+.pg-table td > .badge {
+  max-width: min(200px, 100%);
+  margin-inline-end: var(--sp-4);
   font-variant-numeric: tabular-nums;
-  max-width: 200px;
-  height: var(--chip);
-  margin-right: var(--sp-4);
-  padding: 0 var(--sp-8);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  line-height: var(--chip);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-  white-space: nowrap;
 }
 
-.chip.mono {
-  font-size: var(--font-size-sm);
-}
-
-/* State tones, shared by chips, dots and figures. */
+/* State tones, shared by dots, notices and figures. */
 [data-tone="danger"] {
   --tone: var(--danger);
 }
@@ -374,24 +293,8 @@
   --tone: var(--accent);
 }
 
-/* The one tone treatment, shared with Notice and JobProgress: a faint wash, a hairline in the tone, tone text. */
-.chip[data-tone] {
-  background: color-mix(in srgb, var(--tone), var(--surface) 88%);
-  color: var(--tone);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone), transparent 76%);
-}
-
-/* A chip or dot whose state changes in place (a job finishing, a token revoked) eases into its new tone. */
-.chip,
 .dot::before {
   transition: background-color var(--dur-slow) var(--ease-out), color var(--dur-slow) var(--ease-out), box-shadow var(--dur-slow) var(--ease-out);
-}
-
-.chip .loader {
-  width: var(--sp-12);
-  height: var(--sp-12);
-  margin-right: var(--sp-6);
-  vertical-align: -1px;
 }
 
 /* A state as a coloured dot and its label (active, disabled, healthy …). */
@@ -460,18 +363,8 @@
   white-space: nowrap;
 }
 
-
 @media (max-width: 599px) {
-  .toolbar {
-    flex-wrap: wrap;
-  }
-
-  /* A toolbar inside an already padded container (a panel, under an editor): the container gives the sides and top. */
-.toolbar.toolbar-inset {
-  padding: 0 0 var(--space-xs);
-}
-
-.toolbar form,
+  .toolbar form,
   .toolbar > .searchbar {
     flex-basis: 100%;
     max-width: none;
@@ -490,7 +383,6 @@
 
 /* The one section heading inside a page, pane or form section; only margins differ by container. */
 .subtitle,
-.form-section > header h2,
 .stack-section h2,
 .api-syntax h2,
 .schema-section-head h2 {

@@ -140,7 +140,7 @@ export type PostsCreate = {
   /** text limited to the allowed values. */
   status?: "draft" | "published" | "it's $5";
   /** jsonb selection of the allowed values. */
-  tags?: Array<"news" | "tech">;
+  tags?: Array<"news" | "tech"> | null;
   /** integer. */
   views?: number;
   /** bigint as a decimal string. */
